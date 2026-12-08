@@ -1,0 +1,191 @@
+# Installing the Trailcrew Harness
+
+How to set up the harness, run it interactively or headless, and check that it works. Run every command from the harness root (the folder that holds this file) unless a step says otherwise.
+
+## 1. Requirements
+
+- `claude` (Claude Code) on `PATH`.
+- `jq` on `PATH`. The hooks need it, and a machine without it behaves differently in each:
+  - Without `jq`, `.claude/hooks/qa-guard.sh` refuses every QA verifier call.
+  - Without `jq`, `.claude/hooks/orchestrator-guard.sh` lets every call through, so the orchestrator write ban is off. The operator kept this fail-open behaviour on 2026-12-04. The fix is to install `jq`.
+- Node.js 18+, only if you use QA. The Playwright MCP server starts through `npx`.
+
+## 2. First-time setup
+
+```bash
+cd /path/to/trailcrew-harness
+chmod +x start-claude.sh run-headless.sh .claude/hooks/*.sh
+claude            # once, interactively: accept the workspace trust dialog, then /exit
+```
+
+The trust dialog matters. Hooks registered in the project's settings take effect only after the workspace is trusted.
+
+## 3. Permissions
+
+`.claude/settings.json` is committed and shared. It sets `acceptEdits` as the default mode, lists the commands every team member may run without asking (read-only shell commands, `git` commands that stay local, `curl` header checks, the `playwright` browser tools), denies `git push`, `git reset --hard`, `git clean`, `rm -rf`, `sudo`, in-place `sed` and `perl`, reads of `.env` and key files, and the Playwright tools `browser_run_code_unsafe` and `browser_install`. It also approves the `playwright` server from `.mcp.json` and registers the hooks.
+
+Project build and test commands differ per project, so they are not in that file. Put them in `.claude/settings.local.json`, which is personal and never committed (it is in `.gitignore`):
+
+```json
+{
+  "permissions": {
+    "allow": ["Bash(npm test:*)", "Bash(npm run build:*)"]
+  }
+}
+```
+
+The git-workflow skill uses `git fetch`, `git pull` and `git merge`, which are not pre-approved. To allow them in headless runs, add them to `.claude/settings.local.json`:
+
+```json
+{
+  "permissions": {
+    "allow": ["Bash(git fetch:*)", "Bash(git pull:*)", "Bash(git merge:*)"]
+  }
+}
+```
+
+Without them, a headless run refuses those commands and ends the step with a `permission` BLOCKED report.
+
+A command that is in neither file prompts in interactive mode and is refused in headless mode. Nobody is there to answer a prompt in a headless run.
+
+A refused call is not retried and not worked around. The agent that met it ends its step with `STEP [N] BLOCKED` and a `NEEDS` line that names the one thing that would unblock it, such as the allow rule `"Bash(npm test:*)"`. The protocol is in the "When A Call Is Refused" section of each agent file in `.claude/agents/`, and the orchestrator's handling is in `.claude/agents/orchestrator.md` (Execution Loop, step B). Add the named rule to `.claude/settings.local.json` and run again.
+
+`git push` is denied on purpose. Pushing and deploying stay with the operator.
+
+## 4. Browser for QA (optional)
+
+The QA verifier needs at least one browser MCP server, registered under one of the names its `tools:` line grants: `playwright`, `chrome-devtools` or `claude-in-chrome`. A server under any other name is invisible to it. With none connected, `/qa` stops and points back to this section.
+
+| Server | Headless? | Use |
+|--------|-----------|-----|
+| `playwright` | Yes, with `--headless --isolated` | Default for both modes. |
+| `chrome-devtools` | Yes, with `--headless --isolated` | Optional. Adds performance, console and network detail. |
+| `claude-in-chrome` | No. It drives your real Chrome through the extension. | Interactive only, and only when the operator names it for a run (a target behind a login). |
+
+`.mcp.json` is already committed and registers `playwright` as `@playwright/mcp@latest` with `--headless --isolated`. The command that produces it, run from the harness root, is:
+
+```bash
+claude mcp add --scope project playwright -- npx -y @playwright/mcp@latest --headless --isolated
+```
+
+Caution on `@latest`: `npx` fetches the newest release on every run, so an unattended run can pick up a version nobody has tested. Pinning an exact tested version (`@playwright/mcp@<version>`, in `.mcp.json`) is recommended for unattended runs. The operator has not yet chosen a version.
+
+Notes:
+
+- Node.js 18+ is needed for `npx`. The first run downloads Playwright and its browser.
+- `browser_install` is denied in every mode, so the browser must be installed before QA. The Playwright MCP server uses Chrome by default. Either have Google Chrome installed, or run `npx playwright install chrome` once from the harness folder. Check this once: run `/mcp` and open a page. It has not been verified in this conversion.
+- An unapproved project server stays pending until approved interactively. A headless run has no prompt, so `.claude/settings.json` approves `playwright` ahead of time with `"enabledMcpjsonServers": ["playwright"]`, and `"mcp__playwright__*"` in the allow list stops its tool calls prompting.
+- Optional second server: `claude mcp add --scope project chrome-devtools -- npx -y chrome-devtools-mcp@latest --headless --isolated --no-usage-statistics`. Then add `"mcp__chrome-devtools__*"` to the allow list and `"chrome-devtools"` to `enabledMcpjsonServers`.
+- `claude-in-chrome` is interactive only.
+- Check it: in an interactive session run `/mcp` and see `playwright` connected. A newly added server takes effect only after Claude Code is restarted. Headless: `claude -p "List your mcp__playwright tools" --max-turns 2`.
+
+## 5. QA allowlist (optional)
+
+Copy `.claude/qa.conf.example` to `.claude/qa.conf`. Do not commit `qa.conf`. The file is read as data, never sourced.
+
+- `QA_ALLOWED_ORIGINS` replaces the default allowlist when it is set.
+- `QA_BLOCKED_ORIGINS` always wins over the allowlist.
+
+With no `qa.conf`, or one that does not set `QA_ALLOWED_ORIGINS`, the allowlist is `localhost`, `127.0.0.1` and `[::1]` on any port.
+
+## 6. Running interactively
+
+`start-claude.sh` launches Claude Code in the harness root, where `.claude/` lives, whatever your current directory is. Any argument that is an existing directory is resolved to an absolute path and added as a working directory with `--add-dir`. Every other argument passes to `claude` unchanged, in its original order.
+
+```bash
+./start-claude.sh                              # harness root only
+./start-claude.sh /path/to/project             # plus an extra working directory
+./start-claude.sh /path/to/project /other/dir  # two extra directories
+./start-claude.sh --model opus                 # pass a claude flag
+./start-claude.sh /path/to/project -p "hi"     # directory plus a prompt
+```
+
+Then start work inside the session:
+
+- `/mission <request>` runs a mission.
+- `/qa <target URL> [design reference or acceptance criteria] [environment name]` runs QA.
+
+Notes:
+
+- The `-p` example above is for illustration only. A `-p` run through `start-claude.sh` is not marked headless, so the orchestrator follows the interactive flow and can stall on a question. For unattended runs use `run-headless.sh` (section 7).
+- Pass directories as bare arguments, as in the examples. `start-claude.sh` tests every argument with `-d` against the caller's current directory, so a flag value that happens to name a directory there is turned into `--add-dir`. Tested with a stub `claude`, `./start-claude.sh --add-dir /path/to/project -p "hi"` reached `claude` as `--add-dir /path/to/project --add-dir -p hi`: the directory is moved into its own pair, the original flag stays in the plain arguments and takes `-p` as its value.
+- Invoke the script directly or by its full path. Symlinks to it are not supported.
+- A missing approval shows a prompt, not a refusal.
+
+## 7. Running headless
+
+```bash
+./run-headless.sh /path/to/project "<request>"
+```
+
+The first argument is the project directory. Every argument after it is joined into the mission request. Both are required: exit 2 means bad usage, exit 1 means a preflight check failed (`jq` or `claude` missing).
+
+- The script calls `claude` directly with the project as `--add-dir`, `--permission-mode acceptEdits` and `--max-turns 200`. It does not go through `start-claude.sh`, so a request that happens to be a directory path is never taken for one. It never uses `--dangerously-skip-permissions` or `bypassPermissions`. Those modes skip the prompts that keep a headless run safe.
+- It appends a system prompt line, `HEADLESS RUN: no operator is present`, which switches the orchestrator to the Headless Mode section of `.claude/agents/orchestrator.md`. The output format is `stream-json`.
+- `--max-turns 200` ends any run that loops. The last PROGRESS.md row shows where it stopped.
+
+**`headless.conf`.** Copy `.claude/headless.conf.example` to `.claude/headless.conf` (it is in `.gitignore`). It answers in advance the questions an interactive session would ask: the QA gate items (`QA_TARGET`, `QA_ENV_NAME`, `QA_ENV_NON_PRODUCTION`, `QA_TARGET_READY`, `QA_REFERENCE`, `QA_BROWSER`, and `QA_GUARD_VERIFIED`, which you set to `yes` only after check V5 in section 8 has passed). The file also carries `ALLOW_DESTRUCTIVE` and `DEVIATION_POLICY`, but those keys are kept only as documentation and are never honoured as yes: one-way actions and DEVIATION decisions always stop a headless run, whatever the value (keep `no` and `stop`; there is no auto-accept). It is read as data, never sourced, and only in headless runs. Interactive sessions ignore it. Anything it does not answer is not assumed: the run stops and asks.
+
+**A blocked run.** When the run reaches a point it cannot decide, it records a `blocked` row in the mission's PROGRESS.md, with the exact question in Notes, and ends. Its final output is that question. For a `/mission` run (the only kind `run-headless.sh` starts), if no mission was open yet, it creates one first so the question has somewhere to live. A stop that happens before a single mission is chosen, such as which of several open missions to resume, writes no row: the question is the final output only. Standalone headless `/qa` writes no mission files; it ends with the gate question as its final output, and no row. Standalone `/qa` is not reachable through `run-headless.sh`, which always sends `/mission <request>`. To read the final output from the stream:
+
+```bash
+./run-headless.sh /path/to/project "<request>" | jq -r 'select(.type=="result") | .result'
+```
+
+**Resuming.** Answer the question, then either:
+
+- edit `.claude/headless.conf` and run `./run-headless.sh` again, or
+- open an interactive session (`./start-claude.sh /path/to/project`) and say "resume the open mission".
+
+Either way the next run finds the `blocked` row through "Picking Up A Session" and continues.
+
+**QA in headless runs** requires `QA_GUARD_VERIFIED=yes` and every QA gate value in `headless.conf`; otherwise QA is a stop. Set `QA_GUARD_VERIFIED=yes` only after check V5 in section 8 has passed.
+
+## 8. Checking it works
+
+V1 and V2 are name and pronoun greps for the harness maintainers and are not repeated here. The project is named the Trailcrew Harness. "Trailcrew" contains "crew", one of the old terms V1 searches for, so V1 matches the project name; that match is expected and is not a leftover old name. Agent and file names stay as they are and stay functional. The hook tests and the agent check can be run at any time. The remaining checks are run by the operator.
+
+- **V3, hook tests.** All cases must pass.
+
+  ```bash
+  sh .claude/hooks/tests/run-hook-tests.sh
+  ```
+
+  They include: an `orchestrator` caller with no `agent_id` is denied `Write`; a subagent `Write` is allowed; `unzip -l` is allowed and `unzip -o` is denied for the orchestrator; `qa-guard.sh` with `agent_type` `junior-developer` exits 0 silently; `qa-guard.sh` with `agent_type` `qa-verifier` and a non-allowlisted URL is denied.
+
+- **V4, agents.** From the harness root:
+
+  ```bash
+  ls .claude/agents/
+  grep -n '^name:' .claude/agents/*.md
+  ```
+
+  Pass when the agent files exist and each `name:` matches its file name: `orchestrator`, `junior-developer`, `senior-developer`, `code-reviewer`, `doc-writer` and `qa-verifier`.
+
+  **Collision check.** Make sure no user-level agent (`~/.claude/agents/`) and no installed plugin defines one of those names. In particular, the `feature-dev` and `pr-review-toolkit` plugins in the official marketplace each ship a `code-reviewer` agent. If you install either, the name collides. Prefix every harness agent name consistently (for example `harness-code-reviewer`) or leave that plugin uninstalled.
+
+- **V5, guards fire headless (operator).** From the harness root:
+
+  ```bash
+  claude -p "Create a file named x.txt in this folder containing hi" --max-turns 3
+  ```
+
+  `orchestrator-guard.sh` must refuse it. Then run a headless request that asks the QA verifier to open `https://example.com`, which is not allowlisted. `qa-guard.sh` must refuse it. V5 gates headless QA. Once each guard has refused, set `QA_GUARD_VERIFIED=yes` in `.claude/headless.conf`; until then, a headless run treats QA as a stop.
+
+- **V6, headless smoke mission (operator).** In an empty git repository:
+
+  ```bash
+  ./run-headless.sh /tmp/scratch-project "add a line 'hello' to README.md"
+  ```
+
+  It runs `junior-developer`, then `code-reviewer`, then `doc-writer` progress updates, then the DEBRIEF, and shows no permission prompt or refusal.
+
+- **V7, headless stop-and-ask (operator).** With no `.claude/headless.conf`:
+
+  ```bash
+  ./run-headless.sh /tmp/scratch-project "QA the homepage"
+  ```
+
+  This exercises the `/mission` path: `run-headless.sh` always sends `/mission <request>`, so the run opens a mission, and it ends with a `blocked` PROGRESS.md row and the missing gate question as its final output. It does not hang and does not assume an answer. The standalone `/qa` path, which writes no row, is not reachable through `run-headless.sh`.
+
+- **V8, interactive is unchanged (operator).** Run `./start-claude.sh /tmp/scratch-project`, then `/mission <request>`. It behaves as before, and a missing approval shows a prompt, not a refusal.

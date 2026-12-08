@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "model": "opus",
+  "permissions": {
+    "defaultMode": "acceptEdits",
+    "allow": [
+      "Agent", "Task",
+      "Read", "Glob", "Grep", "Edit", "Write", "TodoWrite",
+      "WebFetch", "WebSearch",
+
+      "Bash(ls:*)", "Bash(cat:*)", "Bash(head:*)", "Bash(tail:*)", "Bash(wc:*)",
+      "Bash(find:*)", "Bash(grep:*)", "Bash(rg:*)", "Bash(diff:*)", "Bash(stat:*)",
+      "Bash(file:*)", "Bash(date:*)", "Bash(pwd)", "Bash(which:*)", "Bash(tree:*)",
+      "Bash(sort:*)", "Bash(uniq:*)", "Bash(cut:*)", "Bash(jq:*)",
+
+      "Bash(mkdir:*)", "Bash(cp:*)", "Bash(mv:*)", "Bash(touch:*)",
+      "Bash(echo:*)", "Bash(printf:*)",
+
+      "Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)",
+      "Bash(git blame:*)", "Bash(git rev-parse:*)", "Bash(git branch:*)",
+      "Bash(git switch:*)", "Bash(git checkout:*)", "Bash(git add:*)",
+      "Bash(git commit:*)", "Bash(git restore:*)", "Bash(git stash:*)",
+
+      "Bash(curl -sI:*)", "Bash(curl -I:*)",
+
+      "mcp__playwright__*"
+    ],
+    "deny": [
+      "Bash(sed -i:*)", "Bash(perl -i:*)",
+      "Bash(git push:*)", "Bash(git reset --hard:*)", "Bash(git clean:*)",
+      "Bash(rm -rf:*)", "Bash(sudo:*)",
+      "Read(./.env)", "Read(./.env.*)", "Read(**/.env)", "Read(**/.env.*)",
+      "Read(**/*.pem)", "Read(**/*.key)",
+      "mcp__playwright__browser_run_code_unsafe", "mcp__playwright__browser_install"
+    ]
+  },
+  "enabledMcpjsonServers": ["playwright"],
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
+        "hooks": [ { "type": "command",
+                     "command": "sh \"${CLAUDE_PROJECT_DIR}/.claude/hooks/orchestrator-guard.sh\"",
+                     "timeout": 10 } ] },
+      { "matcher": "Write|Edit|mcp__.*",
+        "hooks": [ { "type": "command",
+                     "command": "sh \"${CLAUDE_PROJECT_DIR}/.claude/hooks/qa-guard.sh\"",
+                     "timeout": 10 } ] }
+    ]
+  }
+}

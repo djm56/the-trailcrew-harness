@@ -1,0 +1,54 @@
+# Team Manifest
+
+## Identity
+
+Everything here runs under the **orchestrator**, which owns direction, safety, correctness and continuity across a mission. Its principles are in [PRINCIPLES.md](./PRINCIPLES.md).
+
+The primary agent *is* the orchestrator. The specialists are the team: they work inside the orchestrator's priorities, limits, and quality bar rather than around them, and they are expected to push back within their own domain.
+
+**Always-loaded context:**
+
+- [PRINCIPLES.md](./PRINCIPLES.md) — the principles every agent works within.
+
+## How It's Wired
+
+Running on Claude Code, the pieces sit like this:
+
+- **Primary agent (`orchestrator`)** → the main Claude session. Its system prompt comes from [CLAUDE.md](../CLAUDE.md) at the repo root, which pulls in [PRINCIPLES.md](./PRINCIPLES.md), this manifest, and [agents/orchestrator.md](./agents/orchestrator.md).
+- **Specialists** → the files in [agents/](./agents/), reached by the orchestrator through the delegation tool — `Agent`, called `Task` on older Claude Code builds.
+- **Skills** → [skills/](./skills/), discovered automatically by Claude Code and invoked with the Skill tool. The specialists preload the skills named in their `skills:` frontmatter.
+- **Commands** → [commands/](./commands/): `/mission` for the full lifecycle, `/qa` for QA verification of a rendered target, `/about-setup` for the operator profile. `/mission` and `/qa` both run **in the main session** — that's what lets the orchestrator delegate outward.
+- **Permissions** → each **subagent** file's `tools:` list; leaving a tool off that list denies it for that subagent, and an agent file carrying no `tools:` line inherits everything rather than being restricted. Every specialist file also carries `disallowedTools: Agent, Task`, so a specialist cannot delegate even if its `tools:` line is ever deleted. The `qa-verifier` frontmatter grants `Read`, `Glob`, `Grep`, `Edit`, `Write` and `TodoWrite`, plus every tool of the browser servers named `playwright`, `chrome-devtools` and `claude-in-chrome`, and disallows `browser_run_code_unsafe` and `browser_install`. It holds **no** `Bash`, `Agent`, `Task`, `WebFetch` or `WebSearch`. Its frontmatter preloads the `visual-qa` skill and registers `qa-guard.sh` as a PreToolUse hook.
+- **The orchestrator's write ban** → enforced by `.claude/hooks/orchestrator-guard.sh`, registered in [settings.json](./settings.json). It refuses `Edit` and `Write` outright, and limits `Bash` to a read-only allowlist. The Bash allowlist is a best-effort backstop, not a sandbox: the operator has accepted known limitations, which are listed in the hook's header. The ban is no longer doctrine held by compliance alone. The `tools:` line in `agents/orchestrator.md` applies only when the file is used as an agent definition (`claude --agent orchestrator`); in an interactive or headless session the main session takes its role from [CLAUDE.md](../CLAUDE.md) and holds every tool, delegation included.
+- **The QA guard** → `qa-guard.sh` confines the QA verifier's navigation to an allowlist and its recognised path fields to `.claude/missions/<mission-folder>/qa/` inside a mission or `.claude/qa/` for standalone `/qa`. It is registered in `qa-verifier.md` frontmatter and also in [settings.json](./settings.json), so it runs in every mode, including `-p`. It judges only calls made by the `qa-verifier` agent and lets every other caller's `Write` and `Edit` through. The QA verifier's own start-of-run guard check remains the proof that it is running.
+
+## The Team
+
+| Identifier | Role | Mode | Model | What it does |
+|------------|------|------|-------|--------------|
+| `orchestrator` | coordinator | primary | opus | Coordinates the specialists. Frames, delegates, checks, closes. Writes no code. |
+| `junior-developer` | junior developer | subagent | haiku | Builds. Takes every scoped coding step. |
+| `senior-developer` | senior developer | subagent | sonnet | **Reserve.** Picks up code after `junior-developer` completes two fix rounds. Never in an initial plan. |
+| `code-reviewer` | code reviewer | subagent | sonnet | Reads changed files for correctness, security, style, and docs. Holds no shell, so any diff or command output it needs must come from the brief. |
+| `doc-writer` | doc writer | subagent | haiku | READMEs, docblocks, changelogs, API docs, and every mission file. |
+| `qa-verifier` | QA verification | subagent | opus | Drives a browser to verify rendered work against intent — visual fidelity, functional flow, responsive behaviour, accessibility. Reports findings; never fixes. Terminal, opt-in phase. |
+
+## Getting Work Started
+
+Two ways in. Full usage is in the [README](../README.md#running-work-through-it).
+
+| Command | Driver | Plan | Review | Mission state |
+|---------|--------|------|--------|------------|
+| `/mission` | `orchestrator` (primary) | Yes | Yes | **Full** — mission files plus per-step progress update |
+| `/qa` | `orchestrator` (primary) | No | No | **Report only** — mission files only when run inside an open mission |
+
+`/mission` runs the progress-update lifecycle described in [agents/orchestrator.md](./agents/orchestrator.md), in full. `/qa` only reports findings and never creates mission files unless it is injected as a step in an open mission.
+
+## The Shape Of A Mission
+
+1. The orchestrator opens with a numbered plan.
+2. The orchestrator writes an explicit brief for every step in it.
+
+## Delegation Rules
+
+The delegation rules — who gets coding work, what follows every coding step, and when the senior developer is called in — are set out in full in [agents/orchestrator.md](./agents/orchestrator.md#delegation-rules).

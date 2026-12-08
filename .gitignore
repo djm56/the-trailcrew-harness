@@ -1,0 +1,4 @@
+.DS_Store
+.claude/settings.local.json
+.claude/headless.conf
+.claude/qa.conf

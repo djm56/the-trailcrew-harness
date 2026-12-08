@@ -1,0 +1,700 @@
+#!/bin/sh
+#
+# orchestrator-guard.sh
+#
+# The orchestrator does not change files. This hook makes that a refusal instead of a request.
+#
+# PreToolUse, registered in .claude/settings.json on Edit|Write|MultiEdit|NotebookEdit|Bash.
+# It acts only on the orchestrator. Every other caller passes straight through.
+#
+# How it tells the orchestrator from a subagent:
+#   Claude Code adds `agent_id` to the hook input only when the hook fires inside a
+#   subagent (a Task/Agent worker such as the junior-developer). The main thread never carries it.
+#   `agent_type` is set inside subagents, and on the main thread only when the session was
+#   started with `claude --agent <name>`. So the orchestrator is: no `agent_id`, and
+#   `agent_type` either absent or "orchestrator". A session started with `--agent <name>`
+#   for any other agent is treated as that agent, which is how a person works on one role by hand.
+#
+# What it does with Bash for the orchestrator — an allowlist, not a denylist:
+#   - Edit, Write, MultiEdit, NotebookEdit — always refused, except plan files under
+#     ~/.claude/plans/ (Claude Code's plan mode writes there).
+#   - Bash: every simple command must start with a command word that is a plain, unquoted,
+#     unescaped bare name (or an absolute path in /bin, /usr/bin, /usr/local/bin, /usr/sbin,
+#     /sbin, /opt/homebrew/bin) found in the READ list in the awk program below. Anything else
+#     is refused: an unlisted command (rm, xargs, sudo, env, nice, nohup, timeout, time,
+#     python, make, ...), a quoted or escaped command word ('rm', r\m), or a command word made
+#     of an expansion ($X, $(...)). Over-refusal is the design: the orchestrator delegates
+#     instead. Leading VAR=value words and the keywords then/do/else/if/elif/while/until/!
+#     are skipped to reach the command word; `command -v` and `command -V` are skipped as a
+#     whole; for/select/case/done/fi/esac segments name no command. An assignment to PATH,
+#     IFS, ENV, BASH_ENV, SHELLOPTS, PS4, PROMPT_COMMAND, LD_*, DYLD_* or GIT_* is refused.
+#   - Output redirects are refused, except to /dev/null, /dev/stderr, /dev/stdout and /dev/tty
+#     and fd copies (2>&1, >&2, >&-). An exception holds only when it ends at a word boundary
+#     (end of text, whitespace, ; & | or a parenthesis): >&2x, >&2.md and >/dev/nullx are file
+#     redirects and are refused.
+#   - Syntax the quote scanner does not model is refused outright, because the shell and the
+#     scanner would then disagree about where a quote opens or closes: a # that starts a word
+#     (a comment), a $ followed by a single quote, << (here-documents and here-strings), and any
+#     quote or substitution still open at the end of the input.
+#   - $( ... ) and backtick bodies are judged as commands in their own right, wherever they sit,
+#     including inside double quotes. ${NAME} is read as an expansion; any other ${...} is split
+#     on its braces and normally refused. Exception: an escaped backtick inside a backtick body
+#     (written as \`) is not judged, so a nested body written with escapes is read as text.
+#   - Some listed readers can still write or run code through their arguments. Those get an
+#     argument check, and a refusal here is not a refusal of the reader itself:
+#       sed/gsed   the script must be proved read-only (see sed_script_ok): only s/re/repl/[gpiI0-9],
+#                  /re/ addresses and the commands p P d D q = n N g G h H x, with no backslash,
+#                  and never w, W, e, -i, --in-place or -f. -e and --expression are read.
+#                  Exception: on BSD sed (macOS), a bracket expression that holds the delimiter,
+#                  such as s/[/]/x/;w ./p, hides a w command from this check.
+#       awk family only the options -F and -v (their values are not read). Any other option is
+#                  refused, and so is any other word, program text included, that holds >, |,
+#                  @ or system. That over-refuses a program such as ($1>5); the orchestrator
+#                  delegates it. The check runs where awk is the command word, including
+#                  find -exec awk.
+#       find       -delete, -fprint*, -fls are refused. -exec/-execdir/-ok/-okdir are allowed
+#                  only when the command is itself a listed reader (not find, cd or [); that
+#                  command is judged by the same rules as anywhere else. Its arguments end at the
+#                  find terminator: a \; word, a quoted ';', or a + directly after the {}
+#                  placeholder. A standalone {} is rewritten to the control character \005. The
+#                  control characters \001-\006 in the input are replaced by ? first, so no
+#                  input text can stand in for it. A + anywhere else inside the arguments, a
+#                  second find primary inside them, or no terminator at all, is refused. Quoted
+#                  and escaped primaries are unquoted before they are compared, so \-delete and
+#                  a quoted -delete are read as -delete.
+#       unzip      only -l, -p, -t, -v or -Z, with plain archive names and no other option.
+#       sort       -o, --output and --compress-program (and abbreviations of them) are refused.
+#       tree       -o, --output (and abbreviations) and any option cluster holding R are
+#                  refused (-R writes 00Tree.html files).
+#       uniq       more than one operand is refused: the second one is an output file.
+#                  Exception: a - operand is not counted, so uniq - out writes out.
+#       date       -s and --set (and abbreviations) are refused.
+#       file       -C and --compile (and abbreviations) are refused.
+#       rg         --pre* and --hostname-bin are refused (they run a program).
+#       curl       an allowlist: option clusters of s S I L f i v; the exact long forms --silent,
+#                  --show-error, --head, --location, --fail, --include, --verbose and
+#                  --compressed; -H and --header with a value; -m, --max-time and
+#                  --connect-timeout with a plain number (--max-time=N too); -X or --request
+#                  with GET or HEAD only; and http:// or https:// URLs. Everything else is
+#                  refused, so -o -O -c -D -K -w -d -T and every long write option are out
+#                  without being named. The guard cannot tell whether a GET changes a server,
+#                  and it does not read a .curlrc.
+#       git        only the subcommands in GITREAD, plus these listing forms: exactly `git
+#                  remote` or `git remote -v` with nothing after, `branch` with no write option
+#                  and no operand except the value of --list, -l, --contains, --merged,
+#                  --no-merged, --points-at, --sort or --format, `config` with a read option
+#                  (--get, --get-all, --get-regexp, --list, -l, --show-origin) and no write
+#                  option, `tag` with nothing, -l, --list or -n first and no write option,
+#                  `stash list|show`, `worktree list`, `reflog` or `reflog show`, and `notes`,
+#                  `notes list` or `notes show`. -c, --config-env and --exec-path are refused,
+#                  and so are --output, -O and --open-files-in-pager.
+#       sh, bash, zsh, dash, ksh   only with -n among the leading options (a syntax check);
+#                  -c in any cluster and any +option are refused.
+#     For sed, gsed, sort, tree, curl, git, uniq, date, file, rg, the awk family and the shells,
+#     any argument word that holds an expansion ($, a backtick or $( ), quoted or not, is
+#     refused because it could be an option the guard cannot read: sort "$X" out and
+#     sh -n "$f" are refused. Write such an argument out literally, or delegate. For find, any
+#     unquoted expansion is refused, except as the value of a value-taking primary such as -name;
+#     a quoted expansion is refused too once the primaries have started. A quoted expansion
+#     ("$f") as a find path operand, or as an argument of a reader outside the list above
+#     (cat, grep, wc and the like), is read as an operand.
+#   - Long options are matched by prefix, because GNU getopt accepts abbreviations. That
+#     over-refuses (sort --out) and is intended. curl is the exception: it matches exact names.
+#     Exception: an escaped = (for example --output\=f) defeats the prefix match.
+#   - Escaped punctuation: any escaped character that is not a letter, digit, `_ . / -` is dropped
+#     before the argument checks read a word. Escaped letters, digits and those four characters stay.
+#
+# It is a guard, not a sandbox. It reads the command text; it cannot see what a script file
+# does when run, a file whose name is an option that a glob expands to, or what a variable
+# holds at run time. Quoted text is replaced by an opaque marker in the command skeleton;
+# the quoted text is kept on the side and read back only where a check needs it (find
+# primaries, sed scripts, option letters).
+#
+# Failing safe — "an incomplete check produces nothing":
+#   No jq, empty input, input that is not a JSON object, a missing awk, or an awk that exits
+#   non-zero (whatever it printed is discarded): the hook prints
+#   nothing on stdout and exits 0, so the call goes ahead exactly as if the hook were not
+#   installed. It never refuses with a reason it could not establish. A one-line note goes
+#   to stderr, which Claude Code shows only in its debug output.
+#   Note: that means a machine without jq has no write ban on the orchestrator. The fix is
+#   to install jq, not to change this behaviour.
+#
+# A refusal prints a permissionDecision "deny" object on stdout, the same reason on stderr,
+# and exits 2 — the same shape qa-guard.sh uses — so the reason reaches the model whichever
+# channel Claude Code reads.
+#
+# Known limitations (accepted by the operator, 2026-12-04)
+#
+# This guard is a best-effort backstop against accidental writes by the orchestrator. It is not a
+# sandbox against deliberate evasion. The hard part is the ban on Edit, Write, MultiEdit and
+# NotebookEdit. The Bash allowlist is a second line, and a deliberate caller can walk round it.
+#
+# Six bypass classes are open and accepted as they stand:
+#   - Nested escaped backticks: echo `echo \`touch a\``
+#   - A backslash-newline before $' or << hides them from the refusals: a dollar sign, a backslash
+#     and a line break, then a single quote, is one $' string to the shell but not to the guard.
+#   - Escaped punctuation in arguments: awk \{print\ 1\ \>\ \"o\"\} and sort --output\=f in
+#   - uniq - out (the - operand is not counted, so the second word is written as output)
+#   - BSD sed bracket delimiter: sed 's/[/]/x/;w ./p' f
+#   - Assign-then-evaluate: X='a[$(touch b)]'; [[ $X -eq 1 ]]
+#
+# Decisions by the operator that bear on this file:
+#   - jq or awk absent, or awk exiting non-zero: the guard allows the call (fail-open). Kept by
+#     operator decision.
+#   - curl POST, -d and -T are refused by design. The curl allowlist admits only GET and HEAD.
+
+# skip <note>: the check could not run. Say so quietly and let the call through.
+skip() {
+  printf '[orchestrator-guard.sh] check skipped: %s\n' "$1" >&2
+  exit 0
+}
+
+# deny <reason>: refuse the call with one actionable line.
+deny() {
+  msg="The orchestrator does not change files — $1. $DELEGATE"
+  if ! jq -n -c --arg r "$msg" \
+    '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: $r}}'
+  then
+    printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"The orchestrator does not change files; see stderr for the reason."}}'
+  fi
+  printf '%s\n' "$msg" >&2
+  exit 2
+}
+
+DELEGATE="Hand the change to the junior-developer agent (code) or the doc-writer agent (docs and mission files)."
+
+command -v jq >/dev/null 2>&1 || skip "jq not found on PATH"
+command -v awk >/dev/null 2>&1 || skip "awk not found on PATH"
+
+INPUT="$(cat)"
+[ -n "$INPUT" ] || skip "no hook input on stdin"
+printf '%s' "$INPUT" | jq -e 'type == "object"' >/dev/null 2>&1 || skip "hook input is not a JSON object"
+
+AGENT_ID="$(printf '%s' "$INPUT" | jq -r '.agent_id // empty' 2>/dev/null)"
+AGENT_TYPE="$(printf '%s' "$INPUT" | jq -r '.agent_type // empty' 2>/dev/null)"
+TOOL="$(printf '%s' "$INPUT" | jq -r '.tool_name // empty' 2>/dev/null)"
+
+# Inside a subagent: not ours.
+[ -z "$AGENT_ID" ] || exit 0
+
+# Main thread of a session started as another agent (claude --agent <name>): not ours.
+case "$AGENT_TYPE" in
+  "" | orchestrator) ;;
+  *) exit 0 ;;
+esac
+
+case "$TOOL" in
+  Edit | Write | MultiEdit | NotebookEdit)
+    TARGET="$(printf '%s' "$INPUT" | jq -r '.tool_input.file_path // .tool_input.notebook_path // empty' 2>/dev/null)"
+    # Plan mode writes its plan file with Write. That is not a project file.
+    if [ -n "$HOME" ] && [ -n "$TARGET" ]; then
+      case "$TARGET" in
+        "$HOME"/.claude/plans/*)
+          case "$TARGET" in
+            *..*) ;;
+            *) exit 0 ;;
+          esac
+          ;;
+      esac
+    fi
+    deny "\`$TOOL\` writes files"
+    ;;
+  Bash)
+    CMD="$(printf '%s' "$INPUT" | jq -r '.tool_input.command // empty' 2>/dev/null)"
+    [ -n "$CMD" ] || skip "Bash call carried no command"
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+
+# --- Bash: read the command text; allow only listed read-only commands. ---
+#
+# The awk program below prints one line — the problem found — or nothing.
+# 1. It walks the command character by character and builds a "skeleton". Quoted text becomes
+#    the marker Q\001<n>\002 (the text itself goes to QT[n], and QD[n] says whether it was
+#    double-quoted); a backslash-escaped character becomes \~ followed by the character when it
+#    is a letter, digit, _ . / or -, else \~ alone; an escaped ; becomes a bare \. Each $( ... )
+#    and backtick body is built separately and judged as commands of its own; the word that
+#    held it keeps the mark \003. Control characters \001-\006 in the input are replaced by ?
+#    first, so no input text can forge a marker.
+# 2. It looks for output redirects in the skeleton, after removing the harmless ones.
+# 3. It splits the skeleton into simple commands, finds each command word, and requires it to
+#    be a plain listed reader, then runs that reader's argument checks.
+REASON="$(CMD="$CMD" awk '
+function base(w) { sub(/.*\//, "", w); return w }
+function found(msg) { print msg; done = 1; exit }
+
+# unq(s): the text the shell would pass for one skeleton word. Quote markers are replaced by
+# the quoted text, and the \~ escape marks are removed (the escaped letter stays).
+function unq(s,   out, p, q, piece) {
+  out = ""
+  while ((p = index(s, "\001")) > 0) {
+    q = index(s, "\002")
+    piece = substr(s, 1, p - 2)
+    gsub(/\\~/, "", piece)
+    out = out piece QT[substr(s, p + 1, q - p - 1)]
+    s = substr(s, q + 1)
+  }
+  gsub(/\\~/, "", s)
+  return out s
+}
+
+# qdyn(s): true when a double-quoted part of the word holds an expansion ($ or a substitution mark).
+function qdyn(s,   p, q, idx) {
+  while ((p = index(s, "\001")) > 0) {
+    q = index(s, "\002")
+    idx = substr(s, p + 1, q - p - 1)
+    if (QD[idx] && QT[idx] ~ /[$\003]/) return 1
+    s = substr(s, q + 1)
+  }
+  return 0
+}
+
+# dynword(i): word i holds an expansion, quoted or not ($, a backtick or a $( substitution).
+# What it expands to is unknown, and it could be an option the checks never see.
+function dynword(i) {
+  return (w[i] ~ /[$\003]/ || qdyn(w[i]))
+}
+
+# strip_redir(t, re): remove each match of re from t when the match ends at a word boundary
+# (end of text, whitespace, ; & | or a parenthesis). A match that runs on into more word text,
+# as in >&2x or >/dev/nullx, is left in place: the shell reads that as a file name.
+function strip_redir(t, re,   out, m, post, nxt) {
+  out = ""
+  while (match(t, re)) {
+    m = substr(t, RSTART, RLENGTH)
+    post = substr(t, RSTART + RLENGTH)
+    nxt = substr(post, 1, 1)
+    if (nxt == "" || nxt ~ /[ \t\n;&|()]/) m = " "
+    out = out substr(t, 1, RSTART - 1) m
+    t = post
+  }
+  return out t
+}
+
+# longopt(u, full): u is a long option whose name (before any =) is a prefix of full, which is
+# how GNU getopt reads an abbreviation.
+function longopt(u, full,   n) {
+  if (u !~ /^--/) return 0
+  n = substr(u, 3)
+  sub(/=.*/, "", n)
+  return (n != "" && index(full, n) == 1)
+}
+
+# cmdword(cw): the command name when cw is a plain word (a bare name, [ or [[, or an absolute
+# path in a system directory), else "" for anything quoted, escaped, expanded or elsewhere.
+function cmdword(cw) {
+  if (cw == "[" || cw == "[[") return "["
+  if (cw ~ /^[A-Za-z][A-Za-z0-9_.+-]*$/) return cw
+  if (cw ~ SYSPATH) return base(cw)
+  return ""
+}
+
+# unzip_check(from, last): the unzip arguments w[from..last] must be read-only options and plain
+# names. The \005 word (a find placeholder) counts as a name. Any other terminator-looking word
+# (a bare "\" or a "+") is refused here: find_check has already cut the arguments at the real one.
+function unzip_check(from, last,   m, ro) {
+  ro = 0
+  for (m = from; m <= last; m++) {
+    if (w[m] == "") continue
+    if (w[m] ~ /^-(l|p|t|v|Z)$/) { ro = 1; continue }
+    if (w[m] == "\005" || w[m] ~ /^[A-Za-z0-9._\/][A-Za-z0-9_.\/-]*$/) continue
+    found(UNZIP_MSG)
+  }
+  # At least one read-only option must be present: a bare unzip extracts.
+  if (!ro) found("`unzip` without -l, -p, -t, -v or -Z extracts the archive")
+}
+
+# fname_rewrite(t): the find placeholder {} becomes the word \005 only when it stands alone:
+# start of command or whitespace before, and whitespace, +, \; (the bare "\" mark) or end of
+# command after. Everywhere else {} is left for the separator rule, so A={} and X=a{} split.
+function fname_rewrite(t,   out, i, L, before, after) {
+  out = ""
+  L = length(t)
+  i = 1
+  while (i <= L) {
+    if (substr(t, i, 2) == "{}") {
+      before = (i == 1) ? " " : substr(t, i - 1, 1)
+      after = substr(t, i + 2, 1)
+      if (before ~ /[ \t]/ && (after == "" || after ~ /[ \t+\\]/)) {
+        out = out " \005 "
+        i += 2
+        continue
+      }
+    }
+    out = out substr(t, i, 1)
+    i++
+  }
+  return out
+}
+
+# push(k) / pop(): open and close a substitution body ($( or backtick). The body has its own
+# skeleton, quote state and paren depth; on pop it is queued for judging and the word that held
+# it gets the mark \003 (in the quoted text when the substitution sat inside double quotes).
+function push(k) {
+  lvl++
+  sk[lvl] = ""; st[lvl] = 0; qt[lvl] = ""; kind[lvl] = k; pd[lvl] = 0
+}
+function pop() {
+  bodies = bodies "\n" sk[lvl]
+  lvl--
+  if (st[lvl] == 2) qt[lvl] = qt[lvl] "\003"
+  else sk[lvl] = sk[lvl] "\003"
+}
+
+# sed_script_ok(t): true when sed script text t can be proved free of w, W, e, r-style file
+# or command actions. Whatever is left after peeling the forms below must be only the allowed
+# one-letter commands, digits, and separators. A script with a backslash cannot be peeled and is
+# refused, and so is one that ends in a bare address.
+function sed_script_ok(t,   r) {
+  if (t ~ /[,$!]$/) return 0
+  r = t
+  gsub(/s\/[^\/\\\n]*\/[^\/\\\n]*\/[gpiI0-9]*/, " ", r)
+  gsub(/\/[^\/\\\n]*\//, " ", r)
+  gsub(/[ \t\n;{}!,$0-9pPdDq=nNgGhHx]/, "", r)
+  return (r == "")
+}
+
+# sed_check(from, last): read sed options and the script, then require sed_script_ok.
+function sed_check(from, last,   m, u, hase, expe, scr, pos1, haspos, pos1dyn, dyn) {
+  hase = 0; expe = 0; scr = ""; pos1 = ""; haspos = 0; pos1dyn = 0
+  for (m = from; m <= last; m++) {
+    if (w[m] == "") continue
+    u = unq(w[m])
+    dyn = (w[m] ~ /[$\003]/ || qdyn(w[m]))
+    if (expe) {
+      if (dyn) found(SEDDYN)
+      scr = scr "\n" u; expe = 0; continue
+    }
+    if (u ~ /^-[nErszub]*e$/ || u == "--expression") { hase = 1; expe = 1; continue }
+    if (u ~ /^--expression=/) {
+      if (dyn) found(SEDDYN)
+      hase = 1; scr = scr "\n" substr(u, 14); continue
+    }
+    if (u ~ /^-[nErszub]+$/ || u ~ /^--(quiet|silent|regexp-extended|separate|null-data|unbuffered|posix|debug|sandbox|binary|zero-terminated)$/) continue
+    if (u == "-") continue
+    if (u ~ /^-/) found("`sed` has an option the guard cannot read (-i, -f and --in-place write or hide the script)")
+    if (!haspos) { haspos = 1; pos1 = u; pos1dyn = dyn }
+  }
+  if (expe) found("`sed -e` has no script")
+  if (!hase) {
+    if (pos1dyn) found(SEDDYN)
+    scr = pos1
+  }
+  if (!sed_script_ok(scr)) found("`sed` script the guard cannot prove read-only; only s/re/repl/flags, /re/ addresses and p P d D q = n N g G h H x are read (never w, W, e, backslashes)")
+}
+
+# git_check(from, last): global options, then the subcommand, which must be a reading one.
+function git_check(from, last,   m, u, q, sub_, ok) {
+  m = from
+  while (m <= last) {
+    u = unq(w[m])
+    if (u == "-C") { m += 2; continue }
+    if (u ~ /^-c/ || u ~ /^--(config-env|exec-path)/) found("`git -c`, --config-env and --exec-path can make git run a program")
+    if (u ~ /^-/) { m++; continue }
+    break
+  }
+  if (m > last) return
+  sub_ = w[m]
+  for (q = m + 1; q <= last; q++) {
+    u = unq(w[q])
+    if (longopt(u, "output") || longopt(u, "open-files-in-pager") || u ~ /^-O/) found("`git` option that writes a file or runs a pager")
+  }
+  if (sub_ in GITREAD) return
+  ok = 0
+  if (sub_ == "branch") {
+    ok = 1
+    for (q = m + 1; q <= last; q++) {
+      if (w[q] ~ /^-(d|D|m|M|c|C|f|u)$/ || w[q] ~ /^--(delete|move|copy|force|set-upstream|unset-upstream|edit-description|track)/) ok = 0
+      if (w[q] !~ /^-/ && w[q-1] !~ /^(--list|-l|--contains|--merged|--no-merged|--points-at|--sort|--format)$/ && w[q] != "") ok = 0
+    }
+  }
+  if (sub_ == "remote") {
+    ok = (w[m+1] == "" || w[m+1] == "-v")
+    for (q = m + 2; q <= last; q++) if (w[q] != "") ok = 0
+  }
+  if (sub_ == "config") {
+    for (q = m + 1; q <= last; q++) if (w[q] ~ /^(--get|--get-all|--get-regexp|--list|-l|--show-origin)$/) ok = 1
+    for (q = m + 1; q <= last; q++) if (w[q] ~ /^(-e|--edit|--unset|--unset-all|--add|--replace-all|--remove-section|--rename-section|--set|--fixed-value)$/) ok = 0
+  }
+  if (sub_ == "tag") {
+    ok = (w[m+1] == "" || w[m+1] == "-l" || w[m+1] == "--list" || w[m+1] == "-n")
+    for (q = m + 1; q <= last; q++) if (w[q] ~ /^-[dfasumFe]$/ || w[q] ~ /^--(delete|force|annotate|sign|local-user|message|file|edit)/) ok = 0
+  }
+  if (sub_ == "stash") ok = (w[m+1] == "list" || w[m+1] == "show")
+  if (sub_ == "worktree") ok = (w[m+1] == "list")
+  if (sub_ == "reflog") ok = (w[m+1] == "" || w[m+1] == "show")
+  if (sub_ == "notes") ok = (w[m+1] == "" || w[m+1] == "list" || w[m+1] == "show")
+  if (!ok) found("`git " sub_ "` changes the repository; the orchestrator only reads it (status, log, diff, show, blame)")
+}
+
+# find_check(from, last): the arguments of find. See the header for the rules.
+function find_check(from, last,   m, q, t, u, uu, x, pathsec) {
+  pathsec = 1
+  m = from
+  while (m <= last) {
+    u = unq(w[m])
+    if (pathsec && (u ~ /^-/ || u == "!" || w[m] ~ /\\~/)) pathsec = 0
+    if (u == "-delete") found("`find -delete` deletes files")
+    if (u ~ /^-fprint/ || u == "-fls") found("`find " u "` writes a file")
+    if (u ~ /^-(exec|execdir|ok|okdir)$/) {
+      if (m + 1 > last) found("`find " u "` has no command")
+      x = cmdword(w[m + 1])
+      if (x == "") found("`find " u "` runs a command the guard cannot read (quoted, escaped, expanded, or not a plain name)")
+      if (!(x in EXECOK)) found("`find " u " " x "` runs a command that is not on the read-only list")
+      t = 0
+      for (q = m + 2; q <= last; q++) {
+        uu = unq(w[q])
+        if (w[q] == "\\" || uu == ";") { t = q; break }
+        if (uu == "+") {
+          if (w[q - 1] == "\005") { t = q; break }
+          found("`find " u " " x "` has a + that does not directly follow {}; the guard cannot tell where the command ends")
+        }
+        if (uu ~ /^-(delete|fprint|fls|exec|ok)/) found("`find " u " " x "` has a find primary among the command arguments; the guard cannot tell where the command ends")
+      }
+      if (t == 0) found("`find " u " " x "` has no terminator the guard can read (\\; or + after {})")
+      check_reader(x, m + 2, t - 1)
+      m = t + 1
+      continue
+    }
+    if (((w[m] ~ /[$\003]/) || (!pathsec && qdyn(w[m]))) && !(m > from && (unq(w[m - 1]) in VALPRIM)))
+      found("`find` has an expansion where a path or a primary could be; quote the path, write the primary out literally")
+    m++
+  }
+}
+
+# check_reader(v, from, last): the argument checks for listed reader v whose arguments are w[from..last].
+function check_reader(v, from, last,   m, u, np, ok) {
+  if (v in CHECKED) {
+    for (m = from; m <= last; m++)
+      if (dynword(m))
+        found("`" v "` has an expansion ($, a backtick or $( ) in an argument, quoted or not; it could be an option the guard cannot read, so write the argument out literally")
+  }
+  if (v == "unzip") { unzip_check(from, last); return }
+  if (v == "find") { find_check(from, last); return }
+  if (v == "sed" || v == "gsed") { sed_check(from, last); return }
+  if (v == "git") { git_check(from, last); return }
+  if (v in SHELLS) {
+    ok = 0
+    for (m = from; m <= last; m++) {
+      u = w[m]
+      if (u ~ /^\+/) found("`" v "` with a + option can turn the syntax-check mode off")
+      if (u !~ /^-/ || u == "--") break
+      if (u ~ /^-[A-Za-z]*c/) found("`" v " -c` runs inline code the guard cannot inspect")
+      if (u ~ /^-[A-Za-z]*n/) ok = 1
+    }
+    if (!ok) found("`" v "` runs a script; only `" v " -n` (syntax check) is allowed")
+    return
+  }
+  if (v ~ /^(awk|gawk|mawk|nawk)$/) {
+    m = from
+    while (m <= last) {
+      if (w[m] == "") { m++; continue }
+      u = unq(w[m])
+      if (u == "-F" || u == "-v") { m += 2; continue }
+      if (u ~ /^-[Fv]/) { m++; continue }
+      if (u ~ /^-./) found("`" v "` option other than -F and -v; the others read program files, load code, write files or run commands")
+      if (u ~ /[>|@]/ || u ~ /system/) found("`" v "` program or operand text with > | @ or system; the guard cannot tell a string from a redirect, a pipe, an extension load or a command")
+      m++
+    }
+    return
+  }
+  if (v == "curl") {
+    m = from
+    while (m <= last) {
+      if (w[m] == "") { m++; continue }
+      u = unq(w[m])
+      if (u ~ /^-[sSILfiv]+$/ || u ~ /^--(silent|show-error|head|location|fail|include|verbose|compressed)$/) { m++; continue }
+      if (u == "-H" || u == "--header") { m += 2; continue }
+      if (u == "-m" || u == "--max-time" || u == "--connect-timeout") {
+        if (m + 1 > last || unq(w[m + 1]) !~ /^[0-9]+(\.[0-9]+)?$/) found("`curl` timeout option without a plain number")
+        m += 2; continue
+      }
+      if (u ~ /^--(max-time|connect-timeout)=[0-9]+(\.[0-9]+)?$/) { m++; continue }
+      if (u == "-X" || u == "--request") {
+        if (m + 1 > last || unq(w[m + 1]) !~ /^(GET|HEAD)$/) found("`curl -X` other than GET or HEAD can change the server")
+        m += 2; continue
+      }
+      if (u ~ /^https?:\/\/[^ ]+$/) { m++; continue }
+      found("`curl` argument outside the read-only allowlist (-s -S -I -L -f -i -v, -H, -m, -X GET|HEAD, a few long forms, and an http:// or https:// URL)")
+    }
+    return
+  }
+  if (v == "sort") {
+    for (m = from; m <= last; m++) {
+      u = unq(w[m])
+      if ((u ~ /^-[A-Za-z0-9]*o/ && u !~ /^--/) || longopt(u, "output") || longopt(u, "compress-program")) found("`sort` option that writes a file or runs a program")
+    }
+    return
+  }
+  if (v == "tree") {
+    for (m = from; m <= last; m++) {
+      u = unq(w[m])
+      if ((u ~ /^-[A-Za-z0-9]*o/ && u !~ /^--/) || longopt(u, "output")) found("`tree -o` writes a file")
+      if (u ~ /^-[A-Za-z0-9]*R/ && u !~ /^--/) found("`tree -R` writes a 00Tree.html file in each directory")
+    }
+    return
+  }
+  if (v == "uniq") {
+    np = 0
+    for (m = from; m <= last; m++) if (w[m] != "" && unq(w[m]) !~ /^-/) np++
+    if (np > 1) found("`uniq` with two operands writes the second one")
+    return
+  }
+  if (v == "date") {
+    for (m = from; m <= last; m++) {
+      u = unq(w[m])
+      if ((u ~ /^-[A-Za-z]*s/ && u !~ /^--/) || longopt(u, "set")) found("`date -s` sets the clock")
+    }
+    return
+  }
+  if (v == "file") {
+    for (m = from; m <= last; m++) {
+      u = unq(w[m])
+      if ((u ~ /^-[A-Za-z]*C/ && u !~ /^--/) || longopt(u, "compile")) found("`file -C` writes a compiled magic file")
+    }
+    return
+  }
+  if (v == "rg") {
+    for (m = from; m <= last; m++) if (unq(w[m]) ~ /^--(pre|hostname-bin)/) found("`rg --pre` runs a program")
+    return
+  }
+}
+
+BEGIN {
+  UNZIP_MSG = "`unzip` is allowed only with -l, -p, -t, -v or -Z and plain, unquoted archive names"
+  SEDDYN = "`sed` script made with an expansion (a double-quoted or unquoted $); write the script in single quotes"
+  SYSPATH = "^(/usr/local/bin|/usr/bin|/bin|/usr/sbin|/sbin|/opt/homebrew/bin)/[A-Za-z][A-Za-z0-9_.+-]*$"
+
+  # READ: the only commands the orchestrator may run. Everything else is refused.
+  split("ls cat head tail wc grep egrep fgrep rg find diff cmp stat file date pwd which type tree sort uniq cut jq awk gawk mawk nawk sed gsed echo printf test [ sh bash zsh dash ksh git unzip curl cd true false basename dirname realpath readlink du tr nl sleep uname whoami id", a, " ")
+  for (k in a) READ[a[k]] = 1
+  # EXECOK: what find -exec may run. READ without find, cd and [.
+  for (k in READ) if (k != "find" && k != "cd" && k != "[") EXECOK[k] = 1
+  # CHECKED: readers whose unquoted expansion arguments are refused (they could be options).
+  split("sed gsed sort tree curl git uniq date file rg awk gawk mawk nawk sh bash zsh dash ksh", b, " ")
+  for (k in b) CHECKED[b[k]] = 1
+  split("sh bash zsh dash ksh", d, " ")
+  for (k in d) SHELLS[d[k]] = 1
+  split("then do else if elif while until !", e, " ")
+  for (k in e) KEYW[e[k]] = 1
+  split("for select case done fi esac", f, " ")
+  for (k in f) SKIPW[f[k]] = 1
+  split("-name -iname -path -ipath -regex -iregex -wholename -iwholename -lname -ilname -type -xtype -size -mtime -atime -ctime -mmin -amin -cmin -newer -user -group -perm -maxdepth -mindepth -samefile -inum -links -uid -gid -fstype -printf", vp, " ")
+  for (k in vp) VALPRIM[vp[k]] = 1
+  split("status log diff show blame rev-parse ls-files ls-tree grep describe shortlog cat-file rev-list whatchanged help version count-objects merge-base name-rev for-each-ref show-ref check-ignore var", g, " ")
+  for (k in g) GITREAD[g[k]] = 1
+
+  c = ENVIRON["CMD"]
+  gsub(/[\001-\006]/, "?", c)
+  n = length(c)
+  lvl = 0; sk[0] = ""; st[0] = 0; qt[0] = ""; kind[0] = ""; pd[0] = 0; nq = 0; bodies = ""
+  # st[lvl]: 0 = plain, 1 = single quotes, 2 = double quotes
+  for (i = 1; i <= n; i++) {
+    ch = substr(c, i, 1)
+    nx = substr(c, i + 1, 1)
+    if (st[lvl] == 1) {
+      if (ch == "\047") { nq++; QT[nq] = qt[lvl]; QD[nq] = 0; qt[lvl] = ""; sk[lvl] = sk[lvl] "Q\001" nq "\002"; st[lvl] = 0 }
+      else qt[lvl] = qt[lvl] ch
+      continue
+    }
+    if (st[lvl] == 2) {
+      if (ch == "\\") { qt[lvl] = qt[lvl] ch nx; i++; continue }
+      if (ch == "\"") { nq++; QT[nq] = qt[lvl]; QD[nq] = 1; qt[lvl] = ""; sk[lvl] = sk[lvl] "Q\001" nq "\002"; st[lvl] = 0; continue }
+      if (ch == "$" && nx == "(") { push("("); i++; continue }
+      if (ch == "`") { push("`"); continue }
+      qt[lvl] = qt[lvl] ch
+      continue
+    }
+    # plain. An escaped ; becomes the bare find marker "\"; any other escape becomes "\~", plus the
+    # character when it is a letter, digit, _ . / or -, so unq can read \-delete as -delete.
+    if (ch == "\\") {
+      if (nx == ";") sk[lvl] = sk[lvl] "\\"
+      else if (nx ~ /[-A-Za-z0-9_.\/]/) sk[lvl] = sk[lvl] "\\~" nx
+      else sk[lvl] = sk[lvl] "\\~"
+      i++; continue
+    }
+    # Syntax the quote scanner does not model is refused, because the shell and the scanner would
+    # disagree about where a quote opens or closes: a # that starts a word (a comment), a $ followed
+    # by a single quote (an ANSI-C string) and << (a here-document).
+    if (ch == "#" && (i == 1 || substr(c, i - 1, 1) ~ /[ \t\n;&|(){}<>`)]/)) found("a # comment; the guard does not read comments, so none is accepted")
+    if (ch == "$" && nx == "\047") found("a $ followed by a single quote (ANSI-C quoting); the guard does not read it")
+    if (ch == "<" && nx == "<") found("a here-document or here-string (<<); the guard does not read heredoc bodies")
+    if (ch == "\047") { st[lvl] = 1; qt[lvl] = ""; continue }
+    if (ch == "\"") { st[lvl] = 2; qt[lvl] = ""; continue }
+    if (ch == "$" && nx == "(") { push("("); i++; continue }
+    if (ch == "$" && nx == "{") {
+      rest = substr(c, i + 2)
+      q = index(rest, "}")
+      if (q > 0 && substr(rest, 1, q - 1) ~ /^[A-Za-z_][A-Za-z0-9_]*$/) { sk[lvl] = sk[lvl] "\003"; i += q + 1; continue }
+    }
+    if (ch == "(") { pd[lvl]++; sk[lvl] = sk[lvl] ch; continue }
+    if (ch == ")") {
+      if (lvl > 0 && kind[lvl] == "(" && pd[lvl] == 0) { pop(); continue }
+      pd[lvl]--; sk[lvl] = sk[lvl] ch; continue
+    }
+    if (ch == "`") { if (lvl > 0 && kind[lvl] == "`") pop(); else push("`"); continue }
+    sk[lvl] = sk[lvl] ch
+  }
+  # A quote or substitution still open at the end of the input means the scanner and the shell
+  # disagree about the text, so it is refused.
+  if (st[0] != 0 || lvl > 0) found("an unterminated quote or substitution")
+  sk0 = sk[0] "\n" bodies
+
+  # --- redirects ---
+  # Only fd copies (2>&1, >&2, >&-) and writes to /dev/null, /dev/stderr, /dev/stdout and
+  # /dev/tty are removed, and only when the match ends at a word boundary.
+  r = sk0
+  r = strip_redir(r, "[0-9]*>&([0-9]+-?|-)")
+  r = strip_redir(r, "(&|[0-9]*)>>?\\|?[ \t]*/dev/(null|stderr|stdout|tty)")
+  if (index(r, ">") > 0) found("an output redirect (> or >>) writes a file")
+
+  # --- simple commands ---
+  # A standalone find {} placeholder is one word, not a brace group: keep it whole so the find -exec
+  # command reads in full. A {} inside a word is not a placeholder and falls through to the separators.
+  # r already has the harmless redirects (2>&1, >/dev/null) removed, so they are not read as & or > words.
+  s = fname_rewrite(r)
+  gsub(/&&|\|\|/, "\n", s)
+  gsub(/[;|&(){}]/, "\n", s)
+  nseg = split(s, seg, "\n")
+
+  for (si = 1; si <= nseg; si++) {
+    nw = split(seg[si], w, /[ \t]+/)
+    j = 1
+    while (j <= nw && w[j] == "") j++
+    # skip variable assignments and the keywords that introduce a command
+    while (j <= nw) {
+      if (w[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
+        nm = w[j]
+        sub(/=.*/, "", nm)
+        if (nm ~ /^(PATH|IFS|ENV|BASH_ENV|SHELLOPTS|PS4|PROMPT_COMMAND|LD_[A-Z_]+|DYLD_[A-Z_]+|GIT_[A-Z_]+)$/) found("an assignment to " nm " can change what runs")
+        j++; continue
+      }
+      if (w[j] in KEYW) { j++; continue }
+      break
+    }
+    if (j > nw) continue
+    if (w[j] in SKIPW) continue
+    if (w[j] == "command" && (w[j+1] == "-v" || w[j+1] == "-V")) continue
+    v = cmdword(w[j])
+    if (v == "") {
+      shown = w[j]
+      gsub(/[\001-\006]/, "", shown)
+      found("`" shown "` is not a plain command word (quoted, escaped, expanded, or a path outside the system directories); the orchestrator runs only listed read-only commands")
+    }
+    if (!(v in READ)) found("`" v "` is not on the orchestrator read-only command list; delegate it")
+    check_reader(v, j + 1, nw)
+  }
+}
+' 2>/dev/null)"
+AWK_RC=$?
+
+# awk could not run the program: the check is incomplete, so it produces nothing.
+[ "$AWK_RC" -eq 0 ] || skip "awk failed while reading the command"
+
+if [ -n "$REASON" ]; then
+  deny "$REASON"
+fi
+
+exit 0

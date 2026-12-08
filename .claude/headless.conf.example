@@ -1,0 +1,17 @@
+# headless.conf — answers headless runs would otherwise have to ask for.
+# Read as data only. Anything not answered here is NOT assumed: the run stops and asks.
+
+# QA gate (see .claude/commands/qa.md). Leave QA_TARGET empty to forbid QA in headless runs.
+QA_TARGET=
+QA_ENV_NAME=
+QA_ENV_NON_PRODUCTION=no          # yes only if you confirm the target is not production
+QA_TARGET_READY=no                # yes = built, content in place, forms safe, login arranged
+QA_REFERENCE=                     # design file / spec path, or written acceptance criteria
+QA_BROWSER=playwright             # never claude-in-chrome headless
+QA_GUARD_VERIFIED=no               # yes only after you have run check V5 in INSTALL.md and seen each guard refuse
+
+# Deletion and other one-way actions.
+ALLOW_DESTRUCTIVE=no              # never honoured as yes: one-way actions always stop a headless run, whatever the value
+
+# DEVIATION findings from QA: always the operator's call.
+DEVIATION_POLICY=stop             # never honoured as yes: DEVIATION decisions always stop a headless run; there is no auto-accept
