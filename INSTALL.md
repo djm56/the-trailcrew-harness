@@ -10,7 +10,7 @@ How to set up the harness, run it interactively or headless, and check that it w
   - Without `jq`, `.claude/hooks/orchestrator-guard.sh` lets every call through, so the orchestrator write ban is off. The operator kept this fail-open behaviour on 2026-12-04. The fix is to install `jq`.
   - Without `jq` or `tr`, the extra checks in `.claude/hooks/push-guard.sh`, which catch push shapes the prefix-matched allow rules miss, are off; the hook header lists them. The `settings.json` allow and deny rules still apply. The fix is to install `jq`; `tr` is part of every POSIX system.
 - Node.js 18+, only if you use QA. The Playwright MCP server starts through `npx`.
-- `gh` (GitHub CLI), authenticated with `gh auth login`. Optional. Agents use it to open pull requests with `gh pr create` and to read pull requests, checks and CI runs; without it, opening the PR is left to the operator.
+- `gh` (GitHub CLI), authenticated with `gh auth login`. Optional. Agents with `Bash` use it to open pull requests with `gh pr create` and to read pull requests, checks and CI runs; without it, opening the PR is left to the operator.
 
 ## 2. First-time setup
 
