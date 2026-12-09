@@ -1388,6 +1388,150 @@ expect ALLOW "no awk: a command with no gh word passes" "$GHGUARD" "$(gh_as juni
 RUN_PATH=""
 rm -rf "$GHNOJQ" "$GHNOAWK"
 
+echo "== gh-guard.sh: redirections before the command word, and fd copies (fix round 1, C1)"
+while IFS= read -r c; do
+  expect DENY "write tier refuses: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+  expect DENY "read tier refuses: $c"  "$GHGUARD" "$(bash_main "$c")"
+done <<'REDIR'
+>/dev/null gh pr merge 1
+> /dev/null gh pr merge 1
+2>/dev/null gh pr merge 1
+</dev/null gh pr merge 1
+2>&1 gh pr merge 1
+1>&2 gh pr merge 1
+>&2 gh pr merge 1
+&>/dev/null gh pr merge 1
+&>> log.txt gh pr merge 1
+>| log.txt gh pr merge 1
+>> log.txt gh pr merge 1
+<> log.txt gh pr merge 1
+2>&- gh pr merge 1
+3<&0 gh pr merge 1
+gh pr merge 1>/dev/null
+gh pr merge 1 2>/dev/null
+ls > out; 2>/dev/null gh pr merge 1
+REDIR
+while IFS= read -r c; do
+  expect ALLOW "write tier allows: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+  expect ALLOW "read tier allows: $c"  "$GHGUARD" "$(bash_main "$c")"
+done <<'REDIRALLOW'
+>/dev/null gh pr view 1
+2>/dev/null gh pr list
+2>&1 gh issue list
+gh pr view 1 2>/dev/null
+gh pr view 1 >/tmp/out.json 2>&1
+gh api repos/o/r/pulls >out.json
+gh api repos/o/r/pulls 2>/dev/null
+gh api repos/o/r/pulls > out 2>&1
+ls 2>&1 | head -n 1
+REDIRALLOW
+expect_reason "2>/dev/null before pr merge names the Never rule" "$GHGUARD" "$(gh_as junior-developer '2>/dev/null gh pr merge 1')" "merging stays with the operator"
+expect DENY "a redirect target does not hide a REST merge endpoint" "$GHGUARD" "$(gh_as junior-developer 'gh api repos/o/r/pulls/1/merge -X PUT 2>/dev/null')"
+expect_reason "REST merge with a trailing redirect names the endpoint rule" "$GHGUARD" "$(gh_as junior-developer 'gh api repos/o/r/pulls/1/merge -X PUT >out 2>&1')" "merge endpoint"
+
+echo "== gh-guard.sh: function bodies (fix round 1, C1)"
+expect DENY  "function keyword, gh merge in the body, then a call"  "$GHGUARD" "$(gh_as junior-developer 'function f { gh pr merge 1; }; f')"
+expect DENY  "function keyword with parentheses"                    "$GHGUARD" "$(gh_as junior-developer 'function f() { gh pr merge 1; }; f')"
+expect DENY  "function keyword, body on the next line"              "$GHGUARD" "$(gh_as junior-developer "function f${NL}{ gh pr merge 1; }${NL}f")"
+expect DENY  "function keyword, read tier, merge in the body"       "$GHGUARD" "$(bash_main 'function f { gh pr merge 1; }; f')"
+expect DENY  "function keyword, redirect inside the body"           "$GHGUARD" "$(gh_as junior-developer 'function f { 2>/dev/null gh pr merge 1; }; f')"
+expect ALLOW "function keyword, read gh call in the body"           "$GHGUARD" "$(bash_main 'function f { gh pr view 1; }; f')"
+expect ALLOW "function keyword, no gh"                              "$GHGUARD" "$(gh_as junior-developer 'function f { ls; }; f')"
+
+echo "== gh-guard.sh: runners added in fix round 1 (W1). A gh word in the same command refuses it"
+while IFS= read -r c; do
+  expect DENY "junior-developer refuses: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+done <<'RUN2'
+trap 'gh pr merge 1' EXIT
+trap "gh pr merge 1" EXIT
+at now + 1 minute <<< "gh pr merge 1"
+tmux new-session -d gh pr merge 1
+screen -dm gh pr merge 1
+systemd-run --user gh pr merge 1
+unshare -r gh pr merge 1
+nsenter -t 1 -m gh pr merge 1
+taskset 1 gh pr merge 1
+vim -c '!gh pr merge 1' -c q
+vi -c '!gh pr merge 1'
+nvim -c '!gh pr merge 1'
+less +'!gh pr merge 1' notes.txt
+man -P 'gh pr merge 1' ls
+RUN2
+expect_reason "trap names the runner rule" "$GHGUARD" "$(gh_as junior-developer "trap 'gh pr merge 1' EXIT")" "indirect runner"
+
+echo "== gh-guard.sh: a gh word in a file name or in an argument of a runner (W3, allowed)"
+while IFS= read -r c; do
+  expect ALLOW "write tier: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+  expect ALLOW "read tier: $c"  "$GHGUARD" "$(bash_main "$c")"
+done <<'NARROW'
+awk '{print}' gh.log
+sed -n 1p gh.log
+grep gh.txt notes
+xargs cat gh.log
+NARROW
+
+echo "== gh-guard.sh: here-documents (W3). A body is data unless a command could run it"
+TB="$(printf '\t')"
+expect ALLOW "heredoc body with a gh line, read by cat"                 "$GHGUARD" "$(gh_as junior-developer "cat <<EOF${NL}gh pr merge 1${NL}EOF")"
+expect ALLOW "heredoc body with a gh line, read tier"                   "$GHGUARD" "$(bash_main "cat <<EOF${NL}gh pr merge 1${NL}EOF")"
+expect ALLOW "quoted delimiter: a substitution in the body is literal"  "$GHGUARD" "$(gh_as junior-developer "cat <<'EOF'${NL}\$(gh pr merge 1)${NL}EOF")"
+expect ALLOW "heredoc to a file, gh text in the body"                   "$GHGUARD" "$(gh_as junior-developer "cat <<EOF > notes.txt${NL}gh pr view 1${NL}EOF")"
+expect ALLOW "<<- with a tabbed gh line in the body"                    "$GHGUARD" "$(gh_as junior-developer "cat <<-EOF${NL}${TB}gh pr merge 1${NL}${TB}EOF")"
+expect ALLOW "heredoc body with no gh word"                             "$GHGUARD" "$(gh_as junior-developer "cat <<EOF${NL}nothing to see here${NL}EOF")"
+expect ALLOW "commands after the heredoc are judged and pass"          "$GHGUARD" "$(gh_as junior-developer "cat <<EOF${NL}gh pr merge 1${NL}EOF${NL}ls")"
+expect ALLOW "here-string with gh text, read by cat"                    "$GHGUARD" "$(gh_as junior-developer 'cat <<< "gh pr merge 1"')"
+expect DENY  "unquoted body with a substitution naming gh"             "$GHGUARD" "$(gh_as junior-developer "cat <<EOF${NL}\$(gh pr merge 1)${NL}EOF")"
+expect DENY  "unquoted body with a backtick naming gh"                 "$GHGUARD" "$(gh_as junior-developer "cat <<EOF${NL}\`gh pr merge 1\`${NL}EOF")"
+expect DENY  "bash reads a heredoc naming gh"                           "$GHGUARD" "$(gh_as junior-developer "bash <<EOF${NL}gh pr merge 1${NL}EOF")"
+expect DENY  "sh reads a quoted heredoc naming gh"                      "$GHGUARD" "$(gh_as junior-developer "sh <<'EOF'${NL}gh pr merge 1${NL}EOF")"
+expect DENY  "heredoc naming gh piped into sh"                          "$GHGUARD" "$(gh_as junior-developer "cat <<EOF | sh${NL}gh pr merge 1${NL}EOF")"
+expect DENY  "heredoc naming gh piped into grep (a pipe is refused)"    "$GHGUARD" "$(gh_as junior-developer "cat <<EOF | grep x${NL}gh pr merge 1${NL}EOF")"
+expect DENY  "heredoc with no end line, gh in the body"                 "$GHGUARD" "$(gh_as junior-developer "cat <<EOF${NL}gh pr merge 1")"
+expect DENY  "heredoc delimiter never matches (backslash form), gh text" "$GHGUARD" "$(gh_as junior-developer "cat <<\\EOF${NL}EOF${NL}gh pr merge 1")"
+expect DENY  "heredoc on one line with gh, no body"                     "$GHGUARD" "$(gh_as junior-developer 'bash <<EOF gh pr merge 1 EOF')"
+expect DENY  "a gh call after a heredoc is judged"                      "$GHGUARD" "$(gh_as junior-developer "cat <<EOF${NL}x${NL}EOF${NL}gh pr merge 1")"
+expect DENY  "a heredoc in a command with a gh call (stdin not read)"  "$GHGUARD" "$(gh_as junior-developer "cat <<EOF${NL}x${NL}EOF${NL}gh pr view 1")"
+expect DENY  "gh api graphql fed a here-string (stdin not read)"       "$GHGUARD" "$(bash_main "gh api graphql --input - <<< '{\"query\":\"mergePullRequest\"}'")"
+
+echo "== gh-guard.sh: fail closed, fix round 1 (W2). JSON escapes without jq, and awk failure on the decoded command"
+GHNOJQ2="$(mktemp -d)"
+tools_path "$GHNOJQ2" sh cat awk tr grep sed dirname basename
+control "no-jq, sed present (gh-guard JSON escapes)" "$GHNOJQ2" jq sh cat awk tr grep sed dirname basename
+RUN_PATH="$GHNOJQ2"
+expect_raw DENY  "no jq: JSON \\n separates gh from the command before it" "$GHGUARD" '{"tool_name":"Bash","tool_input":{"command":"echo x\ngh pr merge 1"}}'
+expect_raw DENY  "no jq: JSON \\t separates gh"                             "$GHGUARD" '{"tool_name":"Bash","tool_input":{"command":"echo x\tgh pr merge 1"}}'
+expect_raw DENY  "no jq: JSON \\r separates gh"                             "$GHGUARD" '{"tool_name":"Bash","tool_input":{"command":"echo x\rgh pr merge 1"}}'
+# BS is one backslash. The \u text is built from it, so the escape reaches the hook as written in the JSON.
+BS='\'
+UJ1='{"tool_name":"Bash","tool_input":{"command":"'"${BS}"'u0067h pr merge 1"}}'
+UJ2='{"tool_name":"Bash","tool_input":{"command":"'"${BS}"'u0041 ls"}}'
+expect_raw DENY  "no jq: a \\u escape that spells gh is refused, since it cannot be decoded here" "$GHGUARD" "$UJ1"
+expect_raw DENY  "no jq: a \\u escape with no gh word is refused too" "$GHGUARD" "$UJ2"
+expect_raw ALLOW "no jq: newline-separated commands with no gh"            "$GHGUARD" '{"tool_name":"Bash","tool_input":{"command":"ls\necho hi"}}'
+RUN_PATH=""
+GHNOJQ3="$(mktemp -d)"
+tools_path "$GHNOJQ3" sh cat awk tr grep dirname basename
+control "no-jq, no sed (gh-guard substring fallback): jq" "$GHNOJQ3" jq sh cat awk tr grep dirname basename
+control "no-jq, no sed (gh-guard substring fallback): sed" "$GHNOJQ3" sed sh cat awk tr grep dirname basename
+RUN_PATH="$GHNOJQ3"
+expect_raw DENY  "no jq, no sed: a gh substring refuses"                   "$GHGUARD" '{"tool_name":"Bash","tool_input":{"command":"echo x\ngh pr merge 1"}}'
+RUN_PATH=""
+GHFAILAWK="$(mktemp -d)"
+tools_path "$GHFAILAWK" sh cat jq sed tr grep dirname basename
+printf '#!/bin/sh\nexit 2\n' > "$GHFAILAWK/awk"
+chmod +x "$GHFAILAWK/awk"
+RUN_PATH="$GHFAILAWK"
+expect DENY  "awk exits non-zero: gh pr merge refused on the decoded command" "$GHGUARD" "$(gh_as junior-developer 'gh pr merge 1')"
+expect ALLOW "awk exits non-zero: a command with no gh passes"              "$GHGUARD" "$(gh_as junior-developer 'ls -la')"
+RUN_PATH=""
+rm -rf "$GHNOJQ2" "$GHNOJQ3" "$GHFAILAWK"
+
+echo "== gh-guard.sh and orchestrator-guard.sh agree on the redirect cases (W4, the orchestrator is a read-tier caller)"
+expect ALLOW "orchestrator-guard: gh api read with a redirect target"     "$GUARD" "$(bash_main 'gh api repos/o/r/pulls 2>/dev/null')"
+expect DENY  "orchestrator-guard: a file redirect is refused (no output redirects to files; not a gh rule)" "$GUARD" "$(bash_main 'gh api repos/o/r/pulls > out.json')"
+expect ALLOW "orchestrator-guard: gh api read, no redirect"               "$GUARD" "$(bash_main 'gh api repos/o/r/pulls')"
+expect DENY  "orchestrator-guard: gh pr merge behind 2>/dev/null"        "$GUARD" "$(bash_main '2>/dev/null gh pr merge 1')"
+
 # ---------------------------------------------------------------------------------------
 echo "== qa-guard.sh"
 # A throwaway project root with its own qa.conf. CLAUDE_PROJECT_DIR points the guard at it.

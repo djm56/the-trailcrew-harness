@@ -28,11 +28,19 @@
 #     backticks, which are judged as commands in their own right, and after find -exec, -execdir, -ok and
 #     -okdir. Leading VAR=value words and the keywords if, then, do, else, while, until, ! and the braces { } are
 #     skipped to reach the command word.
+#   - Redirections. The operators n> n>> n< n<> n>| n>&m &> &>> <& and here-strings (<<<) are removed with their
+#     targets before the command is split, as strip_redirs does in the lib's scanner. So the command word after
+#     2>/dev/null, or after the & of 2>&1, is read, and a redirect target is never a gh argument. A redirect
+#     cannot change what gh runs, so only the command and its arguments are judged.
+#   - Functions. The function keyword and its name are skipped to reach the body, which is judged like any
+#     other command. function f { gh pr merge 1; }; f is refused at the definition.
 #   - Indirect runners. When a command word is a runner that can start another program (xargs, env, command,
 #     exec, eval, nohup, timeout, nice, time, sudo, sh, bash, zsh, dash and ksh, with more of the same kind:
-#     doas, su, watch, flock, source, make, the common interpreters and ssh and docker), and a gh word
-#     appears anywhere in the same command, the whole command is refused. A git command is a runner only
-#     when it has -c, --config-env, --exec-path or an alias. word, since those run a program.
+#     doas, su, watch, flock, source, make, the common interpreters and ssh and docker, and trap, at, tmux,
+#     screen, systemd-run, unshare, nsenter, taskset, vim, vi, nvim, less and man), and a gh word appears
+#     anywhere in the same command, the whole command is refused. A gh word is a word that ends at gh: gh.log
+#     and gh/ are file names, not gh, so awk '{print}' gh.log passes. A git command is a runner only when it
+#     has -c, --config-env, --exec-path or an alias. word, since those run a program.
 #   - Expansions. A gh argument holding $, a backtick or $( ), quoted or not, is refused: it could be an
 #     option or a body the guard cannot read. A command word that is an expansion is refused when the command
 #     text holds a gh word.
@@ -45,17 +53,26 @@
 #     runs gh (or may hold a gh word): GH_*, GITHUB_*, GIT_*, LD_*, DYLD_*, PATH, IFS, HOME, XDG_CONFIG_HOME,
 #     PAGER, EDITOR, VISUAL, BROWSER, SHELL and the names orchestrator-guard.sh refuses. The assignment can
 #     be a prefix, or a word such as export GH_HOST=x.
-#   - Syntax the scanner does not model: a here-document (<<), ANSI-C quoting ($'...'), and a quote or
-#     substitution left open. A command with no gh word in it passes. One that may hold a gh word is refused,
-#     because the guard cannot read it. "May hold a gh word" means gh appears as a word once quotes and
-#     backslashes are removed, or the text has a backslash inside ANSI-C quoting.
+#   - Here-documents and here-strings. A here-document's body is taken out of the command: it is data for the
+#     command it feeds, not commands, and the commands after its end line are judged. A body that holds gh is
+#     allowed when nothing could run it: no gh call, no expansion in an unquoted body ($ or a backtick), no runner
+#     and no pipe in the command. Otherwise the command is refused (cat <<EOF | sh, bash <<EOF, or $(gh ...) in an
+#     unquoted body). A here-string is treated the same way. A body with no end line is refused when the text
+#     could hold gh.
+#   - Syntax the scanner does not model: ANSI-C quoting ($'...'), and a quote or substitution left open. A command
+#     with no gh word in it passes. One that may hold a gh word is refused, because the guard cannot read it.
+#     "May hold a gh word" means gh appears as a word once quotes and backslashes are removed, or the text has a
+#     backslash inside ANSI-C quoting.
 #   - A command with no gh word exits 0 with no output.
 #
 # Failing closed, for gh only. This is a deliberate exception to the fail-open decision of 2026-12-04, which
 # orchestrator-guard.sh and push-guard.sh keep. When jq or awk is missing, when the input is not a JSON object,
 # when the shared lib is missing, empty or unreadable, or when awk fails while reading the command, the check
 # cannot finish. If the raw input text holds gh as a word, the call is refused with exit 2. Otherwise the
-# hook exits 0, as the other hooks do. A failure of the lib therefore switches gh off, and nothing else.
+# hook exits 0, as the other hooks do. A failure of the lib therefore switches gh off, and nothing else. The
+# raw text is read with its JSON escapes in view: \n, \t, \r, \f and \b count as word breaks, and a \uXXXX
+# escape refuses the call outright, since its character cannot be decoded without jq. When awk fails, the
+# check reads the decoded command, not the raw input.
 #
 # A refusal prints a permissionDecision "deny" object on stdout, the same reason on stderr, and exits 2. The
 # shape is the one push-guard.sh uses, so the reason reaches the model whichever channel Claude Code reads.
@@ -73,6 +90,14 @@
 #     such a body in single quotes, or in a file with --body-file.
 #   - A backslash in a gh argument is refused, inside double quotes too, by the lib's escape rule. A body with
 #     a backslash in it goes in a file (--body-file) or is written without one.
+#   - A heredoc or here-string with gh in its body is refused whenever a gh call sits in the same command, since
+#     the guard does not read what gh receives on stdin. A pipe in such a command is refused too, because the
+#     piped program is not read. Both are over-refusals by design.
+#   - A program that a runner or a pipe starts and that is not in the runner list (fish, for example) is not
+#     read; a gh word in a heredoc it is fed is not seen. The runner list is the boundary, as above.
+#   - Out of scope for this hook, and not fixed here: a body piped on stdin into gh from a secret file
+#     (-F - with a pipe from a .env file) is not seen; a command word assembled from expansions when the command
+#     text has no gh word; sharing this scanner with orchestrator-guard.sh, which keeps its own copy.
 
 # ALLOWED: the form every refusal points back to.
 ALLOWED="gh calls are judged by tier (.claude/hooks/lib/gh-rules.awk); merging, approving and the other Never items stay with the operator."
@@ -89,24 +114,30 @@ deny() {
   exit 2
 }
 
-# gh_word_raw: 0 when the raw input text holds gh as a word, once quotes and backslashes are removed. It uses
-# only tr and grep, so it works when jq and awk are missing. Without tr or grep it falls back to a plain
-# substring test, which refuses more, never less.
-gh_word_raw() {
-  if command -v tr >/dev/null 2>&1 && command -v grep >/dev/null 2>&1; then
-    printf '%s' "$INPUT" | tr -d '"\\\047' | grep -Eq '(^|[^A-Za-z0-9_])gh($|[^A-Za-z0-9_-])'
+# raw_names_gh <text>: 0 when text could hold a gh call. It is the check that runs without jq or awk, so it reads
+# text as it is. Quotes and backslashes are removed first, so g"h" and g\h count. The JSON escapes for newline, tab,
+# carriage return, form feed and backspace become spaces, since each ends a word in the command; a newline in
+# the command ends a command. A \uXXXX escape is refused outright, because its character cannot be read here.
+# It uses only sed, tr and grep. Without them it falls back to a substring test, which refuses more, never less.
+raw_names_gh() {
+  case "$1" in
+    *'\u'[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]*) return 0 ;;
+  esac
+  if command -v sed >/dev/null 2>&1 && command -v tr >/dev/null 2>&1 && command -v grep >/dev/null 2>&1; then
+    printf '%s' "$1" | sed 's/\\[nrtfb]/ /g' | tr -d '"\\\047' | grep -Eq '(^|[^A-Za-z0-9_])gh($|[^A-Za-z0-9_-])'
   else
-    case "$INPUT" in
+    case "$1" in
       *gh*) return 0 ;;
     esac
     return 1
   fi
 }
 
-# failsafe <note>: the check cannot run. A call whose raw text names gh is refused; any other call passes.
+# failsafe <note> [text]: the check cannot run. A call whose text names gh is refused; any other call passes. The
+# text is the raw input unless the caller passes one; the awk-failure path passes the decoded command.
 failsafe() {
-  if gh_word_raw; then
-    deny "gh-guard could not finish its check ($1), and the call names gh, so gh is refused until the check can run"
+  if raw_names_gh "${2-$INPUT}"; then
+    deny "gh-guard could not finish its check ($1), and the call may name gh, so the call is refused until the check can run"
   fi
   printf '[gh-guard.sh] check skipped: %s\n' "$1" >&2
   exit 0
@@ -197,13 +228,28 @@ function pop() {
   else sk[lvl] = sk[lvl] "\003"
 }
 
-# gh_maybe(): true when the command text could hold a gh call the scanner cannot place. Quotes and backslashes
-# are removed first, so g"h" and g\h count. The word must stand alone on the right, so gh-guard and github do
-# not count; on the left any non-word character counts, so ${x:-gh} does.
-function gh_maybe(   s) {
-  s = ENVIRON["CMD"]
+# gh_text(s): true when s holds gh as a word, once quotes and backslashes are removed, so g"h" and g\h count. On the
+# left any non-word character counts, so ${x:-gh} and xargs gh do. On the right the name must end: gh-guard,
+# github, gh.log (a file) and gh/ (a directory) do not count. A runner refusal only fires on a gh word, so this
+# keeps awk '{print}' gh.log allowed while xargs gh still refuses.
+function gh_text(s) {
   gsub(/[\047"\\]/, "", s)
-  return (s ~ /(^|[^A-Za-z0-9_])gh($|[^A-Za-z0-9_-])/)
+  return (s ~ /(^|[^A-Za-z0-9_])gh($|[^A-Za-z0-9_.\/-])/)
+}
+
+# gh_maybe(): gh_text on the whole command, the test for a gh word the scanner cannot place.
+function gh_maybe() {
+  return gh_text(ENVIRON["CMD"])
+}
+
+# strip_redirs(s): removes the redirections from the skeleton, each with its target: n> n>> n< n<> n>| n>&m &> &>>
+# <& and here-strings (<<<). The digit before an operator is taken with it. A redirection is not a command word,
+# and its target is a file, not an argument of the command. Removing them first stops the & of 2>&1 from splitting
+# the command, and stops /dev/null being read as a command word. Each pass turns one operator into a space, so it ends.
+function strip_redirs(s) {
+  while (match(s, /[0-9]*(&>>|&>|>>|>\||>&|<&|<<<|<>|>|<)[ \t]*[^ \t;|&()\n]*/))
+    s = substr(s, 1, RSTART - 1) " " substr(s, RSTART + RLENGTH)
+  return s
 }
 
 # glob_is_gh(p): true when the unquoted glob p, read as the last path component, could match the name gh.
@@ -255,7 +301,7 @@ function gh_call(from, last,   m) {
 BEGIN {
   # RUN: command words that can start another program from their arguments. A gh word in the same command
   # refuses the command. Extends the brief list with the common interpreters and wrappers.
-  split("xargs env command exec eval nohup timeout nice time sudo doas su runuser chroot setsid stdbuf ionice flock watch busybox strace script parallel sh bash zsh dash ksh source . builtin coproc alias make npm npx yarn pnpm bun deno node python python3 perl ruby php lua awk gawk mawk nawk sed gsed tclsh osascript ssh docker", rn, " ")
+  split("xargs env command exec eval nohup timeout nice time sudo doas su runuser chroot setsid stdbuf ionice flock watch busybox strace script parallel sh bash zsh dash ksh source . builtin coproc alias make npm npx yarn pnpm bun deno node python python3 perl ruby php lua awk gawk mawk nawk sed gsed tclsh osascript ssh docker trap at tmux screen systemd-run unshare nsenter taskset vim vi nvim less man", rn, " ")
   for (k in rn) RUN[rn[k]] = 1
   # ENVBAD: names that are refused as assignments when the command runs gh, besides the patterns in gh_envbad.
   split("PATH IFS ENV BASH_ENV SHELLOPTS PS4 PROMPT_COMMAND HOME XDG_CONFIG_HOME PAGER EDITOR VISUAL BROWSER SHELL", ev, " ")
@@ -271,6 +317,10 @@ BEGIN {
   n = length(c)
   lvl = 0; sk[0] = ""; st[0] = 0; qt[0] = ""; kind[0] = ""; pd[0] = 0; nq = 0; bodies = ""
   unmod = ""; ansi = 0
+  # Here-documents: npend bodies wait for the newline that ends their command. PDL is the delimiter, PDT is 1 for
+  # <<- (leading tabs ignored), PDQ is 1 for a quoted delimiter (the body is not expanded). HDB collects the bodies;
+  # hd_dyn is set when an unquoted body holds $ or a backtick; hd_here when a here-string is present.
+  npend = 0; HDB = ""; hd_seen = 0; hd_here = 0; hd_dyn = 0
   for (i = 1; i <= n; i++) {
     ch = substr(c, i, 1)
     nx = substr(c, i + 1, 1)
@@ -295,8 +345,29 @@ BEGIN {
       else sk[lvl] = sk[lvl] "\\~"
       i++; continue
     }
+    # A here-string keeps its operator in the skeleton; strip_redirs removes it with its word. A here-document is
+    # read here: the operator and the delimiter word become a space, and the body is taken at the newline (below).
+    if (ch == "<" && nx == "<" && substr(c, i + 2, 1) == "<") { hd_seen = 1; hd_here = 1; sk[lvl] = sk[lvl] "<<<"; i += 2; continue }
+    if (ch == "<" && nx == "<") {
+      hd_seen = 1
+      hj = i + 2; htab = 0
+      if (substr(c, hj, 1) == "-") { htab = 1; hj++ }
+      while (substr(c, hj, 1) == " " || substr(c, hj, 1) == "\t") hj++
+      hw = substr(c, hj, 1); hq = 0
+      if (hw == "\047" || hw == "\"") {
+        hk = index(substr(c, hj + 1), hw)
+        if (hk == 0) { if (unmod == "") unmod = "an unclosed here-document delimiter"; break }
+        hdl = substr(c, hj + 1, hk - 1); hq = 1; hj = hj + hk + 1
+      } else {
+        hdl = ""
+        while (hj <= n && substr(c, hj, 1) ~ /[^ \t\n;|&()<>]/) { hdl = hdl substr(c, hj, 1); hj++ }
+      }
+      npend++; PDL[npend] = hdl; PDT[npend] = htab; PDQ[npend] = hq
+      sk[lvl] = sk[lvl] " "
+      i = hj - 1
+      continue
+    }
     # Syntax the scanner does not model. The command is then judged by gh_maybe alone, below.
-    if (ch == "<" && nx == "<" && unmod == "") unmod = "a here-document"
     if (ch == "$" && nx == "\047") { ansi = 1; if (unmod == "") unmod = "ANSI-C quoting" }
     if (ch == "\047") { st[lvl] = 1; qt[lvl] = ""; continue }
     if (ch == "\"") { st[lvl] = 2; qt[lvl] = ""; continue }
@@ -312,8 +383,33 @@ BEGIN {
       pd[lvl]--; sk[lvl] = sk[lvl] ch; continue
     }
     if (ch == "`") { if (lvl > 0 && kind[lvl] == "`") pop(); else push("`"); continue }
+    # The newline that ends a command with a pending here-document. The bodies start after it, one per delimiter in
+    # order. Each runs to a line that is the delimiter (leading tabs ignored for <<-), which is consumed too. A body
+    # with no such line is not closed, so the text is refused when it could hold gh (see unmod below).
+    if (ch == "\n" && npend > 0) {
+      sk[lvl] = sk[lvl] "\n"
+      hp = i + 1
+      for (hh = 1; hh <= npend; hh++) {
+        hdone = 0
+        while (hp <= n) {
+          hz = index(substr(c, hp), "\n")
+          hl = (hz == 0) ? substr(c, hp) : substr(c, hp, hz - 1)
+          hp = (hz == 0) ? n + 1 : hp + hz
+          hcmp = hl
+          if (PDT[hh]) sub(/^\t+/, "", hcmp)
+          if (hcmp == PDL[hh]) { hdone = 1; break }
+          HDB = HDB hl "\n"
+          if (!PDQ[hh] && hl ~ /[$`]/) hd_dyn = 1
+        }
+        if (!hdone && unmod == "") unmod = "a here-document with no end line"
+      }
+      npend = 0
+      i = hp - 1
+      continue
+    }
     sk[lvl] = sk[lvl] ch
   }
+  if (unmod == "" && npend > 0) unmod = "a here-document with no body"
   if (unmod == "" && (st[0] != 0 || lvl > 0)) unmod = "an open quote or substitution"
   if (unmod != "") {
     # The guard cannot read this text. It refuses only when the text could hold gh; otherwise there is no gh to judge.
@@ -321,11 +417,12 @@ BEGIN {
       found("the command holds syntax the guard does not read (" unmod ") and may hold a gh call; write a body to a file and pass --body-file, or use --body")
     exit
   }
-  sk0 = sk[0] "\n" bodies
+  sk0 = strip_redirs(sk[0] "\n" bodies)
 
   # --- simple commands ---
   # { and } are not separators here. They stay in their words, so a brace expansion such as {-a,} is seen as
   # a word and refused, not split away from the gh call it belongs to. { and } as reserved words are keywords.
+  # Redirections were removed by strip_redirs, so the & of 2>&1 is not a separator here.
   s = sk0
   gsub(/&&|\|\|/, "\n", s)
   gsub(/[;|&()]/, "\n", s)
@@ -346,6 +443,9 @@ BEGIN {
     }
     while (j <= nw) {
       if (w[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { j++; continue }
+      # function NAME [()] opens a function body. The name is skipped; the body follows, and its commands are split
+      # out and judged like any others (a gh call in it is refused at its definition).
+      if (w[j] == "function") { j += 2; continue }
       if (w[j] in KEYW) { j++; continue }
       break
     }
@@ -391,6 +491,12 @@ BEGIN {
     found("a command word that is an expansion, in a command that holds a gh word, cannot be read; run gh as its own command")
   if (envbad != "" && (gh_seen || gh_maybe()))
     found("an assignment to " envbad " can change where gh goes or what runs; gh runs with its environment as it is")
+  # A here-document or here-string is stdin the guard does not read. It is refused when a gh call, an expansion or
+  # a runner could take it. A body that could hold gh is refused when an expansion, a runner or a pipe could run it.
+  # Otherwise (cat <<EOF with a gh line in the body, for instance) the body is data, and the commands around it are judged.
+  hd_gh = gh_text(HDB) || (hd_here && gh_maybe())
+  if (hd_seen && (gh_seen || dyn_cmd || dyn_gh || (hd_gh && (hd_dyn || runner_seen || index(sk0, "|") > 0))))
+    found("a here-document or here-string feeds a command that could run gh (a gh call, an expansion, a runner or a pipe), so its text cannot be judged; write the body to a file and pass --body-file, or use --body")
 }
 '
 
@@ -400,7 +506,7 @@ $AWK_GH" 2>/dev/null)"
 AWK_RC=$?
 
 # awk could not finish the program: the check is incomplete, so it fails closed for gh.
-[ "$AWK_RC" -eq 0 ] || failsafe "awk failed while reading the command"
+[ "$AWK_RC" -eq 0 ] || failsafe "awk failed while reading the command" "$CMD"
 
 if [ -n "$REASON" ]; then
   deny "$REASON"
