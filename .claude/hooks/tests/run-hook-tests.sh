@@ -17,6 +17,9 @@
 # ORCH_GUARD=<path> runs the orchestrator cases against that file instead of the real guard. It is
 # how a mutated copy of the guard is tested: the cases that refuse the deleted rule must flip.
 # PUSH_GUARD=<path> does the same for the push-guard cases.
+# TRAILCREW_GH_RULES_LIB=<path> is read by orchestrator-guard.sh as the shared gh rules file (lib/gh-rules.awk).
+# The suite sets it only for the gh-rules-missing cases, through RUN_GH_LIB, and passes an empty value everywhere
+# else so the real lib is used. Nothing outside this suite should set it.
 #
 # Orchestrator Bash cases come in pairs: DENY cases for a refusal rule, and ALLOW cases for the same
 # parse shapes with a listed reader, so a parser bug cannot hide behind a blanket refusal.
@@ -40,10 +43,13 @@ FAIL=0
 RUN_PATH=""
 # RUN_HOME: when set (even to empty), the hook under test runs with this HOME. Unset means the real HOME.
 # It is unset outside the empty-HOME cases.
+# RUN_GH_LIB: the gh rules file the orchestrator guard loads (TRAILCREW_GH_RULES_LIB). Empty means the real
+# lib next to the guard. Always passed, so an ambient value in the caller's environment cannot leak in.
+RUN_GH_LIB=""
 
 # run <hook> <json> -> sets OUT, RC and RESULT (ALLOW | DENY | ERROR)
 run() {
-  OUT="$(printf '%s' "$2" | HOME="${RUN_HOME-$HOME}" PATH="${RUN_PATH:-$PATH}" "$SH" "$1" 2>/dev/null)"
+  OUT="$(printf '%s' "$2" | HOME="${RUN_HOME-$HOME}" PATH="${RUN_PATH:-$PATH}" TRAILCREW_GH_RULES_LIB="$RUN_GH_LIB" "$SH" "$1" 2>/dev/null)"
   RC=$?
   if [ -z "$OUT" ] && [ "$RC" -eq 0 ]; then
     RESULT=ALLOW
@@ -629,7 +635,19 @@ for c in \
   "gh api -H 'Accept: application/vnd.github+json' repos/o/r" \
   "gh api --header 'Accept: application/vnd.github+json' repos/o/r" \
   'gh pr checks 12 --json name,state' \
-  "gh pr view 1 --json state --jq '.a\.b'"
+  "gh pr view 1 --json state --jq '.a\.b'" \
+  'gh issue list' 'gh label list' 'gh issue list --state open --label bug' 'gh issue view 12' \
+  'gh issue view 12 --comments' 'gh pr view 12 --comments' 'gh issue status' 'gh -R o/r issue list' \
+  'gh repo view' 'gh repo view o/r --json name' \
+  'gh release list' 'gh release view v1.0' \
+  'gh workflow list' 'gh workflow view ci.yml' \
+  'gh project list --owner o' 'gh project view 1 --owner o' 'gh project item-list 1 --owner o' \
+  'gh project field-list 1 --owner o' \
+  'gh search issues fix --repo o/r' 'gh search code func' 'gh search commits fix' \
+  'gh search repos tool' 'gh search prs --author @me' \
+  'gh auth status' 'gh auth status --active' 'gh auth status --hostname github.com' \
+  'gh api repos/o/r/issues' 'gh api repos/o/r/issues/1/comments' 'gh api repos/o/r/labels' \
+  "gh api graphql -f query='{ repository(owner: \"o\", name: \"r\") { name } }'"
 do
   expect ALLOW "$c" "$GUARD" "$(bash_main "$c")"
 done
@@ -637,10 +655,10 @@ done
 echo "== orchestrator-guard.sh: gh write forms and unlisted subcommands (refused)"
 for c in \
   'gh pr merge 1' 'gh pr comment 1 -b x' 'gh pr checkout 1' 'gh pr review 1 -a' 'gh pr close 1' \
-  'gh pr create' 'gh pr edit 1 --title x' 'gh issue list' 'gh repo delete x' 'gh release create v1' \
+  'gh pr create' 'gh pr edit 1 --title x' 'gh issue create -t x' 'gh repo delete x' 'gh release create v1' \
   'gh workflow run ci' 'gh run rerun 123' 'gh run cancel 123' 'gh run delete 123' 'gh run download 123' \
   'gh run watch 123' 'gh secret list' 'gh variable list' 'gh auth token' 'gh config get x' \
-  'gh gist create f' 'gh label list' 'gh cache list' 'gh browse' 'gh codespace list' 'gh ssh-key list' \
+  'gh gist create f' 'gh label create x' 'gh cache list' 'gh browse' 'gh codespace list' 'gh ssh-key list' \
   'gh pr view 1 --web' 'gh pr view 1 -w' 'gh run list -w ci' \
   'gh api -X POST repos/o/r/issues' 'gh api --method=DELETE x' 'gh api -XPUT repos/x' 'gh api -X=PATCH repos/x' \
   'gh api repos/o/r/issues -f title=x' 'gh api repos/o/r/issues -fk=v' 'gh api repos/o/r/issues --field=k=v' \
@@ -656,6 +674,50 @@ do
 done
 # A bare gh is also refused by the subcommand list, so only its reason pins the no-subcommand rule.
 expect_reason "gh with no subcommand" "$GUARD" "$(bash_main 'gh')" "with no subcommand"
+
+# The Never list (lib/gh-rules.awk, gh_never, gh_merge_path, gh_text_flags). Each case is refused in every
+# tier, and each one pins its reason, so the rule that refuses it is the one that has to fire.
+echo "== orchestrator-guard.sh: gh Never list (refused in every tier, reason pinned)"
+expect_reason "pr merge with --auto"                   "$GUARD" "$(bash_main 'gh pr merge 1 --auto')" "merging stays with the operator"
+expect_reason "pr merge with --admin --squash"         "$GUARD" "$(bash_main 'gh pr merge 1 --admin --squash')" "merging stays with the operator"
+expect_reason "pr review --approve"                    "$GUARD" "$(bash_main 'gh pr review 1 --approve')" "approving stays with the operator"
+expect_reason "pr review -a with a body"               "$GUARD" "$(bash_main 'gh pr review 1 -a -b ok')" "approving stays with the operator"
+expect_reason "api REST merges path"                   "$GUARD" "$(bash_main 'gh api repos/o/r/merges')" "merge endpoint"
+expect_reason "api merges path as POST"                "$GUARD" "$(bash_main 'gh api repos/o/r/merges -X POST')" "merge endpoint"
+expect_reason "api pulls/N/merge path"                 "$GUARD" "$(bash_main 'gh api repos/o/r/pulls/12/merge')" "merge endpoint"
+expect_reason "api pulls/N/merge with leading slash and query" "$GUARD" "$(bash_main 'gh api /repos/o/r/pulls/12/merge?x=1')" "merge endpoint"
+expect_reason "api merge path in upper case"           "$GUARD" "$(bash_main 'gh api REPOS/O/R/PULLS/12/MERGE')" "merge endpoint"
+expect_reason "graphql mergePullRequest text"          "$GUARD" "$(bash_main 'gh api graphql -f query=mergePullRequest')" "names a merge mutation"
+expect_reason "graphql enablePullRequestAutoMerge text" "$GUARD" "$(bash_main 'gh api graphql -F query=enablePullRequestAutoMerge')" "names a merge mutation"
+expect_reason "graphql mergeBranch text in upper case" "$GUARD" "$(bash_main 'gh api graphql -f query=MERGEBRANCH')" "names a merge mutation"
+expect_reason "repo edit"                              "$GUARD" "$(bash_main 'gh repo edit o/r --visibility public')" "repository settings stay with the operator"
+expect_reason "repo archive"                           "$GUARD" "$(bash_main 'gh repo archive o/r')" "repository settings stay with the operator"
+expect_reason "repo rename"                            "$GUARD" "$(bash_main 'gh repo rename new')" "repository settings stay with the operator"
+expect_reason "repo unarchive"                         "$GUARD" "$(bash_main 'gh repo unarchive o/r')" "repository settings stay with the operator"
+expect_reason "ruleset list"                           "$GUARD" "$(bash_main 'gh ruleset list')" "rulesets and branch protection"
+expect_reason "ruleset view"                           "$GUARD" "$(bash_main 'gh ruleset view 1')" "rulesets and branch protection"
+expect_reason "secret set"                             "$GUARD" "$(bash_main 'gh secret set X')" "secrets stay with the operator"
+expect_reason "variable set"                           "$GUARD" "$(bash_main 'gh variable set X -b v')" "variables stay with the operator"
+expect_reason "auth login"                             "$GUARD" "$(bash_main 'gh auth login')" "credentials stay with the operator"
+expect_reason "auth logout"                            "$GUARD" "$(bash_main 'gh auth logout')" "credentials stay with the operator"
+expect_reason "auth refresh"                           "$GUARD" "$(bash_main 'gh auth refresh')" "credentials stay with the operator"
+expect_reason "auth setup-git"                         "$GUARD" "$(bash_main 'gh auth setup-git')" "credentials stay with the operator"
+expect_reason "auth switch"                            "$GUARD" "$(bash_main 'gh auth switch')" "credentials stay with the operator"
+expect_reason "auth status -t prints the token"        "$GUARD" "$(bash_main 'gh auth status -t')" "prints the token"
+expect_reason "auth status --show-token"               "$GUARD" "$(bash_main 'gh auth status --show-token')" "prints the token"
+expect_reason "alias list"                             "$GUARD" "$(bash_main 'gh alias list')" "aliases can run any command"
+expect_reason "extension list"                         "$GUARD" "$(bash_main 'gh extension list')" "extensions can run any program"
+expect_reason "config set"                             "$GUARD" "$(bash_main 'gh config set editor vim')" "gh config set"
+expect_reason "release delete"                         "$GUARD" "$(bash_main 'gh release delete v1')" "releases stay with the operator"
+expect_reason "release edit"                           "$GUARD" "$(bash_main 'gh release edit v1')" "releases stay with the operator"
+expect_reason "release upload"                         "$GUARD" "$(bash_main 'gh release upload v1 f')" "releases stay with the operator"
+expect_reason "workflow enable"                        "$GUARD" "$(bash_main 'gh workflow enable ci')" "running or switching workflows"
+expect_reason "workflow disable"                       "$GUARD" "$(bash_main 'gh workflow disable ci')" "running or switching workflows"
+expect_reason "issue edit --add-assignee copilot"      "$GUARD" "$(bash_main 'gh issue edit 1 --add-assignee copilot')" "assigning an issue or PR to Copilot"
+expect_reason "issue edit --add-assignee @copilot"     "$GUARD" "$(bash_main 'gh issue edit 1 --add-assignee @copilot')" "assigning an issue or PR to Copilot"
+expect_reason "pr edit --add-assignee Copilot (case)"  "$GUARD" "$(bash_main 'gh pr edit 1 --add-assignee Copilot')" "assigning an issue or PR to Copilot"
+expect_reason "pr edit --add-assignee=alice,@COPILOT"  "$GUARD" "$(bash_main 'gh pr edit 1 --add-assignee=alice,@COPILOT')" "assigning an issue or PR to Copilot"
+expect_reason "pr create --assignee copilot (inherits the rule)" "$GUARD" "$(bash_main 'gh pr create --assignee copilot')" "assigning an issue or PR to Copilot"
 
 echo "== orchestrator-guard.sh: gh commands refused by the generic redirect and expansion checks (not gh_check)"
 for c in \
@@ -696,6 +758,43 @@ expect_reason "gh api graphql field without =" "$GUARD" "$(bash_main 'gh api gra
 
 echo "== orchestrator-guard.sh: GITHUB_ assignment on a non-gh command (refused)"
 expect DENY "GITHUB_X=1 ls" "$GUARD" "$(bash_main 'GITHUB_X=1 ls')"
+
+# The shared gh rules file is missing, empty, unreadable (a directory here: cat cannot read it) or broken (awk
+# cannot parse it). gh must be refused in each case, with the stub's reason. Other commands keep their verdicts.
+# The tests point TRAILCREW_GH_RULES_LIB at these files through RUN_GH_LIB. A control case first shows the
+# real lib is what the default path finds, so the cases cannot pass by pointing at nothing.
+echo "== orchestrator-guard.sh: gh rules file missing, empty, unreadable or broken (gh refused, others unchanged)"
+GHLIBT="$(mktemp -d)"
+: > "$GHLIBT/empty.awk"
+printf 'function gh_check(from, last) { if ( }\n' > "$GHLIBT/broken.awk"
+mkdir "$GHLIBT/unreadable.awk"
+if [ -r "$HOOKS/lib/gh-rules.awk" ]; then
+  PASS=$((PASS + 1)); echo "ok    control gh-rules lib present at the default path"
+else
+  FAIL=$((FAIL + 1)); echo "FAIL  control gh-rules lib missing at the default path"
+fi
+
+RUN_GH_LIB="$GHLIBT/no-such-file.awk"
+expect_reason "lib missing: gh pr view"                "$GUARD" "$(bash_main 'gh pr view 1')" "missing, unreadable or broken"
+expect_reason "lib missing: gh issue list (a read form)" "$GUARD" "$(bash_main 'gh issue list')" "missing, unreadable or broken"
+expect_reason "lib missing: bare gh"                   "$GUARD" "$(bash_main 'gh')" "missing, unreadable or broken"
+expect_reason "lib missing: gh by absolute path"       "$GUARD" "$(bash_main '/usr/bin/gh pr view 1')" "missing, unreadable or broken"
+expect_reason "lib missing: gh inside find -exec"      "$GUARD" "$(bash_main 'find . -name x -exec gh pr list \;')" "missing, unreadable or broken"
+expect ALLOW  "lib missing: gh as an argument of echo, not a command" "$GUARD" "$(bash_main 'echo gh pr view')"
+expect ALLOW  "lib missing: ls is judged as before"    "$GUARD" "$(bash_main 'ls -la')"
+expect DENY   "lib missing: rm is still refused"       "$GUARD" "$(bash_main 'rm -rf build')"
+expect ALLOW  "lib missing: subagent gh is not the guard's business" "$GUARD" "$(bash_sub 'gh pr view 1')"
+RUN_GH_LIB="$GHLIBT/empty.awk"
+expect_reason "lib empty: gh pr view"                  "$GUARD" "$(bash_main 'gh pr view 1')" "missing, unreadable or broken"
+RUN_GH_LIB="$GHLIBT/unreadable.awk"
+expect_reason "lib unreadable (a directory): gh pr view" "$GUARD" "$(bash_main 'gh pr view 1')" "missing, unreadable or broken"
+RUN_GH_LIB="$GHLIBT/broken.awk"
+expect_reason "lib fails to parse: gh pr view"         "$GUARD" "$(bash_main 'gh pr view 1')" "missing, unreadable or broken"
+expect ALLOW  "lib fails to parse: ls is judged as before" "$GUARD" "$(bash_main 'ls -la')"
+expect DENY   "lib fails to parse: rm is still refused" "$GUARD" "$(bash_main 'rm -rf build')"
+RUN_GH_LIB=""
+expect ALLOW  "control: real lib again, gh pr view allowed" "$GUARD" "$(bash_main 'gh pr view 1')"
+rm -rf "$GHLIBT"
 
 echo "== orchestrator-guard.sh: Bash from a subagent (allowed)"
 expect ALLOW "junior-developer: echo > file"  "$GUARD" "$(bash_sub 'echo hi > a.txt')"
