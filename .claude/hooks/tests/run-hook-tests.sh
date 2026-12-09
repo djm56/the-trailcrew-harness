@@ -847,6 +847,44 @@ RUN_PATH=""
 # ---------------------------------------------------------------------------------------
 # push-guard.sh. Every caller, main thread and subagent alike. The DENY cases are the positive controls for the
 # ALLOW cases above and below: the same command shape with a plain task/ branch is allowed.
+#
+# The push cases run from throwaway repositories, so the hook's git reads (the current branch, the upstream,
+# config and tags) are known rather than the state of this checkout. RUN_HOME is empty, so no ~/.gitconfig sets
+# push.default or anything else. The cases that name no working directory run in PUSH_TMP/main, a repository on
+# main with no tags. Cases whose verdict or reason changed from the 2026-12-04 model are marked FLIP or PIN where
+# they are written.
+PUSH_ORIG="$(pwd)"
+PUSH_TMP="$(mktemp -d)"
+PUSH_HOME="$PUSH_TMP/home"
+mkdir -p "$PUSH_HOME"
+RUN_HOME="$PUSH_HOME"
+# pgit <args>: git with an empty HOME and a fixed identity. For building fixtures only; the hook is not run through it.
+pgit() {
+  HOME="$PUSH_HOME" git -c user.name=t -c user.email=t@t "$@"
+}
+# mkrepo <dir> <branch>: a repository with one commit, with <branch> checked out.
+mkrepo() {
+  mkdir -p "$1"
+  pgit -C "$1" init -q -b main
+  pgit -C "$1" commit -q --allow-empty -m init
+  [ "$2" = main ] || pgit -C "$1" checkout -q -b "$2"
+}
+# tracked <dir> <branch> [<upstream branch>]: mkrepo, and when an upstream is given, <branch> tracks origin's
+# branch of that name. A different name makes the mismatch cases.
+tracked() {
+  mkrepo "$1" "$2"
+  if [ -n "${3-}" ]; then
+    pgit -C "$1" config "branch.$2.remote" origin
+    pgit -C "$1" config "branch.$2.merge" "refs/heads/$3"
+  fi
+}
+# push_at <dir> <command>: a Bash call whose working directory is <dir>.
+push_at() { jq -n -c --arg d "$1" --arg c "$2" '{hook_event_name:"PreToolUse", tool_name:"Bash", cwd:$d, tool_input:{command:$c}}'; }
+
+R_MAIN="$PUSH_TMP/main"
+mkrepo "$R_MAIN" main
+cd "$R_MAIN" || exit 1
+
 echo "== push-guard.sh: plain pushes (allowed)"
 for c in \
   'git push origin task/a' 'git push -u origin task/a' 'git push --set-upstream origin task/fix-1.2/x' \
@@ -909,7 +947,8 @@ expect_reason "--force after the refspec" "$PUSH_GUARD" "$(bash_main 'git push o
 expect_reason "--force before origin" "$PUSH_GUARD" "$(bash_main 'git push --force origin task/a')" "force"
 expect_reason "-f before origin" "$PUSH_GUARD" "$(bash_main 'git push -f origin task/a')" "force"
 expect_reason "--mirror" "$PUSH_GUARD" "$(bash_main 'git push --mirror origin')" "force, mirror"
-expect_reason "destination other than the source" "$PUSH_GUARD" "$(bash_main 'git push origin task/a:main')" "destination must equal"
+# PIN (reason only, verdict unchanged): a protected destination is named as protected, ahead of the destination check.
+expect_reason "destination is protected (task/a:main)" "$PUSH_GUARD" "$(bash_main 'git push origin task/a:main')" "protected branch"
 expect_reason "semicolon compound command" "$PUSH_GUARD" "$(bash_main 'git push origin task/a; rm x')" "compound"
 expect_reason "&& compound command" "$PUSH_GUARD" "$(bash_main 'cd /p && git push origin task/a')" "compound"
 expect_reason "quoted refspec" "$PUSH_GUARD" "$(bash_main 'git push origin "task/a"')" "compound"
@@ -938,13 +977,21 @@ expect_reason "git --git-dir=x (unspaced)" "$PUSH_GUARD" "$(bash_main 'git --git
 echo "== push-guard.sh: git reached by path (refused, reason pinned)"
 expect_reason "/usr/bin/git push origin main" "$PUSH_GUARD" "$(bash_main '/usr/bin/git push origin main')" "the command must start with git push"
 
-echo "== push-guard.sh: jq absent from PATH"
+# FLIP (2026-12-09): the push guard fails closed for pushes. Without jq, a call whose raw text holds git and push
+# as words is refused, including a plain push that the full check would allow. The other calls pass.
+echo "== push-guard.sh: jq absent from PATH (fails closed for pushes)"
 NOJQP="$(mktemp -d)"
 tools_path "$NOJQP" sh cat grep
 control "no-jq (push-guard)" "$NOJQP" jq sh cat grep
 RUN_PATH="$NOJQP"
-expect ALLOW "no jq: git push origin main (push-guard: no stdout, exit 0)" "$PUSH_GUARD" "$(bash_main 'git push origin main')"
-expect ALLOW "no jq: git push --force origin task/a (push-guard: no stdout, exit 0)" "$PUSH_GUARD" "$(bash_main 'git push --force origin task/a')"
+expect DENY  "no jq: git push origin main is refused (FLIP: was ALLOW, no check ran)" "$PUSH_GUARD" "$(bash_main 'git push origin main')"
+expect DENY  "no jq: git push --force origin task/a is refused (FLIP: was ALLOW)" "$PUSH_GUARD" "$(bash_main 'git push --force origin task/a')"
+expect DENY  "no jq: git push origin task/a is refused too, since the check cannot run" "$PUSH_GUARD" "$(bash_main 'git push origin task/a')"
+expect DENY  "no jq: bare git push from a subagent is refused" "$PUSH_GUARD" "$(bash_sub 'git push')"
+expect ALLOW "no jq: git status (no push word, exit 0)" "$PUSH_GUARD" "$(bash_main 'git status')"
+expect ALLOW "no jq: echo git is here (no push word, exit 0)" "$PUSH_GUARD" "$(bash_main 'echo git is here')"
+expect ALLOW "no jq: echo pushed to git (push is only part of a word, exit 0)" "$PUSH_GUARD" "$(bash_main 'echo pushed to git')"
+expect DENY  "no jq: git commit -m push is refused (over-refusal by design: both words are present)" "$PUSH_GUARD" "$(bash_main 'git commit -m push')"
 RUN_PATH=""
 rm -rf "$NOJQP"
 
@@ -955,7 +1002,9 @@ NOTRP="$(mktemp -d)"
 tools_path "$NOTRP" sh cat grep jq
 control "no-tr (push-guard)" "$NOTRP" tr sh cat jq
 RUN_PATH="$NOTRP"
-expect ALLOW "no tr: git push origin main (push-guard: no stdout, exit 0)" "$PUSH_GUARD" "$(bash_main 'git push origin main')"
+# FLIP (2026-12-09): fails closed for pushes, as for jq.
+expect DENY  "no tr: git push origin main is refused (FLIP: was ALLOW, no check ran)" "$PUSH_GUARD" "$(bash_main 'git push origin main')"
+expect ALLOW "no tr: git status (no push word, exit 0)" "$PUSH_GUARD" "$(bash_main 'git status')"
 RUN_PATH=""
 rm -rf "$NOTRP"
 
@@ -975,9 +1024,175 @@ fi
 RUN_PATH="$REALTR"
 expect DENY  "real tr on the twin PATH: git push origin main is refused (positive control)" "$PUSH_GUARD" "$(bash_main 'git push origin main')"
 RUN_PATH="$FAILTR"
-expect ALLOW "tr exits non-zero: git push origin main (check incomplete, skipped; no stdout, exit 0)" "$PUSH_GUARD" "$(bash_main 'git push origin main')"
+# FLIP (2026-12-09): a tr call that fails mid-check takes the fail-closed path, as an absent tr does.
+expect DENY  "tr exits non-zero: git push origin main is refused (FLIP: was ALLOW, check incomplete)" "$PUSH_GUARD" "$(bash_main 'git push origin main')"
 RUN_PATH=""
 rm -rf "$FAILTR" "$REALTR"
+
+# The raw-text fail-closed check. The input is not a JSON object here, so the hook runs it with the full PATH: the
+# check must still see the words, and must not refuse text that holds neither word as a whole.
+echo "== push-guard.sh: unreadable input (fails closed only when git and push are both words)"
+expect_raw DENY  "input is not JSON but holds git push origin task/a" "$PUSH_GUARD" "git push origin task/a"
+expect_raw DENY  "input is not JSON and holds git and push as words (/usr/bin/git push)" "$PUSH_GUARD" "x /usr/bin/git push y"
+expect_raw ALLOW "input is not JSON and holds pushed, not push" "$PUSH_GUARD" "not json pushed git"
+expect_raw ALLOW "input is not JSON and holds git but no push" "$PUSH_GUARD" "not json git status"
+expect_raw ALLOW "input is not JSON and holds push but no git" "$PUSH_GUARD" "not json push"
+
+# NEW (2026-12-09): protected names. Each name in lower case, upper case and capitalised, in every spelling git
+# accepts for a push to it. All refused, whatever the working directory.
+echo "== push-guard.sh: protected names in every spelling and case (refused)"
+for n in main master staging development develop; do
+  up="$(printf '%s' "$n" | tr a-z A-Z)"
+  cap="$(printf '%s' "$n" | cut -c1 | tr a-z A-Z)$(printf '%s' "$n" | cut -c2-)"
+  for v in "$n" "$up" "$cap"; do
+    for c in \
+      "git push origin $v" \
+      "git push -u origin $v" \
+      "git push --set-upstream origin $v" \
+      "git push origin task/a:$v" \
+      "git push origin HEAD:$v" \
+      "git push origin x:refs/heads/$v" \
+      "git push origin +x:$v" \
+      "git push origin refs/heads/$v" \
+      "git push origin heads/$v" \
+      "git push origin $v:$v" \
+      "git push origin refs/heads/$v:refs/heads/$v" \
+      "git push origin task/a:heads/$v"
+    do
+      expect DENY "$c" "$PUSH_GUARD" "$(push_at "$R_MAIN" "$c")"
+    done
+  done
+done
+
+# NEW: HEAD, bare and upstream pushes while HEAD is on a protected branch. The upstream is the branch of the same
+# name, so only the protected-branch check refuses them. Main with a capital M is protected too.
+echo "== push-guard.sh: HEAD, bare and explicit pushes while HEAD is on a protected branch (refused)"
+for n in main master staging development develop Main; do
+  R="$PUSH_TMP/on-$n"
+  tracked "$R" "$n" "$n"
+  for c in 'git push origin HEAD' 'git push' 'git push -u' 'git push origin' 'git push -u origin' "git push origin $n"; do
+    expect DENY "on $n: $c" "$PUSH_GUARD" "$(push_at "$R" "$c")"
+  done
+done
+
+# NEW: other branches. Explicit names of any non-protected branch, and HEAD or a bare push on a branch that tracks
+# origin under its own name.
+echo "== push-guard.sh: other branches (allowed)"
+R_TASK="$PUSH_TMP/task"
+tracked "$R_TASK" task/a task/a
+R_COPILOT="$PUSH_TMP/copilot"
+tracked "$R_COPILOT" copilot/x copilot/x
+for c in 'git push origin copilot/x' 'git push origin copilot/x:copilot/x' 'git push -u origin feature/y' \
+  'git push --set-upstream origin copilot/x' 'git push origin feature.y_z-1' 'git push origin task/a' \
+  'git push origin task/a:task/a'
+do
+  expect ALLOW "$c" "$PUSH_GUARD" "$(push_at "$R_TASK" "$c")"
+done
+for c in 'git push origin HEAD' 'git push' 'git push -u' 'git push origin' 'git push -u origin' 'git push --set-upstream origin'; do
+  expect ALLOW "task/a tracking origin task/a: $c" "$PUSH_GUARD" "$(push_at "$R_TASK" "$c")"
+  expect ALLOW "copilot/x tracking origin copilot/x: $c" "$PUSH_GUARD" "$(push_at "$R_COPILOT" "$c")"
+done
+
+# NEW: HEAD on a branch with no upstream is allowed (git names the destination after the branch); a bare push there
+# has no upstream to read, so it is refused. A branch whose upstream is another name is refused bare, but HEAD still
+# names the destination after the branch, as the dry run showed.
+R_FEAT="$PUSH_TMP/feat"
+tracked "$R_FEAT" feature/y
+expect ALLOW "feature/y with no upstream: git push origin HEAD" "$PUSH_GUARD" "$(push_at "$R_FEAT" 'git push origin HEAD')"
+expect_reason "feature/y with no upstream: bare git push names the missing upstream" "$PUSH_GUARD" "$(push_at "$R_FEAT" 'git push')" "does not track origin"
+R_MISMATCH="$PUSH_TMP/mismatch"
+tracked "$R_MISMATCH" copilot/x main
+expect_reason "copilot/x tracking main: bare push refused (upstream name differs)" "$PUSH_GUARD" "$(push_at "$R_MISMATCH" 'git push')" "not the branch of the same name"
+expect ALLOW "copilot/x tracking main: git push origin HEAD (destination follows the branch name)" "$PUSH_GUARD" "$(push_at "$R_MISMATCH" 'git push origin HEAD')"
+R_REMOTE_OTHER="$PUSH_TMP/remote-other"
+tracked "$R_REMOTE_OTHER" task/a task/a
+pgit -C "$R_REMOTE_OTHER" config "branch.task/a.remote" upstream
+expect_reason "task/a with upstream remote not origin: bare push refused" "$PUSH_GUARD" "$(push_at "$R_REMOTE_OTHER" 'git push')" "does not track origin"
+
+# NEW: push.default. Unset, simple, current and upstream allow a bare push on a matching upstream; matching and
+# nothing refuse it.
+echo "== push-guard.sh: push.default for a bare push"
+for v in simple current upstream; do
+  R="$PUSH_TMP/pd-$v"
+  tracked "$R" task/a task/a
+  pgit -C "$R" config push.default "$v"
+  for c in 'git push' 'git push -u origin'; do
+    expect ALLOW "push.default=$v: $c" "$PUSH_GUARD" "$(push_at "$R" "$c")"
+  done
+done
+for v in matching nothing; do
+  R="$PUSH_TMP/pd-$v"
+  tracked "$R" task/a task/a
+  pgit -C "$R" config push.default "$v"
+  expect_reason "push.default=$v: bare push refused" "$PUSH_GUARD" "$(push_at "$R" 'git push')" "push.default"
+done
+
+# NEW: remote and push-destination config that a bare push would read.
+echo "== push-guard.sh: remote and pushRemote config for a bare push"
+R="$PUSH_TMP/remote-push"
+tracked "$R" task/a task/a
+pgit -C "$R" config remote.origin.push 'refs/heads/task/a:refs/heads/task/a'
+expect_reason "remote.origin.push is set: bare push refused" "$PUSH_GUARD" "$(push_at "$R" 'git push')" "remote.origin.push"
+R="$PUSH_TMP/pushremote-other"
+tracked "$R" task/a task/a
+pgit -C "$R" config "branch.task/a.pushRemote" upstream
+expect_reason "branch.<cur>.pushRemote is not origin: bare push refused" "$PUSH_GUARD" "$(push_at "$R" 'git push')" "pushRemote"
+R="$PUSH_TMP/pushremote-origin"
+tracked "$R" task/a task/a
+pgit -C "$R" config "branch.task/a.pushRemote" origin
+expect ALLOW "branch.<cur>.pushRemote is origin: bare push allowed" "$PUSH_GUARD" "$(push_at "$R" 'git push')"
+R="$PUSH_TMP/pushdefault-other"
+tracked "$R" task/a task/a
+pgit -C "$R" config remote.pushDefault upstream
+expect_reason "remote.pushDefault is not origin: bare push refused" "$PUSH_GUARD" "$(push_at "$R" 'git push')" "remote.pushDefault"
+
+# NEW: detached HEAD has no branch to push, so HEAD and bare pushes are refused.
+echo "== push-guard.sh: detached HEAD"
+R="$PUSH_TMP/detached"
+tracked "$R" task/a task/a
+pgit -C "$R" checkout -q --detach
+expect_reason "detached HEAD: bare push refused" "$PUSH_GUARD" "$(push_at "$R" 'git push')" "not on a branch"
+expect_reason "detached HEAD: git push origin HEAD refused" "$PUSH_GUARD" "$(push_at "$R" 'git push origin HEAD')" "not on a branch"
+
+# NEW: a tag, or a ref directly under refs/, with the branch's name. git would choose the tag, so the push is refused.
+echo "== push-guard.sh: tag and ref sources (refused)"
+R="$PUSH_TMP/tagged"
+tracked "$R" task/a task/a
+pgit -C "$R" tag task/a
+pgit -C "$R" update-ref refs/task/shadow HEAD
+expect_reason "source is a tag of the same name" "$PUSH_GUARD" "$(push_at "$R" 'git push origin task/a')" "tag"
+expect DENY "source is a tag of the same name, spelled task/a:task/a" "$PUSH_GUARD" "$(push_at "$R" 'git push origin task/a:task/a')"
+expect DENY "source is a ref under refs/ with the branch's name (refs/task/shadow)" "$PUSH_GUARD" "$(push_at "$R" 'git push origin task/shadow')"
+
+# NEW: the checks read a repository. A working directory with none is refused, not passed. GIT_CEILING_DIRECTORIES
+# stops git from finding an enclosing repository above the throwaway folder.
+echo "== push-guard.sh: no repository at the working directory (refused)"
+export GIT_CEILING_DIRECTORIES="$PUSH_TMP"
+R="$PUSH_TMP/plain"
+mkdir -p "$R"
+expect_reason "no repository: explicit push refused" "$PUSH_GUARD" "$(push_at "$R" 'git push origin task/a')" "could not read a git repository"
+expect_reason "no repository: bare push refused" "$PUSH_GUARD" "$(push_at "$R" 'git push')" "could not read a git repository"
+
+# NEW: refspec shapes that are not a plain branch push. Each is refused; the reason is pinned where it isolates a rule.
+echo "== push-guard.sh: refspec shapes (refused)"
+for c in 'git push origin task/a:task/b' 'git push origin :task/a' 'git push origin task/a:' \
+  'git push origin HEAD:HEAD' 'git push origin HEAD:task/a' 'git push origin -x' \
+  'git push origin copilot/x:feature/y' 'git push origin refs/copilot/x' 'git push origin heads/feature/y' \
+  'git push origin task//a' 'git push origin task/a/'
+do
+  expect DENY "$c" "$PUSH_GUARD" "$(push_at "$R_TASK" "$c")"
+done
+expect_reason "destination is another branch" "$PUSH_GUARD" "$(push_at "$R_TASK" 'git push origin task/a:task/b')" "destination must equal"
+expect_reason "source is refs/ prefixed" "$PUSH_GUARD" "$(push_at "$R_TASK" 'git push origin refs/copilot/x')" "refs/ or heads/"
+expect_reason "source is heads/ prefixed (a branch name, read as refs/heads/)" "$PUSH_GUARD" "$(push_at "$R_TASK" 'git push origin heads/feature/y')" "refs/ or heads/"
+expect_reason "source is heads/main (a protected spelling)" "$PUSH_GUARD" "$(push_at "$R_TASK" 'git push origin heads/main')" "protected branch"
+expect_reason "source starts with -" "$PUSH_GUARD" "$(push_at "$R_TASK" 'git push origin -x')" "may not start with -"
+expect_reason "name holds //" "$PUSH_GUARD" "$(push_at "$R_TASK" 'git push origin task//a')" "or hold //"
+
+unset GIT_CEILING_DIRECTORIES
+unset RUN_HOME
+cd "$PUSH_ORIG" || exit 1
+rm -rf "$PUSH_TMP"
 
 # ---------------------------------------------------------------------------------------
 # gh-guard.sh. Every gh call is judged at the caller's tier: write for junior-developer, senior-developer and
