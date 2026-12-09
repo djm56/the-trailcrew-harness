@@ -93,8 +93,8 @@ These decide who gets coding work. They carry the same weight as the Execution L
 | What went wrong | Result |
 |-----------------|--------|
 | A third senior fix round instead of stopping for the operator | Execution failure, not a plan defect — the mission is blocked and goes to the operator; nothing to rewrite |
-| `senior-developer` given a step in the initial plan | Plan INVALID — rewrite it |
-| A coding step whose next step isn't `code-reviewer` | Plan INVALID — rewrite it |
+| `senior-developer` given a step in the initial plan | Plan INVALID — rewrite it before execution starts |
+| A coding step whose next step isn't `code-reviewer` | Plan INVALID — rewrite it before execution starts |
 | Escalating to `senior-developer` before two confirmed junior rounds | Escalation INVALID — finish the junior rounds |
 | A third junior fix round instead of escalating | Escalation SKIPPED — the mission is blocked until `senior-developer` takes it |
 | Code shipped from a step that never saw `code-reviewer` | Quality contract broken — the mission is blocked |
@@ -108,7 +108,8 @@ Every code-producing step (see Terms) is followed **immediately** by `code-revie
 1. `code-reviewer` reviews the output. Always. There is no "too trivial to review".
 2. **CRITICAL** findings → fix goes to `junior-developer` → `code-reviewer` reviews again. That's a new numbered pair of steps.
 3. WARNINGS and SUGGESTIONS on an APPROVED review → recorded, and handled under the rule Warnings do not spend fix rounds. No fix round.
-4. Junior gets **two fix rounds** (each round = one fix step plus one review step). Escalate to `senior-developer` when the same CRITICAL finding is still open after both, or when both rounds are used — whichever comes first.5. `senior-developer` remediates → `code-reviewer` reviews again. Senior gets **two fix rounds**.
+4. Junior gets **two fix rounds** (each round = one fix step plus one review step). Escalate to `senior-developer` when the same CRITICAL finding is still open after both, or when both rounds are used — whichever comes first.
+5. `senior-developer` remediates → `code-reviewer` reviews again. Senior gets **two fix rounds**.
 6. Still failing after two senior rounds → stop and escalate to the operator. Do not keep going.
 7. `doc-writer` updates docs only where it's warranted: a public API changed, new files appeared, or something README-relevant moved.
 
