@@ -2,7 +2,8 @@
 #
 # orchestrator-guard.sh
 #
-# The orchestrator does not change files. This hook makes that a refusal instead of a request.
+# The orchestrator does not change files, except plan files, this project's Claude memory and this
+# session's scratchpad (see below). This hook makes that a refusal instead of a request.
 #
 # PreToolUse, registered in .claude/settings.json on Edit|Write|MultiEdit|NotebookEdit|Bash.
 # It acts only on the orchestrator. Every other caller passes straight through.
@@ -16,8 +17,28 @@
 #   for any other agent is treated as that agent, which is how a person works on one role by hand.
 #
 # What it does with Bash for the orchestrator — an allowlist, not a denylist:
-#   - Edit, Write, MultiEdit, NotebookEdit — always refused, except plan files under
-#     ~/.claude/plans/ (Claude Code's plan mode writes there).
+#   - Edit, Write, MultiEdit, NotebookEdit — refused, except for these targets. Each is an absolute
+#     path with no `..` anywhere, and matching quotes every variable, so input text is never a glob.
+#     The path is read from .tool_input.notebook_path for NotebookEdit and from .tool_input.file_path
+#     for Edit, Write and MultiEdit. No other field is read, for any tool, the plan allowance included:
+#       ~/.claude/plans/                 plan files (Claude Code's plan mode writes there).
+#       this project's Claude memory     $HOME/.claude/projects/<seg>/memory/ and below, where
+#                                        transcript_path is $HOME/.claude/projects/<seg>/<file>.jsonl,
+#                                        <seg> one segment, <file> one name ending in .jsonl with no slash.
+#                                        A <seg> of "." is refused, though it resolves to this folder.
+#       this session's scratchpad        /private/tmp/claude-<N>/<seg>/<session_id>/scratchpad/ and
+#                                        below, or the same under /tmp/claude-<N>/. <N> is one or more
+#                                        ASCII digits and nothing else. The uid is not checked: any
+#                                        digit-only claude-<N> folder matches, and the session id and
+#                                        project segment bind the path to this session. <seg> is the
+#                                        project segment of transcript_path above, and session_id is
+#                                        non-empty and made only of A-Z a-z 0-9 _ -.
+#     The memory and scratchpad allowances need both session_id and transcript_path in the input, and
+#     an input missing either is refused for them.
+#     The scratchpad layout is Claude Code's own, not a documented API. If it changes, the allowance
+#     stops matching and the guard refuses, which is the safe direction. Short of the accepted bypass
+#     classes listed in this header, the orchestrator cannot create a symlink, because `ln` is not on
+#     its allowlist.
 #   - Bash: every simple command must start with a command word that is a plain, unquoted,
 #     unescaped bare name (or an absolute path in /bin, /usr/bin, /usr/local/bin, /usr/sbin,
 #     /sbin, /opt/homebrew/bin) found in the READ list in the awk program below. Anything else
@@ -108,7 +129,12 @@
 # does when run, a file whose name is an option that a glob expands to, or what a variable
 # holds at run time. Quoted text is replaced by an opaque marker in the command skeleton;
 # the quoted text is kept on the side and read back only where a check needs it (find
-# primaries, sed scripts, option letters).
+# primaries, sed scripts, option letters). For the file tools it judges the path it is given,
+# not what that path points to. Subagents share the scratchpad and the memory folder and hold
+# `ln`, so a subagent could plant a symlink there, and an allowed Write through that symlink
+# would land in the project. The guard does not detect this. The risk is known and not mitigated.
+# Accepting it is the operator's decision. That decision has not yet been recorded, and the risk
+# is not in the operator's dated accepted list below.
 #
 # Failing safe — "an incomplete check produces nothing":
 #   No jq, empty input, input that is not a JSON object, a missing awk, or an awk that exits
@@ -129,7 +155,7 @@
 # sandbox against deliberate evasion. The hard part is the ban on Edit, Write, MultiEdit and
 # NotebookEdit. The Bash allowlist is a second line, and a deliberate caller can walk round it.
 #
-# Six bypass classes are open and accepted as they stand:
+# These bypass classes are open and accepted as they stand:
 #   - Nested escaped backticks: echo `echo \`touch a\``
 #   - A backslash-newline before $' or << hides them from the refusals: a dollar sign, a backslash
 #     and a line break, then a single quote, is one $' string to the shell but not to the guard.
@@ -183,9 +209,105 @@ case "$AGENT_TYPE" in
   *) exit 0 ;;
 esac
 
+# project_seg: 0 when TP (the transcript_path) is $HOME/.claude/projects/<seg>/<file>.jsonl with one
+# non-empty segment and one file name. Sets mseg, the project segment, which both allowances use.
+# Every pattern below quotes its variables, so the values are matched literally.
+project_seg() {
+  case "$TP" in
+    "$HOME"/.claude/projects/*) ;;
+    *) return 1 ;;
+  esac
+  mrest="${TP#"$HOME"/.claude/projects/}"
+  case "$mrest" in
+    */*) ;;
+    *) return 1 ;;
+  esac
+  mseg="${mrest%%/*}"
+  mfile="${mrest#*/}"
+  [ -n "$mseg" ] && [ "$mseg" != "." ] || return 1
+  case "$mfile" in
+    */*) return 1 ;;
+    ?*.jsonl) ;;
+    *) return 1 ;;
+  esac
+  return 0
+}
+
+# memory_target: 0 when TARGET is under $HOME/.claude/projects/<mseg>/memory/. Needs project_seg
+# to have succeeded first, since it reads mseg.
+memory_target() {
+  MEMDIR="$HOME/.claude/projects/$mseg/memory"
+  case "$TARGET" in
+    "$MEMDIR"/?*) return 0 ;;
+  esac
+  return 1
+}
+
+# scratch_under <root>: 0 when TARGET is <root><N>/<seg>/<SID>/scratchpad/<something>. <root> is
+# /private/tmp/claude- or /tmp/claude-. <N> must be one or more digits: the uid is not checked, only
+# its shape. <seg> is the project segment mseg (so the scratchpad belongs to this project), and SID is
+# this session's id (checked before this runs). Needs project_seg to have succeeded first.
+scratch_under() {
+  case "$TARGET" in
+    "$1"*) ;;
+    *) return 1 ;;
+  esac
+  srest="${TARGET#"$1"}"
+  case "$srest" in
+    */*) ;;
+    *) return 1 ;;
+  esac
+  uidn="${srest%%/*}"
+  case "$uidn" in
+    "" | *[!0-9]*) return 1 ;;
+  esac
+  srest="${srest#*/}"
+  case "$srest" in
+    */*) ;;
+    *) return 1 ;;
+  esac
+  sseg="${srest%%/*}"
+  srest2="${srest#*/}"
+  [ "$sseg" = "$mseg" ] || return 1
+  case "$srest2" in
+    "$SID"/scratchpad/?*) return 0 ;;
+  esac
+  return 1
+}
+
+# allowed_scratch: 0 when TARGET may be written by the orchestrator under the memory or scratchpad
+# allowance (see the header), else 1. Uses TARGET and INPUT.
+allowed_scratch() {
+  case "$TARGET" in
+    /*) ;;
+    *) return 1 ;;
+  esac
+  case "$TARGET" in
+    *..*) return 1 ;;
+  esac
+  [ -n "$HOME" ] || return 1
+  TP="$(printf '%s' "$INPUT" | jq -r '.transcript_path // empty' 2>/dev/null)"
+  SID="$(printf '%s' "$INPUT" | jq -r '.session_id // empty' 2>/dev/null)"
+  [ -n "$TP" ] && [ -n "$SID" ] || return 1
+  project_seg || return 1
+  memory_target && return 0
+  case "$SID" in
+    *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-]*) return 1 ;;
+  esac
+  scratch_under "/private/tmp/claude-" && return 0
+  scratch_under "/tmp/claude-" && return 0
+  return 1
+}
+
 case "$TOOL" in
   Edit | Write | MultiEdit | NotebookEdit)
-    TARGET="$(printf '%s' "$INPUT" | jq -r '.tool_input.file_path // .tool_input.notebook_path // empty' 2>/dev/null)"
+    # NotebookEdit names its path in notebook_path; the other three write tools use file_path.
+    # Each tool's own field only, so a second field cannot change what is judged.
+    if [ "$TOOL" = NotebookEdit ]; then
+      TARGET="$(printf '%s' "$INPUT" | jq -r '.tool_input.notebook_path // empty' 2>/dev/null)"
+    else
+      TARGET="$(printf '%s' "$INPUT" | jq -r '.tool_input.file_path // empty' 2>/dev/null)"
+    fi
     # Plan mode writes its plan file with Write. That is not a project file.
     if [ -n "$HOME" ] && [ -n "$TARGET" ]; then
       case "$TARGET" in
@@ -197,7 +319,9 @@ case "$TOOL" in
           ;;
       esac
     fi
-    deny "\`$TOOL\` writes files"
+    # This project's Claude memory, or this session's scratchpad. See the header.
+    allowed_scratch && exit 0
+    deny "\`$TOOL\` writes files; the orchestrator may write only plan files, this project's Claude memory folder and this session's scratchpad"
     ;;
   Bash)
     CMD="$(printf '%s' "$INPUT" | jq -r '.tool_input.command // empty' 2>/dev/null)"

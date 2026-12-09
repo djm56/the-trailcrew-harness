@@ -8,12 +8,15 @@ How to set up the harness, run it interactively or headless, and check that it w
 - `jq` on `PATH`. The hooks need it, and a machine without it behaves differently in each:
   - Without `jq`, `.claude/hooks/qa-guard.sh` refuses every QA verifier call.
   - Without `jq`, `.claude/hooks/orchestrator-guard.sh` lets every call through, so the orchestrator write ban is off. The operator kept this fail-open behaviour on 2026-12-04. The fix is to install `jq`.
+  - Without `jq` or `tr`, the extra checks in `.claude/hooks/push-guard.sh`, which catch push shapes the prefix-matched allow rules miss, are off; the hook header lists them. The `settings.json` allow and deny rules still apply. The fix is to install `jq`; `tr` is part of every POSIX system.
 - Node.js 18+, only if you use QA. The Playwright MCP server starts through `npx`.
+- `gh` (GitHub CLI), authenticated with `gh auth login`. Optional. Agents use it to open pull requests with `gh pr create`; without it, opening the PR is left to the operator.
 
 ## 2. First-time setup
 
 ```bash
-cd /path/to/trailcrew-harness
+git clone https://github.com/djm56/the-trailcrew-harness.git
+cd the-trailcrew-harness
 chmod +x start-claude.sh run-headless.sh .claude/hooks/*.sh
 claude            # once, interactively: accept the workspace trust dialog, then /exit
 ```
@@ -22,7 +25,7 @@ The trust dialog matters. Hooks registered in the project's settings take effect
 
 ## 3. Permissions
 
-`.claude/settings.json` is committed and shared. It sets `acceptEdits` as the default mode, lists the commands every team member may run without asking (read-only shell commands, `git` commands that stay local, `curl` header checks, the `playwright` browser tools), denies `git push`, `git reset --hard`, `git clean`, `rm -rf`, `sudo`, in-place `sed` and `perl`, reads of `.env` and key files, and the Playwright tools `browser_run_code_unsafe` and `browser_install`. It also approves the `playwright` server from `.mcp.json` and registers the hooks.
+`.claude/settings.json` is committed and shared. It sets `acceptEdits` as the default mode, pre-approves read-only and local commands, lets agents push their own `task/` branch to `origin` and open PRs, keeps merging and every other push with the operator, and registers the hooks, the push guard included. The exact allow and deny rules are in `.claude/settings.json`, and the push guard is described in [README.md](README.md#the-push-guard).
 
 Project build and test commands differ per project, so they are not in that file. Put them in `.claude/settings.local.json`, which is personal and never committed (it is in `.gitignore`):
 
@@ -34,12 +37,12 @@ Project build and test commands differ per project, so they are not in that file
 }
 ```
 
-The git-workflow skill uses `git fetch`, `git pull` and `git merge`, which are not pre-approved. To allow them in headless runs, add them to `.claude/settings.local.json`:
+The git-workflow skill uses `git pull` and `git merge`, which are not pre-approved. `git fetch` is pre-approved. To allow pull and merge in headless runs, add them to `.claude/settings.local.json`:
 
 ```json
 {
   "permissions": {
-    "allow": ["Bash(git fetch:*)", "Bash(git pull:*)", "Bash(git merge:*)"]
+    "allow": ["Bash(git pull:*)", "Bash(git merge:*)"]
   }
 }
 ```
@@ -50,7 +53,7 @@ A command that is in neither file prompts in interactive mode and is refused in 
 
 A refused call is not retried and not worked around. The agent that met it ends its step with `STEP [N] BLOCKED` and a `NEEDS` line that names the one thing that would unblock it, such as the allow rule `"Bash(npm test:*)"`. The protocol is in the "When A Call Is Refused" section of each agent file in `.claude/agents/`, and the orchestrator's handling is in `.claude/agents/orchestrator.md` (Execution Loop, step B). Add the named rule to `.claude/settings.local.json` and run again.
 
-`git push` is denied on purpose. Pushing and deploying stay with the operator.
+Agents push only their own `task/<name>` branch to `origin`, with `git push -u origin task/<name>` or `git push origin task/<name>`, and open PRs with `gh pr create`. These push forms are pre-allowed; `git push --set-upstream` reaches the operator's prompt. Merging, deploying and every other push stay with the operator. Within its scope, the push guard refuses every push shape except these forms and `--set-upstream`; its header sets out the scope and what happens without `jq` or `tr`.
 
 ## 4. Browser for QA (optional)
 
@@ -143,7 +146,7 @@ Either way the next run finds the `blocked` row through "Picking Up A Session" a
 
 ## 8. Checking it works
 
-V1 and V2 are name and pronoun greps for the harness maintainers and are not repeated here. The project is named the Trailcrew Harness. "Trailcrew" contains "crew", one of the old terms V1 searches for, so V1 matches the project name; that match is expected and is not a leftover old name. Agent and file names stay as they are and stay functional. The hook tests and the agent check can be run at any time. The remaining checks are run by the operator.
+V1 and V2 are name and pronoun greps for the harness maintainers and are not repeated here. The project is named the Trailcrew Harness. "Trailcrew" contains "crew", one of the old terms V1 searches for, so V1 matches the project name; that match is expected and is not a leftover old name. Any other V1 match is still a leftover and must be fixed. Agent and file names stay as they are and stay functional. The hook tests and the agent check can be run at any time. The remaining checks are run by the operator.
 
 - **V3, hook tests.** All cases must pass.
 
@@ -151,7 +154,7 @@ V1 and V2 are name and pronoun greps for the harness maintainers and are not rep
   sh .claude/hooks/tests/run-hook-tests.sh
   ```
 
-  They include: an `orchestrator` caller with no `agent_id` is denied `Write`; a subagent `Write` is allowed; `unzip -l` is allowed and `unzip -o` is denied for the orchestrator; `qa-guard.sh` with `agent_type` `junior-developer` exits 0 silently; `qa-guard.sh` with `agent_type` `qa-verifier` and a non-allowlisted URL is denied.
+  They include: an `orchestrator` caller with no `agent_id` is denied `Write` to a project path; a subagent `Write` is allowed; `unzip -l` is allowed and `unzip -o` is denied for the orchestrator; `qa-guard.sh` with `agent_type` `junior-developer` exits 0 silently; `qa-guard.sh` with `agent_type` `qa-verifier` and a non-allowlisted URL is denied.
 
 - **V4, agents.** From the harness root:
 
