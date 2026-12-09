@@ -37,8 +37,11 @@
 #   - Indirect runners. When a command word is a runner that can start another program (xargs, env, command,
 #     exec, eval, nohup, timeout, nice, time, sudo, sh, bash, zsh, dash and ksh, with more of the same kind:
 #     doas, su, watch, flock, source, make, the common interpreters and ssh and docker, and trap, at, tmux,
-#     screen, systemd-run, unshare, nsenter, taskset, vim, vi, nvim, less and man), and a gh word appears
-#     anywhere in the same command, the whole command is refused. A gh word is a word that ends at gh: gh.log
+#     screen, systemd-run, unshare, nsenter, taskset, vim, vi, nvim, less, man, fish, rbash, csh, tcsh, expect,
+#     bwrap and nix-shell; tar with --to-command, --use-compress-program or -I, and rsync with -e or --rsh), and a
+#     gh word appears anywhere in the same command, the whole command is refused. The runner list is a deny-list:
+#     it names the programs the guard knows can start another program, not every program that could. A program
+#     outside it that runs gh is not seen (see the known limitations). A gh word is a word that ends at gh: gh.log
 #     and gh/ are file names, not gh, so awk '{print}' gh.log passes. A git command is a runner only when it
 #     has -c, --config-env, --exec-path or an alias. word, since those run a program.
 #   - Expansions. A gh argument holding $, a backtick or $( ), quoted or not, is refused: it could be an
@@ -59,8 +62,12 @@
 #     and no pipe in the command. Otherwise the command is refused (cat <<EOF | sh, bash <<EOF, or $(gh ...) in an
 #     unquoted body). A here-string is treated the same way. A body with no end line is refused when the text
 #     could hold gh.
-#   - Syntax the scanner does not model: ANSI-C quoting ($'...'), and a quote or substitution left open. A command
-#     with no gh word in it passes. One that may hold a gh word is refused, because the guard cannot read it.
+#   - Assumption: the scanner and the shell agree on where a here-document starts and ends. Where they might not
+#     (a # that starts a comment, a << that is arithmetic, a delimiter with a backslash or a quote in it, text
+#     running on after a quoted delimiter) the command is refused when it could hold gh. Nothing else is modelled.
+#   - Syntax the scanner does not model: ANSI-C quoting ($'...'), a comment, arithmetic shifts, and a quote or
+#     substitution left open. A command with no gh word in it passes. One that may hold a gh word is refused,
+#     because the guard cannot read it.
 #     "May hold a gh word" means gh appears as a word once quotes and backslashes are removed, or the text has a
 #     backslash inside ANSI-C quoting.
 #   - A command with no gh word exits 0 with no output.
@@ -93,6 +100,8 @@
 #   - A heredoc or here-string with gh in its body is refused whenever a gh call sits in the same command, since
 #     the guard does not read what gh receives on stdin. A pipe in such a command is refused too, because the
 #     piped program is not read. Both are over-refusals by design.
+#   - A comment (a # that starts a word) in a command that holds gh is refused, even after a read call such as
+#     gh pr list # note. The comment is not modelled, so the rule is the same as orchestrator-guard.sh's.
 #   - A program that a runner or a pipe starts and that is not in the runner list (fish, for example) is not
 #     read; a gh word in a heredoc it is fed is not seen. The runner list is the boundary, as above.
 #   - Out of scope for this hook, and not fixed here: a body piped on stdin into gh from a secret file
@@ -118,13 +127,16 @@ deny() {
 # text as it is. Quotes and backslashes are removed first, so g"h" and g\h count. The JSON escapes for newline, tab,
 # carriage return, form feed and backspace become spaces, since each ends a word in the command; a newline in
 # the command ends a command. A \uXXXX escape is refused outright, because its character cannot be read here.
+# The sed step also reads an escaped backslash before n, t, r, f or b (\\n) as a break: it errs toward refusal,
+# since a real backslash-n is then a break too. The right-hand boundary matches gh_text in the lib: gh.log and
+# gh/ are not gh.
 # It uses only sed, tr and grep. Without them it falls back to a substring test, which refuses more, never less.
 raw_names_gh() {
   case "$1" in
     *'\u'[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]*) return 0 ;;
   esac
   if command -v sed >/dev/null 2>&1 && command -v tr >/dev/null 2>&1 && command -v grep >/dev/null 2>&1; then
-    printf '%s' "$1" | sed 's/\\[nrtfb]/ /g' | tr -d '"\\\047' | grep -Eq '(^|[^A-Za-z0-9_])gh($|[^A-Za-z0-9_-])'
+    printf '%s' "$1" | sed 's/\\[nrtfb]/ /g' | tr -d '"\\\047' | grep -Eq '(^|[^A-Za-z0-9_])gh($|[^A-Za-z0-9_.\/-])'
   else
     case "$1" in
       *gh*) return 0 ;;
@@ -301,7 +313,7 @@ function gh_call(from, last,   m) {
 BEGIN {
   # RUN: command words that can start another program from their arguments. A gh word in the same command
   # refuses the command. Extends the brief list with the common interpreters and wrappers.
-  split("xargs env command exec eval nohup timeout nice time sudo doas su runuser chroot setsid stdbuf ionice flock watch busybox strace script parallel sh bash zsh dash ksh source . builtin coproc alias make npm npx yarn pnpm bun deno node python python3 perl ruby php lua awk gawk mawk nawk sed gsed tclsh osascript ssh docker trap at tmux screen systemd-run unshare nsenter taskset vim vi nvim less man", rn, " ")
+  split("xargs env command exec eval nohup timeout nice time sudo doas su runuser chroot setsid stdbuf ionice flock watch busybox strace script parallel sh bash zsh dash ksh source . builtin coproc alias make npm npx yarn pnpm bun deno node python python3 perl ruby php lua awk gawk mawk nawk sed gsed tclsh osascript ssh docker trap at tmux screen systemd-run unshare nsenter taskset vim vi nvim less man fish rbash csh tcsh expect bwrap nix-shell", rn, " ")
   for (k in rn) RUN[rn[k]] = 1
   # ENVBAD: names that are refused as assignments when the command runs gh, besides the patterns in gh_envbad.
   split("PATH IFS ENV BASH_ENV SHELLOPTS PS4 PROMPT_COMMAND HOME XDG_CONFIG_HOME PAGER EDITOR VISUAL BROWSER SHELL", ev, " ")
@@ -345,6 +357,19 @@ BEGIN {
       else sk[lvl] = sk[lvl] "\\~"
       i++; continue
     }
+    # A # that starts a word is a comment. The scanner does not model comments, and a comment can hide the start of
+    # a here-document or a quote from it, so the text is refused when it could hold gh (see unmod below). The same
+    # rule as orchestrator-guard.sh. A # inside a word, such as a#b or $#, is not a comment and is not refused.
+    if (ch == "#" && (i == 1 || substr(c, i - 1, 1) ~ /[ \t\n;|&()]/) && unmod == "") unmod = "a comment"
+    # A << the scanner would read as a here-document may be a shift in arithmetic: inside (( )), $(( )), $[ ], or
+    # after let, or next to a digit or a closing ) or ]. The shell reads those as arithmetic, so the text is refused
+    # when it could hold gh. The scanner and the shell must agree on where a here-document starts.
+    if (ch == "<" && nx == "<" && unmod == "") {
+      pre = substr(c, 1, i)
+      if (index(pre, "((") > 0 || index(pre, "$[") > 0 || pre ~ /(^|[^A-Za-z0-9_])let($|[^A-Za-z0-9_])/ ||
+          substr(c, i - 1, 1) ~ /[0-9)\]]/ || substr(c, i + 2, 1) ~ /[0-9]/)
+        unmod = "a << the shell may read as arithmetic"
+    }
     # A here-string keeps its operator in the skeleton; strip_redirs removes it with its word. A here-document is
     # read here: the operator and the delimiter word become a space, and the body is taken at the newline (below).
     if (ch == "<" && nx == "<" && substr(c, i + 2, 1) == "<") { hd_seen = 1; hd_here = 1; sk[lvl] = sk[lvl] "<<<"; i += 2; continue }
@@ -361,6 +386,11 @@ BEGIN {
       } else {
         hdl = ""
         while (hj <= n && substr(c, hj, 1) ~ /[^ \t\n;|&()<>]/) { hdl = hdl substr(c, hj, 1); hj++ }
+      }
+      # A delimiter the shell may read differently from this scanner is refused when the text could hold gh: a
+      # backslash anywhere in it, a quote in a bare word (E"O"F), or text running on after a quoted one ("EO"F).
+      if (hdl ~ /[\\]/ || (!hq && hdl ~ /["\047]/) || (hq && substr(c, hj, 1) ~ /[^ \t\n;|&()<>]/)) {
+        if (unmod == "") unmod = "a here-document delimiter the guard does not model"
       }
       npend++; PDL[npend] = hdl; PDT[npend] = htab; PDQ[npend] = hq
       sk[lvl] = sk[lvl] " "
@@ -462,6 +492,15 @@ BEGIN {
     if (name == "git") {
       for (k = j + 1; k <= nw; k++)
         if (w[k] ~ /^-c|^--config-env|^--exec-path/ || tolower(unq(w[k])) ~ /alias\./) runner_seen = 1
+    }
+    # tar runs a program named by --to-command or --use-compress-program (-I); rsync runs one named by -e or --rsh.
+    # The option words are read as the shell passes them, and a short cluster counts when it holds the letter.
+    if (name == "tar" || name == "rsync") {
+      for (k = j + 1; k <= nw; k++) {
+        tu = unq(w[k])
+        if (name == "tar" && (longopt(tu, "to-command") || longopt(tu, "use-compress-program") || tu ~ /^-[A-Za-z]*I/)) runner_seen = 1
+        if (name == "rsync" && (longopt(tu, "rsh") || (tu ~ /^-[A-Za-z]*e/ && tu !~ /^--/))) runner_seen = 1
+      }
     }
     # find -exec and kin: the command after the primary is judged up to the terminator, a bare \ or +.
     if (name == "find") {

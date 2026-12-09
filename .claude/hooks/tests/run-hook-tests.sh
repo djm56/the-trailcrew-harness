@@ -1338,7 +1338,7 @@ expect_reason "bare gh"                                "$GHGUARD" "$(bash_main '
 expect_reason "gh --version before the subcommand"     "$GHGUARD" "$(bash_main 'gh --version pr view 1')" "is a global option the guard does not read"
 expect_reason "gh rs list is not read"                 "$GHGUARD" "$(bash_main 'gh rs list')" "is not on the gh read list"
 expect DENY   "gh issue close is not on the write list" "$GHGUARD" "$(gh_as junior-developer 'gh issue close 1')"
-expect ALLOW  "gh pr view with a comment after it"     "$GHGUARD" "$(gh_as junior-developer 'gh pr list # a comment')"
+expect_reason "gh pr list with a comment after it is refused (comments are not modelled)" "$GHGUARD" "$(gh_as junior-developer 'gh pr list # a comment')" "a comment"
 
 echo "== gh-guard.sh: fail closed (gh only). The lib missing, empty, unreadable or broken"
 GHLIBT="$(mktemp -d)"
@@ -1531,6 +1531,78 @@ expect ALLOW "orchestrator-guard: gh api read with a redirect target"     "$GUAR
 expect DENY  "orchestrator-guard: a file redirect is refused (no output redirects to files; not a gh rule)" "$GUARD" "$(bash_main 'gh api repos/o/r/pulls > out.json')"
 expect ALLOW "orchestrator-guard: gh api read, no redirect"               "$GUARD" "$(bash_main 'gh api repos/o/r/pulls')"
 expect DENY  "orchestrator-guard: gh pr merge behind 2>/dev/null"        "$GUARD" "$(bash_main '2>/dev/null gh pr merge 1')"
+
+echo "== gh-guard.sh: constructs the scanner does not model, refused when near gh (fix round 2, C1)"
+# BS is one backslash, so the delimiter and the quoted text reach the hook exactly as written.
+BS='\'
+C1A="echo hi # <<X${NL}gh pr merge 1${NL}X"
+C1B="echo \$((1<<2))${NL}gh pr merge 1${NL}2"
+C1C="(( 1<<2 ))${NL}gh pr merge 1${NL}2"
+C1D="cat <<${BS}EOF${NL}gh pr merge 1${NL}EOF"
+C1E="cat <<${BS}EOF${NL}gh pr merge 1${NL}${BS}EOF"
+C1F="cat <<E\"O\"F${NL}gh pr merge 1${NL}EOF"
+C1G="echo # '${NL}gh pr merge 1${NL}# '"
+C1H="echo \$[1<<2]${NL}gh pr merge 1${NL}2"
+C1I="cat <<\"EO\"F${NL}gh pr merge 1${NL}EOF"
+C1J="let x=1<<2${NL}gh pr merge 1${NL}2"
+C1K="ls #${NL}gh pr merge 1"
+C1L="cat <<'EOF'x${NL}gh pr merge 1${NL}EOF"
+for v in C1A C1B C1C C1D C1E C1F C1G C1H C1I C1J C1K C1L; do
+  eval "cmd=\$$v"
+  expect DENY "write tier refuses $v" "$GHGUARD" "$(gh_as junior-developer "$cmd")"
+  expect DENY "read tier refuses $v"  "$GHGUARD" "$(bash_main "$cmd")"
+done
+expect_reason "a comment hides a heredoc start (C1A) names the comment rule" "$GHGUARD" "$(gh_as junior-developer "$C1A")" "a comment"
+expect_reason "a << in arithmetic (C1B) names the arithmetic rule" "$GHGUARD" "$(gh_as junior-developer "$C1B")" "arithmetic"
+expect_reason "a backslash delimiter (C1D) names the delimiter rule" "$GHGUARD" "$(gh_as junior-developer "$C1D")" "delimiter"
+
+echo "== gh-guard.sh: paired ALLOW cases for the same constructs (no gh call, or a body nothing can run)"
+expect ALLOW "quoted delimiter, gh-naming body, no runner (write)" "$GHGUARD" "$(gh_as junior-developer "cat <<'EOF'${NL}gh pr merge 1${NL}EOF")"
+expect ALLOW "quoted delimiter, gh-naming body, no runner (read)"  "$GHGUARD" "$(bash_main "cat <<'EOF'${NL}gh pr merge 1${NL}EOF")"
+expect ALLOW "a gh-less command with a comment (write)"            "$GHGUARD" "$(gh_as junior-developer 'ls -la # list the files')"
+expect ALLOW "a gh-less command with a comment (read)"             "$GHGUARD" "$(bash_main 'echo hi # no tools here')"
+expect ALLOW "echo with a shift in arithmetic, no gh word"         "$GHGUARD" "$(gh_as junior-developer 'echo $((1<<2))')"
+expect ALLOW "echo with an old-style shift, no gh word"            "$GHGUARD" "$(gh_as junior-developer 'echo $[1<<2]')"
+expect ALLOW "a # inside a word is not a comment (a#b, \$#)"       "$GHGUARD" "$(gh_as junior-developer 'echo a#b $# gh.log')"
+
+echo "== gh-guard.sh: W-a runners (fish, rbash, csh, tcsh, expect, bwrap, nix-shell, tar and rsync options)"
+while IFS= read -r c; do
+  expect DENY "junior-developer refuses: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+done <<'RUN3'
+fish -c 'gh pr merge 1'
+rbash -c 'gh pr merge 1'
+csh -c 'gh pr merge 1'
+tcsh -c 'gh pr merge 1'
+expect -c 'spawn gh pr merge 1'
+bwrap --ro-bind / / gh pr merge 1
+nix-shell --run 'gh pr merge 1'
+tar -cf x.tar --to-command='gh pr merge 1' .
+tar --use-compress-program=gh -xf x.tar
+tar -I gh -xf x.tar
+rsync -e 'gh pr merge 1' a b
+rsync --rsh=gh a b
+RUN3
+expect ALLOW "tar with no runner option, no gh word"    "$GHGUARD" "$(gh_as junior-developer 'tar -cf x.tar .')"
+expect ALLOW "rsync with no runner option, no gh word"  "$GHGUARD" "$(gh_as junior-developer 'rsync -a src dst')"
+expect ALLOW "tar of a gh.tar file (gh followed by a dot is a file name)" "$GHGUARD" "$(gh_as junior-developer 'tar -tf gh.tar')"
+
+echo "== gh-guard.sh: W-c, function () with a space and the brace on the next line"
+expect DENY  "function f () with a space, gh merge in the body (write)"    "$GHGUARD" "$(gh_as junior-developer 'function f () { gh pr merge 1; }; f')"
+expect DENY  "function f () with a space, gh merge in the body (read)"     "$GHGUARD" "$(bash_main 'function f () { gh pr merge 1; }; f')"
+expect DENY  "function f (), brace on the next line (write)"               "$GHGUARD" "$(gh_as junior-developer "function f ()${NL}{ gh pr merge 1; }${NL}f")"
+expect DENY  "f (), brace on the next line (write)"                        "$GHGUARD" "$(gh_as junior-developer "f ()${NL}{ gh pr merge 1; }${NL}f")"
+expect ALLOW "function f () with a space, read gh call (read)"            "$GHGUARD" "$(bash_main 'function f () { gh pr view 1; }; f')"
+expect ALLOW "f (), brace on the next line, read gh call (read)"          "$GHGUARD" "$(bash_main "f ()${NL}{ gh pr view 1; }${NL}f")"
+
+echo "== gh-guard.sh: W-b the raw check (no jq) reads an escaped backslash before n as a break, and gh.log is not gh"
+GHNOJQ4="$(mktemp -d)"
+tools_path "$GHNOJQ4" sh cat awk tr grep sed dirname basename
+control "no-jq (gh-guard W-b)" "$GHNOJQ4" jq sh cat awk tr grep sed dirname basename
+RUN_PATH="$GHNOJQ4"
+expect_raw DENY  "no jq: an escaped backslash before n is read as a break (errs toward refusal)" "$GHGUARD" '{"tool_name":"Bash","tool_input":{"command":"echo x'"${BS}${BS}"'ngh pr view 1"}}'
+expect_raw ALLOW "no jq: gh.log is a file name, not gh"                                        "$GHGUARD" '{"tool_name":"Bash","tool_input":{"command":"cat gh.log"}}'
+RUN_PATH=""
+rm -rf "$GHNOJQ4"
 
 # ---------------------------------------------------------------------------------------
 echo "== qa-guard.sh"
