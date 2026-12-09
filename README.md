@@ -53,7 +53,7 @@ Setup, permissions, the QA browser, interactive and headless runs, and the check
 
 ## The Orchestrator Guard
 
-`.claude/hooks/orchestrator-guard.sh` is registered in `.claude/settings.json`. It refuses the orchestrator's file writes except to plan files, this project's Claude Code memory folder and this session's scratchpad, and limits its `Bash` to a read-only allowlist with no output redirects to files. Project files always go to doc-writer or junior-developer. The Bash allowlist is a best-effort backstop, not a sandbox. Its known limitations are listed in the hook header, and the operator accepted them on 2026-12-04. The symlink risk in the scratchpad and memory folder is listed in the hook header as known and not mitigated; accepting it is the operator's decision.
+`.claude/hooks/orchestrator-guard.sh` is registered in `.claude/settings.json`. It refuses the orchestrator's file writes except to plan files, this project's Claude Code memory folder and this session's scratchpad, and limits its `Bash` to a read-only allowlist with no output redirects to files. The allowlist includes read-only GitHub CLI inspection (`gh pr view`, `gh pr diff`, `gh pr checks`, `gh pr list`, `gh pr status`, `gh run list`, `gh run view` and `gh search prs`). The hook also allows `gh api` as a GET or a graphql query, but `settings.json` still denies `gh api`. Project files always go to doc-writer or junior-developer. The Bash allowlist is a best-effort backstop, not a sandbox. Its known limitations are listed in the hook header, and the operator accepted them on 2026-12-04. The symlink risk in the scratchpad and memory folder is listed in the hook header as known and not mitigated; accepting it is the operator's decision.
 
 ## The Push Guard
 
