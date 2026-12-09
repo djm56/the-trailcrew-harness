@@ -25,8 +25,12 @@
 # where the scanner took text as a here-document body or a comment that the shell did not, and the next review
 # found another. So the scanner no longer models those constructs. It does two things instead:
 #   1. Trigger. A command that cannot hold gh passes untouched (exit 0, no output). A command could hold gh when
-#      it has a gh word (gh as a word once quotes and backslashes are removed), or ANSI-C quoting together with
-#      a backslash (which can spell gh), or a bare glob that could match the name gh.
+#      it has a gh word, or ANSI-C quoting together with a backslash (which can spell gh), or a brace expansion
+#      ({,g}h is gh with no gh in the text), or a bare glob that could match the name gh (the set may use POSIX
+#      classes, as in [[:lower:]]h). Every trigger test reads the text the way the shell does before it forms
+#      words: a backslash-newline pair is deleted (g, backslash, newline, h is gh, in double quotes too), a
+#      $ before a quote is dropped ($'' and $"" are empty quotes: g$''h is gh), and quotes and backslashes are
+#      removed. The failsafe check below does the same on the JSON text.
 #   2. Subset. A command that could hold gh must be written in the small syntax below, which the scanner and the
 #      shell read the same way. Anything outside it is refused, whether or not a gh call can be seen in it.
 # What this costs: a command that holds gh and also uses a here-document, a comment, a substitution, a
@@ -43,7 +47,8 @@
 #     and !, which are skipped to reach the command word; the words for, select, done, fi and esac end a segment;
 #   - VAR=value and VAR+=value prefixes;
 #   - the redirections n> n>> n< n<> n>| n>&m n<&m &> &>>, removed with their target before the command is split,
-#     so the command word after 2>/dev/null is read, and a redirect target is never a gh argument.
+#     so the command word after 2>/dev/null is read, and a redirect target is never a gh argument. The digits are
+#     a descriptor only as a whole word: in a1>x the word is a1, as in the shell.
 # Refused outright when the command could hold gh (each with its own reason):
 #   - a here-document or here-string (<< and <<<), a # outside quotes (a comment, or a word that could pass for
 #     one), a backslash outside single quotes, a backtick, $( ), $[ ], $' ', $" ", ${...} other than ${name},
@@ -109,6 +114,13 @@
 #   - The subset is narrower than it has to be. A command that holds gh and a comment, a here-document, a
 #     substitution or a subshell is refused even where the shell would run it safely. That is the design.
 #   - A lone [ or [[ as a command word is not a glob; an unclosed [ is literal in the shell, and is read so.
+#   - Environment rule. Besides assignment words, printf -v NAME and read NAME count as an assignment. mapfile,
+#     getopts, for NAME in, declare -n and similar ways to set PATH or GH_* are not read.
+#   - The failsafe (no jq, awk or lib) does not look for brace expansion or globs; it refuses only a gh word as
+#     above, so {,g}h or [[:lower:]]h passes it. That path is already a degraded one.
+#   - The reason a refusal gives names what made the command readable (a gh word, a brace expansion, a glob). A
+#     gh word that is only text (a commit message, say) is refused all the same when the command also uses a
+#     heredoc, comment, substitution or the like: put that text in a file (git commit -F <file>) or in single quotes.
 
 # ALLOWED: the form every refusal points back to.
 ALLOWED="gh calls are judged by tier (.claude/hooks/lib/gh-rules.awk); merging, approving and the other Never items stay with the operator."
@@ -138,7 +150,13 @@ raw_names_gh() {
     *'\u'[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]*) return 0 ;;
   esac
   if command -v sed >/dev/null 2>&1 && command -v tr >/dev/null 2>&1 && command -v grep >/dev/null 2>&1; then
-    printf '%s' "$1" | sed 's/\\[nrtfb]/ /g' | tr -d '"\\\047' | grep -Eq '(^|[^A-Za-z0-9_])gh($|[^A-Za-z0-9_.\/-])'
+    # Steps, in order: a real newline becomes SOH so sed sees one line; a backslash-newline (a line continuation, which
+    # the shell deletes) is joined, both as a real newline and as its JSON spelling (three backslashes then n); the other
+    # JSON escapes become spaces; a $ before a quote is dropped ($'' and $"" are empty quotes in the shell); then the
+    # quotes and backslashes go and the gh word is looked for.
+    SOH="$(printf '\001')"
+    printf '%s' "$1" | tr '\n' '\001' | sed -e "s/\\\\${SOH}//g" -e 's/\\\\\\n//g' -e 's/\\[nrtfb]/ /g' \
+      -e 's/\$\\*"/"/g' -e "s/\\\$\\\\*'/'/g" | tr '\001' ' ' | tr -d '"\\\047' | grep -Eq '(^|[^A-Za-z0-9_])gh($|[^A-Za-z0-9_.\/-])'
   else
     case "$1" in
       *gh*) return 0 ;;
@@ -231,8 +249,25 @@ function longopt(u, full,   n) {
 # github, gh.log (a file) and gh/ (a directory) do not count. A runner refusal only fires on a gh word, so this
 # keeps awk {print} gh.log allowed while xargs gh still refuses.
 function gh_text(s) {
+  s = joinc(s)
+  gsub(/\$[\047"]/, "", s)
   gsub(/[\047"\\]/, "", s)
   return (s ~ /(^|[^A-Za-z0-9_])gh($|[^A-Za-z0-9_.\/-])/)
+}
+
+# joinc(s): s with each backslash-newline removed. The shell deletes that pair before it reads words, so g, a
+# backslash, a newline and h is the word gh, in or out of double quotes. Every test that looks for gh in raw text
+# joins first. (In single quotes the pair is literal text; joining there only reads more, never less.)
+function joinc(s) {
+  gsub(/\\\n/, "", s)
+  return s
+}
+
+# brace_expands(s): true when s holds a brace expansion, { then , or .. then }. It builds words from parts, so
+# {,g}h is h and gh with no gh in the text. Quotes are not removed: a quoted brace is not expanded, but reading it
+# only triggers the read of the command, and the subset rule refuses a brace only outside quotes.
+function brace_expands(s) {
+  return (s ~ /[{][^{}]*(,|\.\.)[^{}]*[}]/)
 }
 
 # gh_maybe(): gh_text on the whole command, the test for a gh word the scanner cannot place.
@@ -245,10 +280,38 @@ function gh_maybe() {
 # a file, not an argument of the command. Removing them first stops the & of 2>&1 from splitting the command, and
 # stops /dev/null being read as a command word. Each pass turns one operator into a space, so it ends. Here-documents
 # and here-strings never reach this point: << is refused before the skeleton is built.
-function strip_redirs(s) {
-  while (match(s, /[0-9]*(&>>|&>|>>|>\||>&|<&|<>|>|<)[ \t]*[^ \t;|&()\n]*/))
-    s = substr(s, 1, RSTART - 1) " " substr(s, RSTART + RLENGTH)
+function strip_redirs(s,   st, ln, d) {
+  while (match(s, /[0-9]*(&>>|&>|>>|>\||>&|<&|<>|>|<)[ \t]*[^ \t;|&()\n]*/)) {
+    st = RSTART; ln = RLENGTH
+    # Leading digits are a file descriptor only as a whole word (2>x). In a1>x the shell reads the word a1, so
+    # the digits stay with the word. A word starts at the beginning or after a space, tab, ; | & or newline.
+    d = 0
+    while (substr(s, st + d, 1) ~ /[0-9]/) d++
+    if (d > 0 && st > 1 && substr(s, st - 1, 1) !~ /[ \t;|&\n]/) { st += d; ln -= d }
+    s = substr(s, 1, st - 1) " " substr(s, st + ln)
+  }
   return s
+}
+
+# class_end(t): the position of the ] that closes a bracket expression whose text t starts after the [, or 0 when
+# it has none. A leading ! or ^ and a leading ] belong to the set, and the POSIX elements [:name:] [.x.] [=x=] are
+# skipped whole, so [[:lower:]]h ends at the second ], as in the shell.
+function class_end(t,   k, ch, e, tp, ln) {
+  ln = length(t)
+  k = 1
+  if (substr(t, k, 1) ~ /[!^]/) k++
+  if (substr(t, k, 1) == "]") k++
+  while (k <= ln) {
+    ch = substr(t, k, 1)
+    tp = substr(t, k + 1, 1)
+    if (ch == "[" && tp ~ /[:.=]/) {
+      e = index(substr(t, k + 2), tp "]")
+      if (e > 0) { k += e + 3; continue }
+    }
+    if (ch == "]") return k
+    k++
+  }
+  return 0
 }
 
 # glob_is_gh(p): true when the unquoted glob p, read as the last path component, could match the name gh.
@@ -264,11 +327,16 @@ function glob_is_gh(p,   r, i, c, j, cls) {
     if (c == "*") r = r ".*"
     else if (c == "?") r = r "."
     else if (c == "[") {
-      j = index(substr(p, i + 1), "]")
+      j = class_end(substr(p, i + 1))
       if (j == 0) { r = r "\\["; continue }
       cls = substr(p, i + 1, j - 1)
-      if (substr(cls, 1, 1) == "!") cls = "^" substr(cls, 2)
-      r = r "[" cls "]"
+      # A set with a POSIX class, collating or equivalence element is read as any one character: it can match more
+      # than it says, so this errs toward refusing, and it spares awk the class syntax (mawk 1.3.3 lacks it).
+      if (cls ~ /\[[:.=]/) r = r "."
+      else {
+        if (substr(cls, 1, 1) == "!") cls = "^" substr(cls, 2)
+        r = r "[" cls "]"
+      }
       i += j
     }
     else if (c ~ /[A-Za-z0-9_-]/) r = r c
@@ -281,8 +349,9 @@ function glob_is_gh(p,   r, i, c, j, cls) {
 # Quotes and backslashes are removed first and the text is cut at the shell separators, so this reads more
 # than any real command word and never less. It decides only whether the command is read at all (see the header).
 function glob_names_gh(   s, nt, t, k) {
-  s = ENVIRON["CMD"]
+  s = joinc(ENVIRON["CMD"])
   gsub(/[\001-\006]/, "?", s)
+  gsub(/\$[\047"]/, "", s)
   gsub(/[\047"\\]/, "", s)
   nt = split(s, t, /[ \t\n;|&()<>]+/)
   for (k = 1; k <= nt; k++)
@@ -292,10 +361,13 @@ function glob_names_gh(   s, nt, t, k) {
 
 # could_hold_gh(): true when the command may run gh: a gh word, ANSI-C quoting with a backslash (it can spell gh),
 # or a glob that could match gh. A command for which this is false is not read further.
-function could_hold_gh() {
-  if (gh_maybe()) return 1
-  if (index(ENVIRON["CMD"], "$\047") > 0 && index(ENVIRON["CMD"], "\\") > 0) return 1
-  return glob_names_gh()
+function could_hold_gh(   s) {
+  s = joinc(ENVIRON["CMD"])
+  if (gh_text(s)) { trig = "it has a gh word"; return 1 }
+  if (index(s, "$\047") > 0 && index(s, "\\") > 0) { trig = "it has ANSI-C quoting with a backslash, which can spell gh"; return 1 }
+  if (brace_expands(s)) { trig = "it has a brace expansion, which can build the name gh"; return 1 }
+  if (glob_names_gh()) { trig = "it has a glob that could match the name gh"; return 1 }
+  return 0
 }
 
 # gh_envbad(nm): true when an assignment to nm can change where gh goes or what runs.
@@ -321,7 +393,7 @@ function gh_call(from, last,   m) {
 
 # refuse(what): the command could hold gh and is not written in the syntax the guard reads (see the header).
 function refuse(what) {
-  found("the command may hold a gh call and uses syntax the guard does not read (" what "); run the gh call as its own simple command, with a body in single quotes or in a file given to --body-file")
+  found("the command could hold a gh call (" trig ") and uses syntax the guard does not read (" what "); if gh is only text in it, such as a commit message, put that text in a file (git commit -F <file>) or in single quotes; if it is a gh call, run it as its own simple command, with a body in single quotes or in a file given to --body-file")
 }
 
 # dollar_len(c, i): the length of the expansion that starts at the $ at c[i], when it is one the guard reads:
@@ -441,6 +513,16 @@ BEGIN {
     if (w[j] ~ /[*?\[]/ && glob_is_gh(w[j])) { dyn_gh = 1; continue }
     if (dynword(j) || w[j] ~ /[*?\[]/) { dyn_cmd = 1; continue }
     name = base(unq(w[j]))
+    # printf -v NAME and read NAME set a variable without an assignment word. They count as an assignment to NAME.
+    # (mapfile, getopts, for NAME in and declare -n are not read; see the known limitations.)
+    if (name == "printf" || name == "read") {
+      for (k = j + 1; k <= nw; k++) {
+        tu = unq(w[k])
+        if (name == "printf" && tu == "-v" && k < nw) tu = unq(w[k + 1])
+        else if (name == "printf" || tu ~ /^-/) continue
+        if (gh_envbad(tu) && envbad == "") envbad = tu
+      }
+    }
     if (name == "gh") { gh_call(j + 1, nw); continue }
     if (name in RUN) runner_seen = 1
     if (name == "git") {

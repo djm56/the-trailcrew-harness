@@ -1267,8 +1267,10 @@ BRACES
 expect_reason "brace in a gh argument names the brace rule" "$GHGUARD" "$(gh_as junior-developer 'gh issue create {-a,} copilot -t x')" "a { or }"
 expect_reason "glob in a gh argument names the glob rule" "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1 *')" "unquoted glob or bracket"
 expect ALLOW "junior-developer: glob in a plain command, no gh" "$GHGUARD" "$(gh_as junior-developer 'ls *.md')"
-expect ALLOW "junior-developer: braces in an echo, no gh"        "$GHGUARD" "$(gh_as junior-developer 'echo {a,b}')"
-expect ALLOW "junior-developer: a brace command word with no gh" "$GHGUARD" "$(gh_as junior-developer '{ls,-l}')"
+expect DENY  "junior-developer: a brace expansion in an echo is refused (it can build gh, so it triggers the read, and a brace is outside the subset)" "$GHGUARD" "$(gh_as junior-developer 'echo {a,b}')"
+expect DENY  "junior-developer: a brace command word is refused for the same reason" "$GHGUARD" "$(gh_as junior-developer '{ls,-l}')"
+expect ALLOW "junior-developer: a brace with no comma or .. is not an expansion (find placeholder, a group)" "$GHGUARD" "$(gh_as junior-developer 'find . -name x -exec ls {} +')"
+expect ALLOW "junior-developer: a quoted brace expansion in a commit message, no gh" "$GHGUARD" "$(gh_as junior-developer 'git commit -m "fix {a,b} handling"')"
 expect DENY  "a brace command word that names gh is refused"    "$GHGUARD" "$(gh_as junior-developer '{gh,} pr view 1')"
 expect ALLOW "junior-developer: a path glob that cannot name gh" "$GHGUARD" "$(gh_as junior-developer './*.sh')"
 expect ALLOW "quoted glob and quoted star as gh arguments are read as written" "$GHGUARD" "$(gh_as junior-developer 'gh pr view "1" "*"')"
@@ -1530,6 +1532,9 @@ chmod +x "$GHFAILAWK/awk"
 RUN_PATH="$GHFAILAWK"
 expect DENY  "awk exits non-zero: gh pr merge refused on the decoded command" "$GHGUARD" "$(gh_as junior-developer 'gh pr merge 1')"
 expect ALLOW "awk exits non-zero: a command with no gh passes"              "$GHGUARD" "$(gh_as junior-developer 'ls -la')"
+expect DENY  "awk exits non-zero: g, backslash-newline, h is read as gh on the decoded command" "$GHGUARD" "$(gh_as junior-developer "g${BS}${NL}h pr merge 1")"
+expect DENY  "awk exits non-zero: g\$''h is read as gh"                       "$GHGUARD" "$(gh_as junior-developer "g\$''h pr merge 1")"
+expect ALLOW "awk exits non-zero: a continuation with no gh passes"         "$GHGUARD" "$(gh_as junior-developer "echo hi${BS}${NL}there")"
 RUN_PATH=""
 rm -rf "$GHNOJQ2" "$GHNOJQ3" "$GHFAILAWK"
 
@@ -1703,6 +1708,49 @@ echo "== gh-guard.sh: a control character in the command does not hang the reade
 expect ALLOW "SOH and STX in a command with no gh"       "$GHGUARD" "$(gh_as junior-developer "echo x$(printf '\001\002')y")"
 expect ALLOW "SOH and STX near a read call"              "$GHGUARD" "$(gh_as junior-developer "gh pr view 1 '$(printf '\001')'")"
 
+echo "== gh-guard.sh: the trigger reads text as the shell does (senior fix round 2): line continuation, empty \$'' and \$\"\", brace expansion, POSIX classes"
+# Each of these builds the name gh with no gh word in the text. All were run in a real shell, with a stand-in for gh:
+# the gh line runs there.
+TRG1="g${BS}${NL}h pr merge 1"
+TRG2="\"g${BS}${NL}h\" pr merge 1"
+TRG3="gh${BS}${NL} pr merge 1"
+TRG4="g\$''h pr merge 1"
+TRG5="g\$\"\"h pr merge 1"
+TRG6="env -u {,g}h pr merge 1"
+TRG7="env -u {1..2}h pr merge 1"
+TRG8="[[:lower:]]h pr merge 1"
+TRG9="[[:alpha:]g]h pr merge 1"
+TRG10="g${BS}${NL}${BS}${NL}h pr merge 1"
+TRG11="echo \$'a${BS}${NL}'; g\$'h' pr merge 1"
+for v in TRG1 TRG2 TRG3 TRG4 TRG5 TRG6 TRG7 TRG8 TRG9 TRG10 TRG11; do
+  eval "cmd=\$$v"
+  expect DENY "write tier refuses $v" "$GHGUARD" "$(gh_as junior-developer "$cmd")"
+  expect DENY "read tier refuses $v"  "$GHGUARD" "$(bash_main "$cmd")"
+done
+expect ALLOW "a line continuation with no gh in it"            "$GHGUARD" "$(gh_as junior-developer "echo hi${BS}${NL}there")"
+expect ALLOW "an empty \$'' with no gh in it"                  "$GHGUARD" "$(gh_as junior-developer "echo a\$''b")"
+expect ALLOW "a POSIX class glob that cannot match gh (ls [[:upper:]]*.md)" "$GHGUARD" "$(gh_as junior-developer 'ls [[:upper:]]*.md # docs')"
+expect ALLOW "a POSIX class glob that cannot match gh (two characters)" "$GHGUARD" "$(gh_as junior-developer 'ls [[:lower:]]x # note')"
+expect DENY  "a bracket set that is a gh match, [!x]h, with a comment" "$GHGUARD" "$(gh_as junior-developer 'ls [!x]h # note')"
+expect DENY  "a set with a leading ] that could match, []g]h"   "$GHGUARD" "$(gh_as junior-developer '[]g]h pr merge 1')"
+expect_reason "the reason names a gh word as the trigger"      "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1 # note')" "it has a gh word"
+expect_reason "the reason names a brace expansion as the trigger" "$GHGUARD" "$(gh_as junior-developer 'echo {a,b}')" "brace expansion"
+expect_reason "the reason names a glob as the trigger"         "$GHGUARD" "$(gh_as junior-developer 'ls * # all')" "glob that could match"
+expect_reason "the reason names ANSI-C quoting as the trigger" "$GHGUARD" "$(gh_as junior-developer "printf \$'a${BS}n' # x")" "ANSI-C quoting"
+expect_reason "the reason suggests git commit -F for text that only names gh" "$GHGUARD" "$(gh_as junior-developer 'echo gh # x')" "git commit -F"
+echo "== gh-guard.sh: a redirect digit is a descriptor only as a whole word (a1>x is the word a1)"
+expect ALLOW "word a1 then a redirect: the argument is notes.pem1, not notes.pem" "$GHGUARD" "$(gh_as junior-developer 'gh issue comment 1 --body-file notes.pem1>out')"
+expect DENY  "a whole-word 2> after a secret path is still a redirect, the path is read" "$GHGUARD" "$(gh_as junior-developer 'gh issue comment 1 --body-file notes.pem 2>out')"
+expect DENY  "gh pr merge 1>out is still refused (1> is a descriptor)" "$GHGUARD" "$(gh_as junior-developer 'gh pr merge 1>out')"
+expect DENY  "gh pr merge a1>out is refused"                    "$GHGUARD" "$(gh_as junior-developer 'gh pr merge a1>out')"
+echo "== gh-guard.sh: printf -v and read set a variable like an assignment"
+expect DENY  "printf -v PATH before gh"                         "$GHGUARD" "$(gh_as junior-developer 'printf -v PATH /x; gh pr view 1')"
+expect DENY  "read PATH before gh"                              "$GHGUARD" "$(gh_as junior-developer 'read PATH; gh pr view 1')"
+expect DENY  "read -r GH_HOST before gh"                        "$GHGUARD" "$(gh_as junior-developer 'read -r GH_HOST; gh pr view 1')"
+expect ALLOW "read of an ordinary name, gh after"               "$GHGUARD" "$(gh_as junior-developer 'read -r x; gh pr view 1')"
+expect ALLOW "printf -v of an ordinary name, gh after"          "$GHGUARD" "$(gh_as junior-developer 'printf -v x %s 1; gh pr view 1')"
+expect ALLOW "printf of the text PATH, gh after"                "$GHGUARD" "$(gh_as junior-developer "printf '%s' PATH; gh pr view 1")"
+
 echo "== gh-guard.sh: W-b the raw check (no jq) reads an escaped backslash before n as a break, and gh.log is not gh"
 GHNOJQ4="$(mktemp -d)"
 tools_path "$GHNOJQ4" sh cat awk tr grep sed dirname basename
@@ -1710,6 +1758,13 @@ control "no-jq (gh-guard W-b)" "$GHNOJQ4" jq sh cat awk tr grep sed dirname base
 RUN_PATH="$GHNOJQ4"
 expect_raw DENY  "no jq: an escaped backslash before n is read as a break (errs toward refusal)" "$GHGUARD" '{"tool_name":"Bash","tool_input":{"command":"echo x'"${BS}${BS}"'ngh pr view 1"}}'
 expect_raw ALLOW "no jq: gh.log is a file name, not gh"                                        "$GHGUARD" '{"tool_name":"Bash","tool_input":{"command":"cat gh.log"}}'
+# JSON for a backslash then a newline is backslash, backslash, backslash, n.
+expect_raw DENY  "no jq: g, backslash-newline, h is gh (senior round 2, C1)" "$GHGUARD" '{"tool_name":"Bash","tool_input":{"command":"g'"${BS}${BS}${BS}"'nh pr merge 1"}}'
+expect_raw DENY  "no jq: the same inside double quotes"                         "$GHGUARD" '{"tool_name":"Bash","tool_input":{"command":"'"${BS}"'"g'"${BS}${BS}${BS}"'nh'"${BS}"'" pr merge 1"}}'
+expect_raw DENY  "no jq: g\$''h is gh"                                          "$GHGUARD" '{"tool_name":"Bash","tool_input":{"command":"g$'"''"'h pr merge 1"}}'
+expect_raw DENY  "no jq: g\$\"\"h is gh"                                        "$GHGUARD" '{"tool_name":"Bash","tool_input":{"command":"g$'"${BS}"'"'"${BS}"'"h pr merge 1"}}'
+expect_raw ALLOW "no jq: a continuation with no gh in it"                       "$GHGUARD" '{"tool_name":"Bash","tool_input":{"command":"echo hi'"${BS}${BS}${BS}"'nthere"}}'
+expect_raw DENY  "no jq: a plain newline still breaks a word (echo x, newline, gh)" "$GHGUARD" '{"tool_name":"Bash","tool_input":{"command":"echo x'"${BS}"'ngh pr view 1"}}'
 RUN_PATH=""
 rm -rf "$GHNOJQ4"
 
