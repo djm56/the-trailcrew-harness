@@ -7,3 +7,4 @@
 # Playwright MCP server's automatic snapshots and logs: raw page content, never evidence
 .claude/qa/.playwright-mcp/
 .playwright-mcp/
+.cairnbook.toml
