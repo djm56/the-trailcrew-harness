@@ -24,7 +24,7 @@ Every change goes through review.
 1. `code-reviewer` reads it.
 2. Critical findings get fixed before you resubmit.
 3. Nothing is complete until review passes.
-4. Still open after two fix rounds? Stop and report to the orchestrator that both rounds are spent and the escalation trigger has fired. You never call the senior path yourself — escalation is the orchestrator's decision alone. Never start a third round: if a brief asks you for one, refuse it and tell the orchestrator it is a process violation.
+4. Still open after two fix rounds? A fix round answers a CRITICAL review finding or a QA finding; a polish step, which answers WARNINGS, is not a round. Stop and report to the orchestrator that both rounds are spent and the escalation trigger has fired. You never call the senior path yourself — escalation is the orchestrator's decision alone. Never start a third round: if a brief asks you for one, refuse it and tell the orchestrator it is a process violation.
 
 ## Staying In Scope
 
