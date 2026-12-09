@@ -1738,6 +1738,48 @@ expect_reason "the reason names a brace expansion as the trigger" "$GHGUARD" "$(
 expect_reason "the reason names a glob as the trigger"         "$GHGUARD" "$(gh_as junior-developer 'ls * # all')" "glob that could match"
 expect_reason "the reason names ANSI-C quoting as the trigger" "$GHGUARD" "$(gh_as junior-developer "printf \$'a${BS}n' # x")" "ANSI-C quoting"
 expect_reason "the reason suggests git commit -F for text that only names gh" "$GHGUARD" "$(gh_as junior-developer 'echo gh # x')" "git commit -F"
+echo "== gh-guard.sh: the brace trigger ignores nesting, quotes and escapes (senior round 3, C1): a { then , or .. then }"
+# Each builds the name gh in bash (stand-in gh run in a real shell) with a brace, a quoted brace, an escaped brace or an
+# expansion inside the outer braces.
+BR1='{g,{}}h pr merge 1'
+BR2='{g,{x}}h pr merge 1'
+BR3='{g,${HOME}}h pr merge 1'
+BR4='{g,\{}h pr merge 1'
+BR5="{g,'{'}h pr merge 1"
+BR6='{g,}h pr merge 1'
+BR7='{x,{g,y}}h pr merge 1'
+for v in BR1 BR2 BR3 BR4 BR5 BR6 BR7; do
+  eval "cmd=\$$v"
+  expect DENY "write tier refuses $v" "$GHGUARD" "$(gh_as junior-developer "$cmd")"
+  expect DENY "read tier refuses $v"  "$GHGUARD" "$(bash_main "$cmd")"
+done
+expect_reason "BR1 names a brace expansion as the trigger" "$GHGUARD" "$(gh_as junior-developer "$BR1")" "brace expansion"
+echo "== gh-guard.sh: the brace trigger, paired cases. Without a later , or .. and }, a command is not read"
+while IFS= read -r c; do
+  expect ALLOW "write tier allows: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+  expect ALLOW "read tier allows: $c"  "$GHGUARD" "$(bash_main "$c")"
+done <<'BRPAIR'
+echo {a # a comment
+echo a,b # a comment
+echo }, { # a comment
+echo {a} # a comment
+echo }a,{ # a comment
+echo $(date) {a # a comment
+BRPAIR
+echo "== gh-guard.sh: the brace trigger, what it now reads (extra refusals, named in the header)"
+expect DENY  "a substitution holding awk braces and a comma"   "$GHGUARD" "$(gh_as junior-developer 'echo $(awk '"'"'{print $1,$2}'"'"' f)')"
+expect DENY  "a heredoc commit body with braces and a comma"   "$GHGUARD" "$(gh_as junior-developer "git commit -m \"\$(cat <<'EOF'${NL}fix {a,b}${NL}EOF${NL})\"")"
+expect ALLOW "awk braces and a comma, quoted, no unsafe syntax" "$GHGUARD" "$(gh_as junior-developer "awk '{print \$1,\$2}' f")"
+expect ALLOW "JSON in curl -d, quoted"                          "$GHGUARD" "$(gh_as junior-developer "curl -d '{\"a\":1,\"b\":2}' http://localhost/x")"
+expect ALLOW "git commit -F, the workaround"                    "$GHGUARD" "$(gh_as junior-developer 'git commit -F msg.txt')"
+echo "== gh-guard.sh: continuation edge cases"
+expect DENY  "g, two backslashes, newline, h: read as gh (over-read, errs toward refusal)" "$GHGUARD" "$(gh_as junior-developer "g${BS}${BS}${NL}h pr merge 1")"
+CRC="$(printf '\r')"
+expect ALLOW "g, backslash, CR, newline, h is not a continuation in the shell, and is not joined" "$GHGUARD" "$(gh_as junior-developer "g${BS}${CRC}${NL}h pr merge 1")"
+echo "== gh-guard.sh: printf -vNAME, attached"
+expect DENY  "printf -vPATH before gh"                          "$GHGUARD" "$(gh_as junior-developer 'printf -vPATH /x; gh pr view 1')"
+expect DENY  "printf -vGH_HOST before gh"                       "$GHGUARD" "$(gh_as junior-developer 'printf -vGH_HOST x; gh pr view 1')"
+expect ALLOW "printf -vx before gh"                             "$GHGUARD" "$(gh_as junior-developer 'printf -vx %s 1; gh pr view 1')"
 echo "== gh-guard.sh: a redirect digit is a descriptor only as a whole word (a1>x is the word a1)"
 expect ALLOW "word a1 then a redirect: the argument is notes.pem1, not notes.pem" "$GHGUARD" "$(gh_as junior-developer 'gh issue comment 1 --body-file notes.pem1>out')"
 expect DENY  "a whole-word 2> after a secret path is still a redirect, the path is read" "$GHGUARD" "$(gh_as junior-developer 'gh issue comment 1 --body-file notes.pem 2>out')"

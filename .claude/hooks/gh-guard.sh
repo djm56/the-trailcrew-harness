@@ -25,8 +25,9 @@
 # where the scanner took text as a here-document body or a comment that the shell did not, and the next review
 # found another. So the scanner no longer models those constructs. It does two things instead:
 #   1. Trigger. A command that cannot hold gh passes untouched (exit 0, no output). A command could hold gh when
-#      it has a gh word, or ANSI-C quoting together with a backslash (which can spell gh), or a brace expansion
-#      ({,g}h is gh with no gh in the text), or a bare glob that could match the name gh (the set may use POSIX
+#      it has a gh word, or ANSI-C quoting together with a backslash (which can spell gh), or a { followed later
+#      by a , or .. and then a } (a brace expansion such as {,g}h builds gh with no gh in the text; the test
+#      ignores nesting, quotes and escapes, see brace_expands), or a bare glob that could match the name gh (the set may use POSIX
 #      classes, as in [[:lower:]]h). Every trigger test reads the text the way the shell does before it forms
 #      words: a backslash-newline pair is deleted (g, backslash, newline, h is gh, in double quotes too), a
 #      $ before a quote is dropped ($'' and $"" are empty quotes: g$''h is gh), and quotes and backslashes are
@@ -37,7 +38,14 @@
 # subshell, a backslash or a brace is refused, and the agent must rewrite it (run the gh call as its own simple
 # command; give a body in single quotes or in a file with --body-file). What it buys: there is no construct left
 # for the scanner and the shell to read differently, so a hidden gh call cannot sit inside a body, a comment, an
-# expansion or a substitution. Commands with no gh in them are not affected.
+# expansion or a substitution.
+# Commands with no gh in them are mostly, but not wholly, unaffected. The brace trigger below fires on any { that is
+# followed later by a , or .. and then by a }, whatever lies between (nesting, quotes, escapes), so these enter the
+# subset check and are refused when they use anything outside it: JSON in curl -d '{"a":1,"b":2}' is fine (quoted, no
+# unsafe syntax), but awk '{print $1,$2}' inside a $( ) substitution, a heredoc commit body that holds braces and a
+# comma, or {a,b} in an echo are refused. The workaround is to put the text in a file (git commit -F <file>,
+# curl -d @file) or to keep the command free of substitutions, heredocs, comments and backslashes. That is the price
+# of not modelling the brace grammar.
 #
 # The subset a command holding gh must stay inside:
 #   - words; single-quoted text (anything but a single quote, a backslash included); double-quoted text with no
@@ -118,6 +126,10 @@
 #     getopts, for NAME in, declare -n and similar ways to set PATH or GH_* are not read.
 #   - The failsafe (no jq, awk or lib) does not look for brace expansion or globs; it refuses only a gh word as
 #     above, so {,g}h or [[:lower:]]h passes it. That path is already a degraded one.
+#   - The failsafe also reads more than the shell on JSON text: an escaped backslash followed by n (g\\nh in the
+#     JSON, which is g, a backslash, n, h) is read as a break, and three backslashes then n as a continuation. Both
+#     err toward refusal, never toward a pass.
+#   - printf -vNAME (attached) and printf -v NAME both count in the environment rule.
 #   - The reason a refusal gives names what made the command readable (a gh word, a brace expansion, a glob). A
 #     gh word that is only text (a commit message, say) is refused all the same when the command also uses a
 #     heredoc, comment, substitution or the like: put that text in a file (git commit -F <file>) or in single quotes.
@@ -257,17 +269,24 @@ function gh_text(s) {
 
 # joinc(s): s with each backslash-newline removed. The shell deletes that pair before it reads words, so g, a
 # backslash, a newline and h is the word gh, in or out of double quotes. Every test that looks for gh in raw text
-# joins first. (In single quotes the pair is literal text; joining there only reads more, never less.)
+# joins first. (In single quotes the pair is literal text; joining there only reads more, never less.) It also
+# reads more where the shell does not join: g, two backslashes, a newline, h is two words, but the second
+# backslash and the newline are removed here, so the text reads gh. That errs toward refusal. A backslash and a
+# carriage return before the newline are not a continuation in the shell and are not joined.
 function joinc(s) {
   gsub(/\\\n/, "", s)
   return s
 }
 
-# brace_expands(s): true when s holds a brace expansion, { then , or .. then }. It builds words from parts, so
-# {,g}h is h and gh with no gh in the text. Quotes are not removed: a quoted brace is not expanded, but reading it
-# only triggers the read of the command, and the subset rule refuses a brace only outside quotes.
+# brace_expands(s): true when s holds a { that is followed later by a , or .. and then later by a }. A brace
+# expansion builds words from parts, so {,g}h is h and gh with no gh in the text. The test does not model the
+# grammar: nesting, quotes and escapes between the three marks are ignored ({g,{}}h, {g,\{}h, {g,${HOME}}h all
+# match), because each added rule for them was one more place for the test and the shell to disagree. It reads
+# more than the shell expands (a quoted brace, JSON, awk {print $1,$2}) and never less. A match only triggers the
+# read of the command; the subset rule then refuses what is outside it.
 function brace_expands(s) {
-  return (s ~ /[{][^{}]*(,|\.\.)[^{}]*[}]/)
+  gsub(/\n/, " ", s)
+  return (s ~ /[{].*(,|[.][.]).*[}]/)
 }
 
 # gh_maybe(): gh_text on the whole command, the test for a gh word the scanner cannot place.
@@ -519,6 +538,7 @@ BEGIN {
       for (k = j + 1; k <= nw; k++) {
         tu = unq(w[k])
         if (name == "printf" && tu == "-v" && k < nw) tu = unq(w[k + 1])
+        else if (name == "printf" && tu ~ /^-v./) tu = substr(tu, 3)
         else if (name == "printf" || tu ~ /^-/) continue
         if (gh_envbad(tu) && envbad == "") envbad = tu
       }
