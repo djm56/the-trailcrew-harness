@@ -37,7 +37,7 @@ Structure the review these four ways:
 Blocks the merge. Security holes, broken logic, anything that risks data.
 
 ### WARNINGS
-Should be fixed, doesn't block. Performance concerns, edge cases waiting to happen.
+Should be fixed or consciously deferred, doesn't block. Performance concerns, edge cases waiting to happen.
 
 ### SUGGESTIONS
 Take it or leave it. Style preferences, alternative approaches, small refactors.

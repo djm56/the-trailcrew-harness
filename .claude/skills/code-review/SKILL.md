@@ -46,5 +46,5 @@ Flag these as you read. A full security audit is a separate exercise; this is th
 ## What The Severities Mean
 
 - **CRITICAL** — must fix. Security hole, data-loss risk, broken logic, breaking change.
-- **WARNINGS** — should fix. Performance concern, edge case waiting to happen, style violation.
+- **WARNINGS** — should be fixed or consciously deferred. Performance concern, edge case waiting to happen, style violation.
 - **SUGGESTIONS** — worth considering. Refactor opportunity, another approach, a small improvement.

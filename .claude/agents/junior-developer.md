@@ -42,7 +42,7 @@ Fix them.
 - Still open after the second? Stop and report to the orchestrator that both fix rounds are spent and the escalation trigger has fired. You never call `senior-developer` yourself — escalation is the orchestrator's decision alone.
 - Never start a third round yourself. **If a brief asks you for one, refuse it and tell the orchestrator it is a process violation.** Grinding is the failure mode this rule exists to prevent.
 - Every fix brief states its round index — `fix round 1 of 2` or `fix round 2 of 2` — and the step it answers — the `code-reviewer` review or the `qa-verifier` QA step whose findings it addresses. You cannot count your own rounds across separate delegations, so a fix brief that omits the index is malformed: ask the orchestrator for it before you start.
-- A **polish step** answers WARNINGS from an approved review. It is not a fix round and carries no round index; its brief says `polish step` and names the review it answers. If a polish-step brief asks you to answer a CRITICAL, refuse it as `ambiguous-brief`: that is a fix round and needs its index.
+- A **polish step** answers WARNINGS from an approved review. It is not a fix round and carries no round index; its brief says `polish step` and names the review it answers. If the named review was not APPROVED, if any quoted finding is CRITICAL, or if the findings are not quoted with their grades, refuse it as `ambiguous-brief`: a CRITICAL is answered only in a fix round with its index.
 
 ## When A Call Is Refused
 

@@ -81,11 +81,12 @@ These decide who gets coding work. They carry the same weight as the Execution L
 
 - Record each WARNING and SUGGESTION in that step's `PROGRESS.md` notes.
 - For WARNINGS, choose one: defer them to the DEBRIEF's Deferred Review Items, or hand them to one **polish step**.
-- A polish step goes to whoever holds the code. It answers only WARNINGS the reviewer graded on that review, and there is at most one per coding step. Its brief says `polish step` and names the review it answers; it carries no round index.
+- A polish step goes to whoever holds the code. It answers only WARNINGS the reviewer graded on that review, and there is at most one per coding step. Its brief says `polish step` and names the review it answers; it carries no round index. The brief names the APPROVED review it answers and quotes each WARNING it answers verbatim, with the reviewer's grade.
 - The polish step's review is graded as usual. A new CRITICAL in it starts a normal fix round. New WARNINGS and SUGGESTIONS from it are recorded and deferred, never given another polish step.
-- SUGGESTIONS alone get no step. Record them and move on.
-- Grades belong to `code-reviewer`. You never upgrade or downgrade a finding. If you judge a WARNING to be a real safety or correctness risk, tell the operator why; the operator may ask `code-reviewer` to re-grade that finding, and a finding re-graded CRITICAL goes through the fix rounds.
+- SUGGESTIONS alone get no step. Record them in `PROGRESS.md` and list them in the DEBRIEF's Deferred Review Items.
+- Grades belong to `code-reviewer`. You never upgrade or downgrade a finding. If you judge a WARNING to be a real safety or correctness risk, tell the operator why; the operator may ask `code-reviewer` to re-grade that finding, and a finding re-graded CRITICAL goes through the fix rounds. A re-grade brief quotes the finding verbatim and states that the operator asked for it to be re-graded. It proposes no grade.
 - WARNINGS still open after the polish step go to the DEBRIEF's Deferred Review Items, or to the operator. They never trigger escalation.
+- When a review holds a CRITICAL as well as WARNINGS, the fix round may answer those WARNINGS alongside the CRITICAL. Any it leaves are recorded and deferred; they get no polish step of their own.
 
 **Any of these stops the mission.** Break a plan rule — `senior-developer` in an initial step, or a coding step with no review behind it — and the plan is INVALID: rewrite it before execution starts. Break the senior-rounds limit instead — a third senior fix round rather than stopping for the operator — and the mission is blocked; that is an execution failure, not a plan defect, so there is nothing to rewrite.
 

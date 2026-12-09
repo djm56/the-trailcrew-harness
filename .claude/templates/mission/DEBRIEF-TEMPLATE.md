@@ -35,7 +35,7 @@ Written to `.claude/missions/<mission-folder>/DEBRIEF.md` when a mission closes.
 - Resolution: tracker synced before closing | drift recorded here as
   not done / done but untracked / never in plan
 
-## Deferred Review Items
+## Deferred Review Items (Mandatory)
 <!-- Each WARNING or SUGGESTION recorded but not fixed: the review step that raised it, and why it was deferred. Write `none` when there are none. -->
 - [WARNING | SUGGESTION] [finding] — raised at step [N] (`code-reviewer`) — deferred because [reason]
 
