@@ -1163,7 +1163,7 @@ expect_reason "double-encoded %256d merge path"       "$GHGUARD" "$(bash_main 'g
 expect_reason "merge path with // (path rule)"        "$GHGUARD" "$(bash_main 'gh api repos/o/r/pulls/5//merge -X PUT')" "merge endpoint"
 expect_reason "merges path with //"                   "$GHGUARD" "$(bash_main 'gh api repos//o/r//merges')" "merge endpoint"
 expect_reason "merge path with a /./ segment"         "$GHGUARD" "$(bash_main 'gh api repos/o/r/pulls/5/./merge')" "merge endpoint"
-expect_reason "merge path with a fragment"            "$GHGUARD" "$(bash_main 'gh api repos/o/r/pulls/5/merge#x')" "merge endpoint"
+expect_reason "merge path with a fragment: the # is refused before the rule reads it (subset rule)" "$GHGUARD" "$(bash_main 'gh api repos/o/r/pulls/5/merge#x')" "a comment"
 expect_reason "write tier: merge path with //"        "$GHGUARD" "$(gh_as doc-writer 'gh api repos/o/r/pulls/5//merge -X PUT')" "merge endpoint"
 expect ALLOW  "read tier: a pulls path that is not a merge" "$GHGUARD" "$(bash_main 'gh api repos/o/r/pulls/5')"
 
@@ -1239,7 +1239,10 @@ expect ALLOW "gh inside a double-quoted echo argument"  "$GHGUARD" "$(gh_as juni
 expect ALLOW "gh as a grep pattern"                     "$GHGUARD" "$(gh_as junior-developer 'grep -r gh .')"
 expect ALLOW "gh-guard and github are not gh words"     "$GHGUARD" "$(gh_as junior-developer 'ls | grep gh-guard; cat .github/workflows/ci.yml')"
 expect ALLOW "command -v gh only looks"                 "$GHGUARD" "$(gh_as junior-developer 'command -v gh')"
-expect ALLOW "gh pr view inside a find -exec (read)"    "$GHGUARD" "$(gh_as junior-developer 'find . -name x -exec gh pr view \;')"
+expect ALLOW "gh pr view inside a find -exec, quoted ; terminator" "$GHGUARD" "$(gh_as junior-developer "find . -name x -exec gh pr view ';'")"
+expect ALLOW "gh pr view inside a find -exec, + terminator"        "$GHGUARD" "$(gh_as junior-developer "find . -name x -exec gh pr view '{}' +")"
+expect DENY  "find -exec with a backslash terminator is refused (subset rule: no backslash)" "$GHGUARD" "$(gh_as junior-developer 'find . -name x -exec gh pr view \;')"
+expect DENY  "find -exec gh pr merge with a quoted ; terminator" "$GHGUARD" "$(gh_as junior-developer "find . -name x -exec gh pr merge 1 ';'")"
 expect ALLOW "a git commit message that names gh-guard" "$GHGUARD" "$(gh_as junior-developer 'git commit -m "feat(guard): gh-guard with tiers"')"
 
 echo "== gh-guard.sh: braces and globs (the shell expands them before gh runs, so the guard refuses them)"
@@ -1261,7 +1264,8 @@ g? pr merge 1
 [!x]h pr merge 1
 ${x:-gh} pr merge 1
 BRACES
-expect_reason "brace in a gh argument names the rule" "$GHGUARD" "$(gh_as junior-developer 'gh issue create {-a,} copilot -t x')" "unquoted brace, glob or bracket"
+expect_reason "brace in a gh argument names the brace rule" "$GHGUARD" "$(gh_as junior-developer 'gh issue create {-a,} copilot -t x')" "a { or }"
+expect_reason "glob in a gh argument names the glob rule" "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1 *')" "unquoted glob or bracket"
 expect ALLOW "junior-developer: glob in a plain command, no gh" "$GHGUARD" "$(gh_as junior-developer 'ls *.md')"
 expect ALLOW "junior-developer: braces in an echo, no gh"        "$GHGUARD" "$(gh_as junior-developer 'echo {a,b}')"
 expect ALLOW "junior-developer: a brace command word with no gh" "$GHGUARD" "$(gh_as junior-developer '{ls,-l}')"
@@ -1435,7 +1439,9 @@ expect DENY  "function keyword with parentheses"                    "$GHGUARD" "
 expect DENY  "function keyword, body on the next line"              "$GHGUARD" "$(gh_as junior-developer "function f${NL}{ gh pr merge 1; }${NL}f")"
 expect DENY  "function keyword, read tier, merge in the body"       "$GHGUARD" "$(bash_main 'function f { gh pr merge 1; }; f')"
 expect DENY  "function keyword, redirect inside the body"           "$GHGUARD" "$(gh_as junior-developer 'function f { 2>/dev/null gh pr merge 1; }; f')"
-expect ALLOW "function keyword, read gh call in the body"           "$GHGUARD" "$(bash_main 'function f { gh pr view 1; }; f')"
+expect DENY  "function keyword, read gh call in a brace body (refused: braces are outside the subset)" "$GHGUARD" "$(bash_main 'function f { gh pr view 1; }; f')"
+expect ALLOW "function keyword, read gh call in a compound-command body" "$GHGUARD" "$(bash_main 'function f if true; then gh pr view 1; fi; f')"
+expect DENY  "function keyword, merge in a compound-command body"        "$GHGUARD" "$(bash_main 'function f if true; then gh pr merge 1; fi; f')"
 expect ALLOW "function keyword, no gh"                              "$GHGUARD" "$(gh_as junior-developer 'function f { ls; }; f')"
 
 echo "== gh-guard.sh: runners added in fix round 1 (W1). A gh word in the same command refuses it"
@@ -1470,16 +1476,17 @@ grep gh.txt notes
 xargs cat gh.log
 NARROW
 
-echo "== gh-guard.sh: here-documents (W3). A body is data unless a command could run it"
+echo "== gh-guard.sh: here-documents and here-strings (senior round 1: not modelled; refused when the command could hold gh)"
 TB="$(printf '\t')"
-expect ALLOW "heredoc body with a gh line, read by cat"                 "$GHGUARD" "$(gh_as junior-developer "cat <<EOF${NL}gh pr merge 1${NL}EOF")"
-expect ALLOW "heredoc body with a gh line, read tier"                   "$GHGUARD" "$(bash_main "cat <<EOF${NL}gh pr merge 1${NL}EOF")"
-expect ALLOW "quoted delimiter: a substitution in the body is literal"  "$GHGUARD" "$(gh_as junior-developer "cat <<'EOF'${NL}\$(gh pr merge 1)${NL}EOF")"
-expect ALLOW "heredoc to a file, gh text in the body"                   "$GHGUARD" "$(gh_as junior-developer "cat <<EOF > notes.txt${NL}gh pr view 1${NL}EOF")"
-expect ALLOW "<<- with a tabbed gh line in the body"                    "$GHGUARD" "$(gh_as junior-developer "cat <<-EOF${NL}${TB}gh pr merge 1${NL}${TB}EOF")"
+expect DENY  "heredoc body with a gh line, read by cat"                 "$GHGUARD" "$(gh_as junior-developer "cat <<EOF${NL}gh pr merge 1${NL}EOF")"
+expect DENY  "heredoc body with a gh line, read tier"                   "$GHGUARD" "$(bash_main "cat <<EOF${NL}gh pr merge 1${NL}EOF")"
+expect DENY  "quoted delimiter: a gh-naming body is refused too"        "$GHGUARD" "$(gh_as junior-developer "cat <<'EOF'${NL}\$(gh pr merge 1)${NL}EOF")"
+expect DENY  "heredoc to a file, gh text in the body"                   "$GHGUARD" "$(gh_as junior-developer "cat <<EOF > notes.txt${NL}gh pr view 1${NL}EOF")"
+expect DENY  "<<- with a tabbed gh line in the body"                    "$GHGUARD" "$(gh_as junior-developer "cat <<-EOF${NL}${TB}gh pr merge 1${NL}${TB}EOF")"
 expect ALLOW "heredoc body with no gh word"                             "$GHGUARD" "$(gh_as junior-developer "cat <<EOF${NL}nothing to see here${NL}EOF")"
-expect ALLOW "commands after the heredoc are judged and pass"          "$GHGUARD" "$(gh_as junior-developer "cat <<EOF${NL}gh pr merge 1${NL}EOF${NL}ls")"
-expect ALLOW "here-string with gh text, read by cat"                    "$GHGUARD" "$(gh_as junior-developer 'cat <<< "gh pr merge 1"')"
+expect DENY  "commands after the heredoc: the heredoc itself is refused" "$GHGUARD" "$(gh_as junior-developer "cat <<EOF${NL}gh pr merge 1${NL}EOF${NL}ls")"
+expect DENY  "here-string with gh text, read by cat"                    "$GHGUARD" "$(gh_as junior-developer 'cat <<< "gh pr merge 1"')"
+expect_reason "a heredoc near gh names the here-document rule"          "$GHGUARD" "$(gh_as junior-developer "cat <<EOF${NL}gh pr merge 1${NL}EOF")" "here-document"
 expect DENY  "unquoted body with a substitution naming gh"             "$GHGUARD" "$(gh_as junior-developer "cat <<EOF${NL}\$(gh pr merge 1)${NL}EOF")"
 expect DENY  "unquoted body with a backtick naming gh"                 "$GHGUARD" "$(gh_as junior-developer "cat <<EOF${NL}\`gh pr merge 1\`${NL}EOF")"
 expect DENY  "bash reads a heredoc naming gh"                           "$GHGUARD" "$(gh_as junior-developer "bash <<EOF${NL}gh pr merge 1${NL}EOF")"
@@ -1553,12 +1560,12 @@ for v in C1A C1B C1C C1D C1E C1F C1G C1H C1I C1J C1K C1L; do
   expect DENY "read tier refuses $v"  "$GHGUARD" "$(bash_main "$cmd")"
 done
 expect_reason "a comment hides a heredoc start (C1A) names the comment rule" "$GHGUARD" "$(gh_as junior-developer "$C1A")" "a comment"
-expect_reason "a << in arithmetic (C1B) names the arithmetic rule" "$GHGUARD" "$(gh_as junior-developer "$C1B")" "arithmetic"
-expect_reason "a backslash delimiter (C1D) names the delimiter rule" "$GHGUARD" "$(gh_as junior-developer "$C1D")" "delimiter"
+expect_reason "a << in arithmetic (C1B) is refused as an expansion the guard does not read" "$GHGUARD" "$(gh_as junior-developer "$C1B")" "expansion"
+expect_reason "a backslash delimiter (C1D) names the here-document rule" "$GHGUARD" "$(gh_as junior-developer "$C1D")" "here-document"
 
 echo "== gh-guard.sh: paired ALLOW cases for the same constructs (no gh call, or a body nothing can run)"
-expect ALLOW "quoted delimiter, gh-naming body, no runner (write)" "$GHGUARD" "$(gh_as junior-developer "cat <<'EOF'${NL}gh pr merge 1${NL}EOF")"
-expect ALLOW "quoted delimiter, gh-naming body, no runner (read)"  "$GHGUARD" "$(bash_main "cat <<'EOF'${NL}gh pr merge 1${NL}EOF")"
+expect DENY  "quoted delimiter, gh-naming body, no runner (write): refused, a heredoc is not read" "$GHGUARD" "$(gh_as junior-developer "cat <<'EOF'${NL}gh pr merge 1${NL}EOF")"
+expect DENY  "quoted delimiter, gh-naming body, no runner (read): refused, a heredoc is not read"  "$GHGUARD" "$(bash_main "cat <<'EOF'${NL}gh pr merge 1${NL}EOF")"
 expect ALLOW "a gh-less command with a comment (write)"            "$GHGUARD" "$(gh_as junior-developer 'ls -la # list the files')"
 expect ALLOW "a gh-less command with a comment (read)"             "$GHGUARD" "$(bash_main 'echo hi # no tools here')"
 expect ALLOW "echo with a shift in arithmetic, no gh word"         "$GHGUARD" "$(gh_as junior-developer 'echo $((1<<2))')"
@@ -1591,8 +1598,110 @@ expect DENY  "function f () with a space, gh merge in the body (write)"    "$GHG
 expect DENY  "function f () with a space, gh merge in the body (read)"     "$GHGUARD" "$(bash_main 'function f () { gh pr merge 1; }; f')"
 expect DENY  "function f (), brace on the next line (write)"               "$GHGUARD" "$(gh_as junior-developer "function f ()${NL}{ gh pr merge 1; }${NL}f")"
 expect DENY  "f (), brace on the next line (write)"                        "$GHGUARD" "$(gh_as junior-developer "f ()${NL}{ gh pr merge 1; }${NL}f")"
-expect ALLOW "function f () with a space, read gh call (read)"            "$GHGUARD" "$(bash_main 'function f () { gh pr view 1; }; f')"
-expect ALLOW "f (), brace on the next line, read gh call (read)"          "$GHGUARD" "$(bash_main "f ()${NL}{ gh pr view 1; }${NL}f")"
+expect DENY  "function f () with a space, read gh call (read): parentheses and braces are outside the subset" "$GHGUARD" "$(bash_main 'function f () { gh pr view 1; }; f')"
+expect DENY  "f (), brace on the next line, read gh call (read): outside the subset"                       "$GHGUARD" "$(bash_main "f ()${NL}{ gh pr view 1; }${NL}f")"
+
+echo "== gh-guard.sh: the subset rule (senior fix round 1). A command that could hold gh must stay inside the syntax the scanner reads"
+# Each of these hides a gh pr merge from a scanner that models comments or here-documents differently from the shell. Under the
+# subset rule none of the constructs is read at all, so each is refused whether or not the gh line is seen. The first
+# three are the forms the step 4.4 review found; the rest are their neighbours. All were run in a real shell, with a
+# stand-in for gh, to show that the gh line does run there (see the step 4.5 report).
+SUB1=": >#<<X${NL}gh pr merge 1${NL}X"
+SUB2=": >#'${NL}gh pr merge 1${NL}: '"
+SUB3="echo \${y:-<<X}${NL}gh pr merge 1${NL}X}"
+SUB4="echo \$(cat <<X)${NL}gh pr merge 1${NL}X"
+SUB5=": <#<<X${NL}gh pr merge 1${NL}X"
+SUB6="x=\`#<<X\`${NL}gh pr merge 1${NL}X"
+SUB7="echo \`cat <<X\`${NL}gh pr merge 1${NL}X"
+SUB8="echo \${y:-'}${NL}gh pr merge 1${NL}'}"
+SUB9="echo \$(( 1 + 1 )) #<<X${NL}gh pr merge 1${NL}X"
+for v in SUB1 SUB2 SUB3 SUB4 SUB5 SUB6 SUB7 SUB8 SUB9; do
+  eval "cmd=\$$v"
+  expect DENY "write tier refuses $v" "$GHGUARD" "$(gh_as junior-developer "$cmd")"
+  expect DENY "read tier refuses $v"  "$GHGUARD" "$(bash_main "$cmd")"
+done
+expect_reason "SUB1 (>#<<X) names the comment rule"        "$GHGUARD" "$(gh_as junior-developer "$SUB1")" "a comment"
+expect_reason "SUB3 (\${y:-<<X}) names the expansion rule" "$GHGUARD" "$(gh_as junior-developer "$SUB3")" "expansion"
+expect_reason "SUB4 (\$(cat <<X)) names the expansion rule" "$GHGUARD" "$(gh_as junior-developer "$SUB4")" "expansion"
+expect_reason "a hidden Never item is still refused for its own reason when nothing else is wrong" "$GHGUARD" "$(gh_as junior-developer 'gh pr merge 1')" "merging stays with the operator"
+echo "== gh-guard.sh: the subset rule, other refused constructs near gh"
+while IFS= read -r c; do
+  expect DENY "write tier refuses: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+  expect DENY "read tier refuses: $c"  "$GHGUARD" "$(bash_main "$c")"
+done <<'SUBSET'
+gh pr view 1 # a note
+gh pr view 1; echo a#b
+(gh pr view 1)
+echo $(date); gh pr view 1
+echo `date`; gh pr view 1
+echo ${HOME:-/x}; gh pr view 1
+echo ${#PATH}; gh pr view 1
+echo $[1+1]; gh pr view 1
+echo $((1+1)); gh pr view 1
+{ gh pr view 1; }
+gh pr view 1 <<EOF
+gh pr view 1 <<< x
+cat <(gh pr view 1)
+gh pr view 1 > >(cat)
+a[0]=x gh pr view 1
+a+=x gh pr merge 1
+GH_HOST+=x gh pr view 1
+echo "$(date)"; gh pr view 1
+echo "`date`"; gh pr view 1
+echo "a\b"; gh pr view 1
+gh pr view \1
+gh pr view 1 ; echo "open
+SUBSET
+expect_reason "a backslash near gh names the backslash rule" "$GHGUARD" "$(gh_as junior-developer 'gh pr view \1')" "a backslash"
+expect_reason "an open quote near gh names the quote rule"   "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1 ; echo "open')" "a quote left open"
+expect_reason "a subshell near gh names the parenthesis rule" "$GHGUARD" "$(gh_as junior-developer '(gh pr view 1)')" "( or )"
+echo "== gh-guard.sh: the subset rule, what stays allowed near gh"
+while IFS= read -r c; do
+  expect ALLOW "write tier allows: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+  expect ALLOW "read tier allows: $c"  "$GHGUARD" "$(bash_main "$c")"
+done <<'SUBALLOW'
+gh pr view 1 | jq .title
+gh pr list && gh issue list
+gh pr list || echo none
+gh pr view 1; echo $?
+gh pr view 1; echo ${HOME}
+gh pr view 1 --json title --jq '.title # x'
+gh pr list --search 'is:open #12'
+gh issue list --search "fix #12"
+gh pr view 1 2>&1 | head -n 3
+if [ -f x ]; then gh pr view 1; fi
+[ -f x ] && gh pr view 1
+[[ -f x ]] && gh pr view 1
+for n in 1 2 3; do gh pr view 1; done
+! gh pr view 1
+SUBALLOW
+expect ALLOW "write tier: a # inside double quotes near a write call" "$GHGUARD" "$(gh_as junior-developer 'gh pr create --title "Fix #12" --body '"'"'see #3'"'"'')"
+expect ALLOW "write tier: a multi-line single-quoted body near a write call" "$GHGUARD" "$(gh_as junior-developer "gh pr create --title t --body 'line one${NL}<<X${NL}# not a comment${NL}\$(x)'")"
+expect ALLOW "read tier: a multi-line single-quoted --jq near a read call" "$GHGUARD" "$(bash_main "gh pr view 1 --json title --jq '.title${NL}| ascii_downcase'")"
+echo "== gh-guard.sh: the subset rule, a command that cannot hold gh is not read at all (ALLOW)"
+while IFS= read -r c; do
+  expect ALLOW "no gh in it: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+done <<'NOGH'
+ls # list the files
+echo $(date) `date` ${HOME:-x}
+(cd /tmp && ls)
+{ ls; }
+echo a#b $# gh.log
+cat <<EOF > notes.txt
+a[0]=x ls
+NOGH
+expect ALLOW "a commit message heredoc with no gh word"  "$GHGUARD" "$(gh_as junior-developer "git commit -m \"\$(cat <<'EOF'${NL}fix: tidy${NL}EOF${NL})\"")"
+echo "== gh-guard.sh: the trigger. ANSI-C quoting with a backslash, and a glob that could match gh, make a command readable-or-refused"
+expect DENY  "ANSI-C octal spells gh"                   "$GHGUARD" "$(gh_as junior-developer "\$'g\\150' pr merge 1")"
+expect DENY  "ANSI-C hex spells gh"                     "$GHGUARD" "$(gh_as junior-developer "\$'\\x67h' pr merge 1")"
+expect DENY  "a glob that could match gh as the command word, no gh word" "$GHGUARD" "$(gh_as junior-developer '/usr/bin/g? pr merge 1')"
+expect DENY  "a bare * with a comment: refused (the * could match gh, so the command is read, and the # is outside the subset)" "$GHGUARD" "$(gh_as junior-developer 'ls * # all files')"
+expect ALLOW "a glob that cannot match gh with a comment" "$GHGUARD" "$(gh_as junior-developer 'ls *.md # docs')"
+expect ALLOW "a lone [ is the test command, not a glob"  "$GHGUARD" "$(gh_as junior-developer 'if [ -f x ]; then ls; fi')"
+expect ALLOW "an unclosed [ in a path is literal"        "$GHGUARD" "$(gh_as junior-developer 'ls a[b # note')"
+echo "== gh-guard.sh: a control character in the command does not hang the reader"
+expect ALLOW "SOH and STX in a command with no gh"       "$GHGUARD" "$(gh_as junior-developer "echo x$(printf '\001\002')y")"
+expect ALLOW "SOH and STX near a read call"              "$GHGUARD" "$(gh_as junior-developer "gh pr view 1 '$(printf '\001')'")"
 
 echo "== gh-guard.sh: W-b the raw check (no jq) reads an escaped backslash before n as a break, and gh.log is not gh"
 GHNOJQ4="$(mktemp -d)"
