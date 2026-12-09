@@ -613,9 +613,46 @@ expect ALLOW "tree -L 2 -a (no -R)" "$GUARD" "$(bash_main 'tree -L 2 -a')"
 echo "== orchestrator-guard.sh: archive names beginning with an underscore"
 expect ALLOW "unzip -l _x.zip (plain archive name)"  "$GUARD" "$(bash_main 'unzip -l _x.zip')"
 
+echo "== orchestrator-guard.sh: gh read forms (allowed)"
+for c in \
+  'gh pr view 12 --json state,reviews' 'gh pr checks 12' 'gh pr diff 12' 'gh pr diff 12 --name-only' \
+  'gh pr list' 'gh pr list --state open --limit 5' 'gh pr status' \
+  'gh run view 123 --log-failed' 'gh run view 123 --log' 'gh run list --limit 5' \
+  'gh search prs --author @me' \
+  'gh api repos/o/r/pulls/1/comments' 'gh api repos/o/r/pulls --paginate --jq .[].number' \
+  'gh api -X GET repos/o/r/pulls' 'gh api -XGET repos/o/r' 'gh api --method=get repos/o/r' \
+  "gh api graphql -f query='{ viewer { login } }'" "gh api graphql -F first=10 -f query='{ viewer { login } }'" \
+  'gh pr list | jq .' 'gh -R o/r pr view 1' 'gh pr view 1 --repo o/r'
+do
+  expect ALLOW "$c" "$GUARD" "$(bash_main "$c")"
+done
+
+echo "== orchestrator-guard.sh: gh write forms and unlisted subcommands (refused)"
+for c in \
+  'gh pr merge 1' 'gh pr comment 1 -b x' 'gh pr checkout 1' 'gh pr review 1 -a' 'gh pr close 1' \
+  'gh pr create' 'gh pr edit 1 --title x' 'gh issue list' 'gh repo delete x' 'gh release create v1' \
+  'gh workflow run ci' 'gh run rerun 123' 'gh run cancel 123' 'gh run delete 123' 'gh run download 123' \
+  'gh run watch 123' 'gh secret list' 'gh variable list' 'gh auth token' 'gh config get x' \
+  'gh gist create f' 'gh label list' 'gh cache list' 'gh browse' 'gh codespace list' 'gh ssh-key list' \
+  'gh pr view 1 --web' 'gh pr view 1 -w' 'gh run list -w ci' \
+  'gh api -X POST repos/o/r/issues' 'gh api --method=DELETE x' 'gh api -XPUT repos/x' 'gh api -X=PATCH repos/x' \
+  'gh api repos/o/r/issues -f title=x' 'gh api repos/o/r/issues -fk=v' 'gh api repos/o/r/issues --field=k=v' \
+  'gh api --raw-field k=v x' 'gh api -F k=v x' 'gh api x --input q.json' 'gh api x --hostname evil.example' \
+  'gh api graphql --input q.json' 'gh api graphql -F query=@q.graphql' 'gh api graphql -f query=@q.graphql' \
+  "gh api graphql -f query='mutation { x }'" "gh api graphql -f query='MUTATION{x}'" \
+  'gh api graphql -f query=mutation' 'gh api graphql -X PUT -f query={x}' 'gh api graphql -F query=x -F v=@f' \
+  'gh api graphql -f query="$Q"' 'gh -R $R pr view 1' \
+  'GH_TOKEN=x gh pr view 1' 'GH_HOST=x gh pr list' 'GH_REPO=o/r gh pr list' 'GH_CONFIG_DIR=/x gh pr list' \
+  'GITHUB_TOKEN=x gh pr list' 'GITHUB_ENTERPRISE_TOKEN=x gh pr list' \
+  "gh alias set v 'pr merge'" 'gh myalias' 'gh extension exec x' 'gh pr view 1 > out.txt' 'gh' 'gh --help pr'
+do
+  expect DENY "$c" "$GUARD" "$(bash_main "$c")"
+done
+
 echo "== orchestrator-guard.sh: Bash from a subagent (allowed)"
 expect ALLOW "junior-developer: echo > file"  "$GUARD" "$(bash_sub 'echo hi > a.txt')"
 expect ALLOW "junior-developer: git commit"   "$GUARD" "$(bash_sub 'git commit -m x')"
+expect ALLOW "junior-developer: gh pr merge (guard ignores subagents)" "$GUARD" "$(bash_sub 'gh pr merge 1')"
 
 echo "== orchestrator-guard.sh: incomplete check produces nothing"
 expect_raw ALLOW "empty input"            "$GUARD" ""
