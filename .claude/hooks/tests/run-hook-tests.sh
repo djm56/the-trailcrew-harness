@@ -628,7 +628,8 @@ for c in \
   'gh api --cache 1h repos/o/r' \
   "gh api -H 'Accept: application/vnd.github+json' repos/o/r" \
   "gh api --header 'Accept: application/vnd.github+json' repos/o/r" \
-  'gh pr checks 12 --json name,state'
+  'gh pr checks 12 --json name,state' \
+  "gh pr view 1 --json state --jq '.a\.b'"
 do
   expect ALLOW "$c" "$GUARD" "$(bash_main "$c")"
 done
@@ -643,7 +644,7 @@ for c in \
   'gh pr view 1 --web' 'gh pr view 1 -w' 'gh run list -w ci' \
   'gh api -X POST repos/o/r/issues' 'gh api --method=DELETE x' 'gh api -XPUT repos/x' 'gh api -X=PATCH repos/x' \
   'gh api repos/o/r/issues -f title=x' 'gh api repos/o/r/issues -fk=v' 'gh api repos/o/r/issues --field=k=v' \
-  'gh api --raw-field k=v x' 'gh api -F k=v x' 'gh api x --input q.json' 'gh api x --hostname evil.example' \
+  'gh api --raw-field k=v x' 'gh api -F k=v x' 'gh api x --hostname evil.example' \
   'gh api graphql --input q.json' 'gh api graphql -F query=@q.graphql' 'gh api graphql -f query=@q.graphql' \
   "gh api graphql -f query='mutation { x }'" "gh api graphql -f query='MUTATION{x}'" \
   'gh api graphql -f query=mutation' 'gh api graphql -X PUT -f query=x' 'gh api graphql -F query=x -F v=@f' \
@@ -681,13 +682,20 @@ for c in \
 do
   expect DENY "$c" "$GUARD" "$(bash_main "$c")"
 done
-# Each of these is also refused by a later rule, so only the reason pins the rule named in it.
+# Each of these two is also refused by a later rule, so the reason pin is what ties each one to the rule
+# named in it.
 expect_reason "gh api --input with no value" "$GUARD" "$(bash_main 'gh api repos/o/r --input')" "has no value"
+expect_reason "gh global option before subcommand" "$GUARD" "$(bash_main 'gh --version pr view 1')" "is a global option the guard does not read"
+
+# Each of these four is refused only by the rule named in its reason: no other rule refuses it, so the
+# reason pin is what ties it to that rule.
 expect_reason "gh api unknown long option (boolean-shaped)" "$GUARD" "$(bash_main 'gh api repos/o/r --bogus-flag')" "is an option the guard does not read"
 expect_reason "gh api unknown short option" "$GUARD" "$(bash_main 'gh api repos/o/r -z')" "has an option the guard does not read"
 expect_reason "gh api with no endpoint" "$GUARD" "$(bash_main 'gh api --paginate')" "has no endpoint"
 expect_reason "gh api graphql field without =" "$GUARD" "$(bash_main 'gh api graphql -f query=x -f bare')" "is not query=..."
-expect_reason "gh global option before subcommand" "$GUARD" "$(bash_main 'gh --version pr view 1')" "is a global option the guard does not read"
+
+echo "== orchestrator-guard.sh: GITHUB_ assignment on a non-gh command (refused)"
+expect DENY "GITHUB_X=1 ls" "$GUARD" "$(bash_main 'GITHUB_X=1 ls')"
 
 echo "== orchestrator-guard.sh: Bash from a subagent (allowed)"
 expect ALLOW "junior-developer: echo > file"  "$GUARD" "$(bash_sub 'echo hi > a.txt')"

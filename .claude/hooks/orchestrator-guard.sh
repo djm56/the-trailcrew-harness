@@ -49,7 +49,7 @@
 #     are skipped to reach the command word; `command -v` and `command -V` are skipped as a
 #     whole; for/select/case/done/fi/esac segments name no command. An assignment to PATH,
 #     IFS, ENV, BASH_ENV, SHELLOPTS, PS4, PROMPT_COMMAND, LD_*, DYLD_*, GIT_*, GH_* or GITHUB_*
-#     is refused.
+#     (the prefix, then one or more capitals or underscores) is refused.
 #   - Output redirects are refused, except to /dev/null, /dev/stderr, /dev/stdout and /dev/tty
 #     and fd copies (2>&1, >&2, >&-). An exception holds only when it ends at a word boundary
 #     (end of text, whitespace, ; & | or a parenthesis): >&2x, >&2.md and >/dev/nullx are file
@@ -99,8 +99,8 @@
 #                  --connect-timeout with a plain number (--max-time=N too); -X or --request
 #                  with GET or HEAD only; and http:// or https:// URLs. Everything else is
 #                  refused, so -o -O -c -D -K -w -d -T and every long write option are out
-#                  without being named. The guard cannot tell whether a GET changes a server,
-#                  and it does not read a .curlrc.
+#                  without being named. The guard cannot tell whether a GET changes a server, it does
+#                  not read a .curlrc, and it does not read the value of a curl -H or --header.
 #       git        only the subcommands in GITREAD, plus these listing forms: exactly `git
 #                  remote` or `git remote -v` with nothing after, `branch` with no write option
 #                  and no operand except the value of --list, -l, --contains, --merged,
@@ -114,9 +114,10 @@
 #                  run view (--log-failed and --log included); search prs; api <path> as GET, with
 #                  no -f, -F, --field, --raw-field or --input; api graphql with query=... text and
 #                  plain name=value variables (no @ file value), POST or GET, and no "mutation" in
-#                  any letter case anywhere in the command. A global -R or --repo with a value is
-#                  allowed. --web and -w are refused, and so is any -w cluster (run list -w, which
-#                  names --workflow, is refused too). pr checks refuses --watch and -i/--interval.
+#                  any letter case anywhere in the command. A global -R or --repo with a value (at
+#                  most one /; see Refused outright) is allowed. --web and -w are refused, and so is
+#                  any -w cluster (run list -w, which names --workflow, is refused too). pr checks
+#                  refuses --watch and -i/--interval.
 #                  Every other subcommand and every unknown word is refused, because aliases and
 #                  extensions can run anything. The GH_* and GITHUB_* variables are refused as
 #                  assignments (see above).
@@ -709,9 +710,9 @@ function gh_api(from, last,   m, u, nm, val, hasval, cl, k, c, rest, path, haspa
   if (MUTX) found("`gh api graphql` with the word mutation in the command; the orchestrator reads only")
 }
 
-# gh_check(from, last): the arguments of gh. Global -R or --repo, with a value, is a read target and is
-# allowed. Then the subcommand must be one of the listed read forms. Every other word is refused, and so
-# is any unknown subcommand, because aliases and extensions can run anything. See the header.
+# gh_check(from, last): the arguments of gh. Global -R or --repo, with a value of at most one /, is a
+# read target and is allowed. Then the subcommand must be one of the listed read forms. Every other word
+# is refused, and so is any unknown subcommand, because aliases and extensions can run anything. See the header.
 function gh_check(from, last,   m, u, top, sec, ok, q) {
   for (m = from; m <= last; m++) if (gh_escaped(m)) found("`gh` word with a backslash escape; the orchestrator reads gh commands with no escapes")
   gh_repo(from, last)
