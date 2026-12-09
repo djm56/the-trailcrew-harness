@@ -28,7 +28,7 @@ Start a mission with `/mission <request>`, defined in `.claude/commands/mission.
 
 ## Where Things Live
 
-- **Mission folders** — `.claude/missions/<YYYY-MM-DD>-<short-slug>/`. The date is the UTC date and the slug is kebab-case, taken from the objective. A folder holds `BRIEF.md` and `PROGRESS.md`, plus `DEBRIEF.md` at close. A folder with no `DEBRIEF.md` is open. The `DEBRIEF.md` template carries an `Outcome` line that reads `done | failed`.
+- **Mission folders** — `.claude/missions/<YYYY-MM-DD>-<short-slug>/`. The date is the UTC date and the slug is kebab-case, taken from the objective. A folder holds `BRIEF.md` and `PROGRESS.md`, plus `DEBRIEF.md` at close. A folder with no `DEBRIEF.md` is open. The `DEBRIEF.md` template carries an `Outcome` line that reads `done | failed`. Mission folders are local: `.gitignore` ignores everything in `.claude/missions/` except `.gitkeep`, so they are never committed.
 - **Mission QA evidence** — `.claude/missions/<mission-folder>/qa/<run-id>/`.
 - **Standalone QA evidence** — `.claude/qa/<run-id>/`, written by `/qa` when it runs outside a mission.
 - **Templates** — `.claude/templates/mission/`, holding `MISSION-TEMPLATE.md` and `DEBRIEF-TEMPLATE.md`. These are the only authority for the mission files.
@@ -44,7 +44,7 @@ Setup, permissions, the QA browser, interactive and headless runs, and the check
 
 ## Configuration
 
-- `.claude/settings.json` sets the model to `opus`, denies `Bash(sed -i:*)` and `Bash(perl -i:*)`, and registers the guards described below.
+- `.claude/settings.json` sets the model to `opus`, denies `Bash(sed -i:*)` and `Bash(perl -i:*)`, and registers the guards described below. The push guard is registered there too.
 - The `tools:` line in each file under `.claude/agents/` decides what that subagent can use. An agent file with no `tools:` line inherits every tool.
 - `.claude/qa.conf` holds the QA origin lists. See [INSTALL.md](INSTALL.md#5-qa-allowlist-optional).
 - `.claude/headless.conf` (from `.claude/headless.conf.example`) answers in advance the questions a headless run would otherwise stop on. See [INSTALL.md](INSTALL.md#7-running-headless).
@@ -53,7 +53,15 @@ Setup, permissions, the QA browser, interactive and headless runs, and the check
 
 ## The Orchestrator Guard
 
-`.claude/hooks/orchestrator-guard.sh` is registered in `.claude/settings.json`. It refuses the orchestrator's `Edit` and `Write` outright and limits its `Bash` to a read-only allowlist. The Bash allowlist is a best-effort backstop, not a sandbox. Its known limitations are listed in the hook header, and the operator accepted them on 2026-12-04.
+`.claude/hooks/orchestrator-guard.sh` is registered in `.claude/settings.json`. It refuses the orchestrator's file writes except to plan files, this project's Claude Code memory folder and this session's scratchpad, and limits its `Bash` to a read-only allowlist with no output redirects to files. Project files always go to doc-writer or junior-developer. The Bash allowlist is a best-effort backstop, not a sandbox. Its known limitations are listed in the hook header, and the operator accepted them on 2026-12-04. The symlink risk in the scratchpad and memory folder is listed in the hook header as known and not mitigated; accepting it is the operator's decision.
+
+## The Push Guard
+
+`.claude/hooks/push-guard.sh` is registered in `.claude/settings.json` on `Bash`. It applies to every caller, the orchestrator and every subagent alike. Within its scope it allows only the plain push of a task branch to `origin`: `git push [-u|--set-upstream] origin task/<name>[:task/<name>]`, with the destination, if given, the same task branch. `settings.json` pre-allows only the plain and `-u` forms, so `--set-upstream` reaches the operator's permission prompt. The hook refuses every other push shape, including a push to `main` or `staging`, a force push, a second refspec, a destination other than the source, and any shell operator or quote in the command.
+
+The prefix-matched allow rules in `settings.json` cannot see the end of a command, so `git push origin task/x:main` or `git push origin task/x --force` would pass them. The hook reads the whole command and closes those gaps. Push spellings the allow rules do not cover, such as the long form `--set-upstream`, reach the operator's permission prompt rather than being pre-allowed. Merging stays with the operator: `gh pr merge` and `gh api` are denied in `settings.json`.
+
+The guard fails open. Without `jq` or `tr` it prints nothing and writes a one-line note to stderr. Its extra checks, which catch push shapes the prefix-matched allow rules miss, are then off; the `settings.json` allow and deny rules still apply. The fix is to install `jq`, as [INSTALL.md](INSTALL.md#1-requirements) describes; `tr` is part of every POSIX system. The header of `.claude/hooks/push-guard.sh` lists the checks and the known limitations.
 
 ## The QA Guard
 

@@ -20,6 +20,9 @@
       "Bash(git blame:*)", "Bash(git rev-parse:*)", "Bash(git branch:*)",
       "Bash(git switch:*)", "Bash(git checkout:*)", "Bash(git add:*)",
       "Bash(git commit:*)", "Bash(git restore:*)", "Bash(git stash:*)",
+      "Bash(git push -u origin task/:*)", "Bash(git push origin task/:*)",
+      "Bash(git fetch:*)",
+      "Bash(gh pr create:*)", "Bash(gh pr view:*)", "Bash(gh pr checks:*)",
 
       "Bash(curl -sI:*)", "Bash(curl -I:*)",
 
@@ -27,7 +30,13 @@
     ],
     "deny": [
       "Bash(sed -i:*)", "Bash(perl -i:*)",
-      "Bash(git push:*)", "Bash(git reset --hard:*)", "Bash(git clean:*)",
+      "Bash(git push origin main:*)", "Bash(git push -u origin main:*)",
+      "Bash(git push origin staging:*)", "Bash(git push -u origin staging:*)",
+      "Bash(git push --force:*)", "Bash(git push -f:*)",
+      "Bash(git push origin --force:*)", "Bash(git push origin -f:*)",
+      "Bash(git push --force-with-lease:*)", "Bash(git push origin --force-with-lease:*)",
+      "Bash(gh pr merge:*)", "Bash(gh api:*)",
+      "Bash(git reset --hard:*)", "Bash(git clean:*)",
       "Bash(rm -rf:*)", "Bash(sudo:*)",
       "Read(./.env)", "Read(./.env.*)", "Read(**/.env)", "Read(**/.env.*)",
       "Read(**/*.pem)", "Read(**/*.key)",
@@ -44,6 +53,10 @@
       { "matcher": "Write|Edit|mcp__.*",
         "hooks": [ { "type": "command",
                      "command": "sh \"${CLAUDE_PROJECT_DIR}/.claude/hooks/qa-guard.sh\"",
+                     "timeout": 10 } ] },
+      { "matcher": "Bash",
+        "hooks": [ { "type": "command",
+                     "command": "sh \"${CLAUDE_PROJECT_DIR}/.claude/hooks/push-guard.sh\"",
                      "timeout": 10 } ] }
     ]
   }

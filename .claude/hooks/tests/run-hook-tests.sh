@@ -2,7 +2,7 @@
 #
 # run-hook-tests.sh
 #
-# Feeds sample hook JSON to orchestrator-guard.sh and qa-guard.sh and checks each
+# Feeds sample hook JSON to orchestrator-guard.sh, qa-guard.sh and push-guard.sh and checks each
 # result: ALLOW (exit 0, nothing on stdout) or DENY (exit 2, a permissionDecision "deny" on stdout).
 #
 # Run from anywhere:   sh .claude/hooks/tests/run-hook-tests.sh
@@ -16,12 +16,19 @@
 #
 # ORCH_GUARD=<path> runs the orchestrator cases against that file instead of the real guard. It is
 # how a mutated copy of the guard is tested: the cases that refuse the deleted rule must flip.
+# PUSH_GUARD=<path> does the same for the push-guard cases.
 #
 # Orchestrator Bash cases come in pairs: DENY cases for a refusal rule, and ALLOW cases for the same
 # parse shapes with a listed reader, so a parser bug cannot hide behind a blanket refusal.
+#
+# expect checks its JSON argument first. An empty argument, or one that is not a JSON object, is a FAIL
+# with a message, so a broken JSON builder cannot make a case pass on empty input. A case that
+# deliberately sends empty, non-JSON or non-object input uses expect_raw instead, which skips that check
+# and otherwise behaves the same. expect_raw is the only opt-in; use it for those cases alone.
 
 HOOKS="$(cd "$(dirname "$0")/.." && pwd)"
 GUARD="${ORCH_GUARD:-$HOOKS/orchestrator-guard.sh}"
+PUSH_GUARD="${PUSH_GUARD:-$HOOKS/push-guard.sh}"
 QAGUARD="$HOOKS/qa-guard.sh"
 SH="$(command -v sh)"
 
@@ -31,10 +38,12 @@ PASS=0
 FAIL=0
 # RUN_PATH: when non-empty, the hook under test runs with this PATH. Empty means the real PATH.
 RUN_PATH=""
+# RUN_HOME: when set (even to empty), the hook under test runs with this HOME. Unset means the real HOME.
+# It is unset outside the empty-HOME cases.
 
 # run <hook> <json> -> sets OUT, RC and RESULT (ALLOW | DENY | ERROR)
 run() {
-  OUT="$(printf '%s' "$2" | PATH="${RUN_PATH:-$PATH}" "$SH" "$1" 2>/dev/null)"
+  OUT="$(printf '%s' "$2" | HOME="${RUN_HOME-$HOME}" PATH="${RUN_PATH:-$PATH}" "$SH" "$1" 2>/dev/null)"
   RC=$?
   if [ -z "$OUT" ] && [ "$RC" -eq 0 ]; then
     RESULT=ALLOW
@@ -47,7 +56,19 @@ run() {
 
 # expect <ALLOW|DENY> <label> <hook> <json>
 # A DENY must come with exit 2 and a deny object; an ALLOW must come with exit 0 and no output.
+# The JSON argument must be a JSON object, or the case FAILs without running the hook.
 expect() {
+  if ! printf '%s' "$4" | jq -e 'type == "object"' >/dev/null 2>&1; then
+    FAIL=$((FAIL + 1))
+    printf 'FAIL  %s: the JSON argument is empty or not a JSON object, so the case cannot run (a JSON builder may have emitted nothing; deliberate non-object input uses expect_raw)\n' "$2"
+    return 0
+  fi
+  expect_raw "$@"
+}
+
+# expect_raw <ALLOW|DENY> <label> <hook> <input>: as expect, with no check on the input. For the cases
+# that send empty, non-JSON or non-object input on purpose.
+expect_raw() {
   run "$3" "$4"
   want_rc=0
   [ "$1" = DENY ] && want_rc=2
@@ -110,6 +131,34 @@ tool_main() { jq -n -c --arg t "$1" --arg p "$2" '{hook_event_name:"PreToolUse",
 tool_as()   { jq -n -c --arg t "$1" --arg p "$2" --arg a "$3" '{hook_event_name:"PreToolUse", tool_name:$t, agent_id:"a1", agent_type:$a, tool_input:{file_path:$p, content:"x"}}'; }
 # nav_as <agent_type> <url>: a browser navigation from the named agent (agent_id set, as for a subagent).
 nav_as()    { jq -n -c --arg a "$1" --arg u "$2" '{hook_event_name:"PreToolUse", tool_name:"mcp__playwright__browser_navigate", agent_id:"a1", agent_type:$a, tool_input:{url:$u}}'; }
+# sess_tool <tool> <file_path> <session_id> <transcript_path>: a main-thread file tool call that carries the
+# session fields. An empty session_id or transcript_path argument leaves that key out of the input.
+sess_tool() { jq -n -c --arg t "$1" --arg p "$2" --arg s "$3" --arg tp "$4" '{hook_event_name:"PreToolUse", tool_name:$t, tool_input:{file_path:$p, content:"x"}} + (if $s == "" then {} else {session_id:$s} end) + (if $tp == "" then {} else {transcript_path:$tp} end)'; }
+# sess_nb <tool> <notebook_path> <file_path> <session_id> <transcript_path>: a file-tool call whose tool_input
+# carries notebook_path and file_path as given. An empty argument leaves that key out. jq builds the JSON from
+# plain arguments; no braces are written into a $(...) argument, where a shell here dropped them.
+sess_nb() { jq -n -c --arg t "$1" --arg np "$2" --arg fp "$3" --arg s "$4" --arg tp "$5" '{hook_event_name:"PreToolUse", tool_name:$t, tool_input:({} + (if $np == "" then {} else {notebook_path:$np} end) + (if $fp == "" then {} else {file_path:$fp} end))} + (if $s == "" then {} else {session_id:$s} end) + (if $tp == "" then {} else {transcript_path:$tp} end)'; }
+# reason_has <text>: succeeds when the last run's deny reason (OUT) contains <text>.
+reason_has() { printf '%s' "$OUT" | jq -r '.hookSpecificOutput.permissionDecisionReason' 2>/dev/null | grep -F -- "$1" >/dev/null; }
+# expect_reason <label> <hook> <json> <text>: a DENY with exit 2 whose reason holds <text>. Counts as one check.
+# It pins a refusal to the rule that should produce it, so a mutant that drops that rule flips this line even
+# when another rule would still refuse the same command. The JSON argument is checked as expect checks it.
+expect_reason() {
+  if ! printf '%s' "$3" | jq -e 'type == "object"' >/dev/null 2>&1; then
+    FAIL=$((FAIL + 1))
+    printf 'FAIL  %s: the JSON argument is empty or not a JSON object, so the case cannot run\n' "$1"
+    return 0
+  fi
+  run "$2" "$3"
+  if [ "$RESULT" = DENY ] && [ "$RC" -eq 2 ] && reason_has "$4"; then
+    PASS=$((PASS + 1))
+    printf 'ok    DENY  %s (reason holds "%s")\n' "$1" "$4"
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL  want DENY with reason holding "%s": %s (got %s rc=%s)\n' "$4" "$1" "$RESULT" "$RC"
+    [ -n "$OUT" ] && printf '      %s\n' "$OUT"
+  fi
+}
 
 echo "== orchestrator-guard.sh: file tools"
 expect DENY  "main session Edit"                       "$GUARD" "$(tool_main Edit /p/src/app.js)"
@@ -125,6 +174,97 @@ expect ALLOW "plan-mode plan file"                     "$GUARD" "$(tool_main Wri
 expect DENY  "plan path with .. escape"                "$GUARD" "$(tool_main Write "$HOME/.claude/plans/../settings.json")"
 expect ALLOW "main session Read (not a write tool)"    "$GUARD" "$(jq -n -c '{tool_name:"Read", tool_input:{file_path:"/p/x"}}')"
 
+# Memory folder and session scratchpad. The session is S1, its transcript sits in project segment -p-one.
+# UIDN is a fixed digit-only value. The guard accepts any digit-only uid, so the cases do not read this machine's uid.
+echo "== orchestrator-guard.sh: project memory and session scratchpad (allowed)"
+UIDN=501
+S1="abc123-XYZ_9"
+TPJ="$HOME/.claude/projects/-p-one/$S1.jsonl"
+expect ALLOW "Write to this project's memory file"          "$GUARD" "$(sess_tool Write "$HOME/.claude/projects/-p-one/memory/MEMORY.md" "$S1" "$TPJ")"
+expect ALLOW "Edit to this session's scratchpad under /private/tmp" "$GUARD" "$(sess_tool Edit "/private/tmp/claude-$UIDN/-p-one/$S1/scratchpad/notes.md" "$S1" "$TPJ")"
+expect ALLOW "Edit to this session's scratchpad under /tmp"        "$GUARD" "$(sess_tool Edit "/tmp/claude-$UIDN/-p-one/$S1/scratchpad/notes.md" "$S1" "$TPJ")"
+expect ALLOW "MultiEdit to this project's memory folder"    "$GUARD" "$(sess_tool MultiEdit "$HOME/.claude/projects/-p-one/memory/topic.md" "$S1" "$TPJ")"
+
+echo "== orchestrator-guard.sh: project memory and session scratchpad (refused)"
+expect DENY  "project file, with valid session_id and transcript_path" "$GUARD" "$(sess_tool Write "/p/src/app.js" "$S1" "$TPJ")"
+expect DENY  "memory path for another project segment"      "$GUARD" "$(sess_tool Write "$HOME/.claude/projects/-p-two/memory/x.md" "$S1" "$TPJ")"
+expect DENY  "another session's scratchpad"                 "$GUARD" "$(sess_tool Write "/private/tmp/claude-$UIDN/-p-one/sess-other/scratchpad/x" "$S1" "$TPJ")"
+expect DENY  "scratchpad path with an extra segment"        "$GUARD" "$(sess_tool Write "/private/tmp/claude-$UIDN/a/b/$S1/scratchpad/x" "$S1" "$TPJ")"
+expect DENY  ".. inside the memory path"                    "$GUARD" "$(sess_tool Write "$HOME/.claude/projects/-p-one/memory/../../x.md" "$S1" "$TPJ")"
+expect DENY  ".. inside the scratchpad path"                "$GUARD" "$(sess_tool Write "/private/tmp/claude-$UIDN/-p-one/$S1/scratchpad/../x" "$S1" "$TPJ")"
+expect DENY  "missing session_id (scratchpad target)"       "$GUARD" "$(sess_tool Write "/private/tmp/claude-$UIDN/-p-one/$S1/scratchpad/x" "" "$TPJ")"
+expect DENY  "missing transcript_path (memory target)"      "$GUARD" "$(sess_tool Write "$HOME/.claude/projects/-p-one/memory/x.md" "$S1" "")"
+expect DENY  "session_id holding *"                         "$GUARD" "$(sess_tool Write "/private/tmp/claude-$UIDN/-p-one/sess*/scratchpad/x" "sess*" "$TPJ")"
+expect DENY  "session_id holding /"                         "$GUARD" "$(sess_tool Write "/private/tmp/claude-$UIDN/-p-one/sess/x/scratchpad/x" "sess/x" "$TPJ")"
+expect DENY  "transcript_path outside \$HOME/.claude/projects" "$GUARD" "$(sess_tool Write "$HOME/.claude/projects/-p-one/memory/x.md" "$S1" "$HOME/other/$S1.jsonl")"
+expect DENY  "transcript_path with an extra segment"        "$GUARD" "$(sess_tool Write "$HOME/.claude/projects/a/memory/x.md" "$S1" "$HOME/.claude/projects/a/b/$S1.jsonl")"
+expect DENY  "relative target path (memory folder name)"    "$GUARD" "$(sess_tool Write "memory/x.md" "$S1" "$TPJ")"
+
+# Edge shapes of the memory and scratchpad paths. Each DENY pins one bare or near-miss form of an allowed path.
+echo "== orchestrator-guard.sh: edge shapes of the memory and scratchpad paths (refused)"
+expect DENY  "bare .../memory (no file under it)"                  "$GUARD" "$(sess_tool Write "$HOME/.claude/projects/-p-one/memory" "$S1" "$TPJ")"
+expect DENY  ".../memory/ (trailing slash, no file name)"          "$GUARD" "$(sess_tool Write "$HOME/.claude/projects/-p-one/memory/" "$S1" "$TPJ")"
+expect DENY  ".../scratchpad/ (trailing slash, no file name)"      "$GUARD" "$(sess_tool Write "/private/tmp/claude-$UIDN/-p-one/$S1/scratchpad/" "$S1" "$TPJ")"
+expect DENY  "sibling .../memory-x/y is not under memory/"         "$GUARD" "$(sess_tool Write "$HOME/.claude/projects/-p-one/memory-x/y" "$S1" "$TPJ")"
+UIDX=$((UIDN + 1))
+expect ALLOW "scratchpad under another digit-only uid (claude-$UIDX): any digit-only uid matches" "$GUARD" "$(sess_tool Write "/private/tmp/claude-$UIDX/-p-one/$S1/scratchpad/x" "$S1" "$TPJ")"
+expect DENY  "uid folder claude- (empty uid)"                 "$GUARD" "$(sess_tool Write "/private/tmp/claude-/-p-one/$S1/scratchpad/x" "$S1" "$TPJ")"
+expect DENY  "uid folder claude-abc (not digits)"             "$GUARD" "$(sess_tool Write "/private/tmp/claude-abc/-p-one/$S1/scratchpad/x" "$S1" "$TPJ")"
+expect DENY  "uid folder claude-1x (digits with a letter)"    "$GUARD" "$(sess_tool Write "/private/tmp/claude-1x/-p-one/$S1/scratchpad/x" "$S1" "$TPJ")"
+expect DENY  "uid folder claude-1/ misused (double slash, empty segment)" "$GUARD" "$(sess_tool Write "/private/tmp/claude-1//-p-one/$S1/scratchpad/x" "$S1" "$TPJ")"
+expect DENY  "transcript_path not ending in .jsonl (memory target)" "$GUARD" "$(sess_tool Write "$HOME/.claude/projects/-p-one/memory/x.md" "$S1" "$HOME/.claude/projects/-p-one/$S1.txt")"
+expect DENY  "transcript_path not ending in .jsonl (scratchpad target)" "$GUARD" "$(sess_tool Write "/private/tmp/claude-$UIDN/-p-one/$S1/scratchpad/x" "$S1" "$HOME/.claude/projects/-p-one/$S1.txt")"
+expect DENY  "empty project segment in transcript_path (memory target)" "$GUARD" "$(sess_tool Write "$HOME/.claude/projects//memory/x.md" "$S1" "$HOME/.claude/projects//$S1.jsonl")"
+expect DENY  "empty project segment in transcript_path (scratchpad target)" "$GUARD" "$(sess_tool Write "/private/tmp/claude-$UIDN//$S1/scratchpad/x" "$S1" "$HOME/.claude/projects//$S1.jsonl")"
+
+# Scratchpad segment bound to the project segment of transcript_path. The control is the same session with
+# its own segment (-p-one, ALLOW above); only the segment differs here.
+echo "== orchestrator-guard.sh: scratchpad segment must equal the project segment"
+expect DENY  "correct session_id, scratchpad under another project segment (-p-two)" "$GUARD" "$(sess_tool Write "/private/tmp/claude-$UIDN/-p-two/$S1/scratchpad/x" "$S1" "$TPJ")"
+
+# A "." segment in transcript_path is not a project segment, so both targets are refused even though the
+# path resolves to this session's folder.
+echo "== orchestrator-guard.sh: a . project segment in transcript_path (refused)"
+expect DENY  ". as project segment, memory target"            "$GUARD" "$(sess_tool Write "$HOME/.claude/projects/./memory/x.md" "$S1" "$HOME/.claude/projects/./$S1.jsonl")"
+expect DENY  ". as project segment, scratchpad target"        "$GUARD" "$(sess_tool Write "/private/tmp/claude-$UIDN/./$S1/scratchpad/x" "$S1" "$HOME/.claude/projects/./$S1.jsonl")"
+
+# NotebookEdit judges notebook_path only; Edit, Write and MultiEdit judge file_path only.
+echo "== orchestrator-guard.sh: NotebookEdit and file tools read their own path field"
+NBS="/private/tmp/claude-$UIDN/-p-one/$S1/scratchpad/n.ipynb"
+expect ALLOW "NotebookEdit through notebook_path to this session's scratchpad" "$GUARD" "$(sess_nb NotebookEdit "$NBS" "" "$S1" "$TPJ")"
+expect DENY  "NotebookEdit: notebook_path a project file, file_path a scratchpad path" "$GUARD" "$(sess_nb NotebookEdit "/p/n.ipynb" "$NBS" "$S1" "$TPJ")"
+expect DENY  "Write: file_path a project file, notebook_path a scratchpad path" "$GUARD" "$(sess_nb Write "$NBS" "/p/src/app.js" "$S1" "$TPJ")"
+# Write and Edit read file_path only: with file_path absent, a scratchpad notebook_path is not judged for them.
+expect DENY  "Write: no file_path, notebook_path a scratchpad path" "$GUARD" "$(sess_nb Write "$NBS" "" "$S1" "$TPJ")"
+expect DENY  "Edit: no file_path, notebook_path a scratchpad path"  "$GUARD" "$(sess_nb Edit "$NBS" "" "$S1" "$TPJ")"
+# Its own run of a known file-tool denial, so the hint is not read from an earlier case's OUT.
+run "$GUARD" "$(tool_main Write /p/README.md)"
+if [ "$RESULT" = DENY ] && reason_has "; the orchestrator may write only plan files, this project's Claude memory folder and this session's scratchpad"; then
+  PASS=$((PASS + 1)); echo "ok    file-tool deny reason names the allowed write targets"
+else
+  FAIL=$((FAIL + 1)); echo "FAIL  file-tool deny reason lacks the allowed-targets hint (result $RESULT): $OUT"
+fi
+
+# HOME empty: the memory allowance cannot be established, so the call is refused. The control is the same input
+# with the real HOME, which is allowed.
+echo "== orchestrator-guard.sh: empty HOME"
+EHMEM="$(sess_tool Write "$HOME/.claude/projects/-p-one/memory/x.md" "$S1" "$TPJ")"
+expect ALLOW "control: memory file with the real HOME" "$GUARD" "$EHMEM"
+RUN_HOME=""
+expect DENY  "empty HOME: the same memory file is refused" "$GUARD" "$EHMEM"
+unset RUN_HOME
+
+# The guard does not call id, so a scratchpad write passes with id absent from PATH. The control first
+# shows that id is absent from the stripped PATH.
+echo "== orchestrator-guard.sh: scratchpad with id absent from PATH"
+NOID="$(mktemp -d)"
+tools_path "$NOID" sh cat jq awk
+control "no-id" "$NOID" id sh cat jq awk
+RUN_PATH="$NOID"
+expect ALLOW "no id on PATH: scratchpad write allowed" "$GUARD" "$(sess_tool Write "/private/tmp/claude-$UIDN/-p-one/$S1/scratchpad/x" "$S1" "$TPJ")"
+RUN_PATH=""
+rm -rf "$NOID"
+
 echo "== orchestrator-guard.sh: Bash, read-only (allowed)"
 for c in \
   'git status' 'git log --oneline -5' 'git diff HEAD~1 -- README.md' 'git show HEAD' 'git -C /p blame x.sh' \
@@ -136,7 +276,7 @@ for c in \
   'test -f a && echo yes || echo no' 'for f in *.md; do wc -l "$f"; done' 'git log --grep="cp" --oneline' \
   'unzip -l a.zip' 'unzip -p a.zip README.md' 'unzip -t a.zip' 'unzip -v a.zip' 'unzip -Z a.zip' \
   'find . -name "*.zip" -exec unzip -l {} \;' 'find . -name x.zip -exec unzip -t {} +' \
-  'grep -rn foo .claude' 'find . -name "*.md"' 'curl -sI http://localhost:8080/'
+  'grep -rn foo .claude' 'find . -name "*.md"' 'curl -sI http://localhost:8080/' 'id' 'id -u'
 do
   expect ALLOW "$c" "$GUARD" "$(bash_main "$c")"
 done
@@ -478,9 +618,9 @@ expect ALLOW "junior-developer: echo > file"  "$GUARD" "$(bash_sub 'echo hi > a.
 expect ALLOW "junior-developer: git commit"   "$GUARD" "$(bash_sub 'git commit -m x')"
 
 echo "== orchestrator-guard.sh: incomplete check produces nothing"
-expect ALLOW "empty input"            "$GUARD" ""
-expect ALLOW "input is not JSON"      "$GUARD" "not json {"
-expect ALLOW "JSON but not an object" "$GUARD" '"just a string"'
+expect_raw ALLOW "empty input"            "$GUARD" ""
+expect_raw ALLOW "input is not JSON"      "$GUARD" "not json {"
+expect_raw ALLOW "JSON but not an object" "$GUARD" '"just a string"'
 expect ALLOW "Bash with no command"   "$GUARD" '{"tool_name":"Bash","tool_input":{}}'
 
 NOJQ="$(mktemp -d)"
@@ -520,6 +660,141 @@ expect ALLOW "awk exits non-zero: Bash rm -rf build (check incomplete, documente
 RUN_PATH=""
 
 # ---------------------------------------------------------------------------------------
+# push-guard.sh. Every caller, main thread and subagent alike. The DENY cases are the positive controls for the
+# ALLOW cases above and below: the same command shape with a plain task/ branch is allowed.
+echo "== push-guard.sh: plain pushes (allowed)"
+for c in \
+  'git push origin task/a' 'git push -u origin task/a' 'git push --set-upstream origin task/fix-1.2/x' \
+  'git push origin task/a:task/a'
+do
+  expect ALLOW "$c" "$PUSH_GUARD" "$(bash_main "$c")"
+done
+expect ALLOW "subagent (junior-developer) pushes a task branch" "$PUSH_GUARD" "$(bash_sub 'git push origin task/a')"
+expect ALLOW "non-Bash tool whose content names a push" "$PUSH_GUARD" \
+  "$(jq -n -c '{tool_name:"Write", tool_input:{file_path:"/p/x", content:"git push origin main"}}')"
+expect_raw ALLOW "push-guard: empty stdin" "$PUSH_GUARD" ""
+expect_raw ALLOW "push-guard: input is not JSON" "$PUSH_GUARD" "not json {"
+
+# Scope controls: these are not pushes, so the hook does not judge them. The ALLOW shows the scope test
+# lets them through; the git commit and git log cases hold the word push as an argument, not as a verb.
+echo "== push-guard.sh: scope controls (out of scope, allowed)"
+for c in \
+  'git status' 'ls' 'git commit -m push' 'git commit -m "Add push guard"' 'git log --grep push' 'git stash push -m x'
+do
+  expect ALLOW "$c" "$PUSH_GUARD" "$(bash_main "$c")"
+done
+
+echo "== push-guard.sh: pushes refused"
+for c in \
+  'git push' 'git push origin main' 'git push origin task/a:main' 'git push origin task/a main' \
+  'git push origin task/a --force' 'git push --force origin task/a' 'git push -f origin task/a' \
+  'git push --force-with-lease origin task/a' 'git push origin +task/a' 'git push origin HEAD' \
+  'git push upstream task/a' 'git push origin task/../main' 'git push origin task/' \
+  'git -C /p push origin task/a' 'cd /p && git push origin task/a' 'git push origin task/a; rm x' \
+  'git push origin "task/a"' 'git push origin $B' 'git push --mirror origin' 'git push origin --delete task/a' \
+  'git push --tags origin' 'git push -u origin task/a --force' 'git push origin task/a:' 'git push origin :task/a'
+do
+  expect DENY "$c" "$PUSH_GUARD" "$(bash_main "$c")"
+done
+expect DENY "subagent (junior-developer) force-pushes a task branch" "$PUSH_GUARD" "$(bash_sub 'git push --force origin task/a')"
+
+# Operators written without spaces. Each DENY is in scope only because the scope test cuts at the
+# operator; a whitespace-only scope test would admit every one of these as not a push.
+echo "== push-guard.sh: unspaced shell operators are in scope (refused)"
+for c in \
+  'echo x;git push origin task/a' 'cd /p&&git push origin task/a' 'true;git push origin task/a' \
+  '(git push origin task/a)' '$(git push origin task/a)' '`git push origin task/a`'
+do
+  expect DENY "$c" "$PUSH_GUARD" "$(bash_main "$c")"
+done
+expect_reason "echo git push: the first word must be git" "$PUSH_GUARD" "$(bash_main 'echo git push')" "the command must start with git push"
+
+# Each rule of the plain-form test, with a reason pin where the verdict alone cannot isolate the rule.
+echo "== push-guard.sh: each shape rule alone (refused, reason pinned)"
+expect_reason "name ends with /" "$PUSH_GUARD" "$(bash_main 'git push origin task/a/')" "may not start or end with /"
+expect_reason "name starts with / (double slash)" "$PUSH_GUARD" "$(bash_main 'git push origin task//a')" "may not start or end with /"
+expect_reason "name holds .." "$PUSH_GUARD" "$(bash_main 'git push origin task/a..b')" "may not contain .."
+expect_reason "quoted command word" "$PUSH_GUARD" "$(bash_main '"git" push origin main')" "quote"
+expect_reason "newline starts a second command" "$PUSH_GUARD" "$(bash_main "git push origin task/a${NL}ls")" "newline"
+expect_reason "-fu is not -u or --set-upstream" "$PUSH_GUARD" "$(bash_main 'git push -fu origin task/a')" "the only option allowed before origin"
+expect_reason "git option other than -C and -c before push" "$PUSH_GUARD" "$(bash_main 'git --no-pager push origin task/a')" "no word between git and push"
+
+echo "== push-guard.sh: refusal reasons name the rule that refused"
+expect_reason "--force after the refspec" "$PUSH_GUARD" "$(bash_main 'git push origin task/a --force')" "force"
+expect_reason "--force before origin" "$PUSH_GUARD" "$(bash_main 'git push --force origin task/a')" "force"
+expect_reason "-f before origin" "$PUSH_GUARD" "$(bash_main 'git push -f origin task/a')" "force"
+expect_reason "--mirror" "$PUSH_GUARD" "$(bash_main 'git push --mirror origin')" "force, mirror"
+expect_reason "destination other than the source" "$PUSH_GUARD" "$(bash_main 'git push origin task/a:main')" "destination must equal"
+expect_reason "semicolon compound command" "$PUSH_GUARD" "$(bash_main 'git push origin task/a; rm x')" "compound"
+expect_reason "&& compound command" "$PUSH_GUARD" "$(bash_main 'cd /p && git push origin task/a')" "compound"
+expect_reason "quoted refspec" "$PUSH_GUARD" "$(bash_main 'git push origin "task/a"')" "compound"
+expect_reason "remote other than origin" "$PUSH_GUARD" "$(bash_main 'git push upstream task/a')" "remote must be origin"
+expect_reason "git -C" "$PUSH_GUARD" "$(bash_main 'git -C /p push origin task/a')" "git -C and git -c"
+
+# Global options that take a separate value word. The scope loop skips that word, so each push is in
+# scope and the shape check refuses it: -c and -C by name, every other option by "no word between git and
+# push". A value holding = is refused earlier, by the per-word character check, so those cases pin "compound".
+echo "== push-guard.sh: value-taking global options before push (refused, reason pinned)"
+expect_reason "git -c x (no =)" "$PUSH_GUARD" "$(bash_main 'git -c x push origin task/a')" "git -C and git -c"
+expect_reason "git -c k=v" "$PUSH_GUARD" "$(bash_main 'git -c k=v push origin task/a')" "compound"
+expect_reason "git --git-dir x" "$PUSH_GUARD" "$(bash_main 'git --git-dir x push origin task/a')" "no word between git and push"
+expect_reason "git --work-tree x" "$PUSH_GUARD" "$(bash_main 'git --work-tree x push origin task/a')" "no word between git and push"
+expect_reason "git --namespace x" "$PUSH_GUARD" "$(bash_main 'git --namespace x push origin task/a')" "no word between git and push"
+expect_reason "git --super-prefix x" "$PUSH_GUARD" "$(bash_main 'git --super-prefix x push origin task/a')" "no word between git and push"
+expect_reason "git --config-env k=V" "$PUSH_GUARD" "$(bash_main 'git --config-env k=V push origin task/a')" "compound"
+
+# Unspaced value forms: one word, starting with -, so the scope loop reads it as a plain option. -C/p is
+# refused by the shape check; --git-dir=x holds =, so the character check refuses it.
+echo "== push-guard.sh: unspaced value forms before push (refused, reason pinned)"
+expect_reason "git -C/p (unspaced)" "$PUSH_GUARD" "$(bash_main 'git -C/p push origin task/a')" "no word between git and push"
+expect_reason "git --git-dir=x (unspaced)" "$PUSH_GUARD" "$(bash_main 'git --git-dir=x push origin task/a')" "compound"
+
+# A git reached by its path is still git: the */git scope arm puts it in scope, and the first-word check refuses it.
+echo "== push-guard.sh: git reached by path (refused, reason pinned)"
+expect_reason "/usr/bin/git push origin main" "$PUSH_GUARD" "$(bash_main '/usr/bin/git push origin main')" "the command must start with git push"
+
+echo "== push-guard.sh: jq absent from PATH"
+NOJQP="$(mktemp -d)"
+tools_path "$NOJQP" sh cat grep
+control "no-jq (push-guard)" "$NOJQP" jq sh cat grep
+RUN_PATH="$NOJQP"
+expect ALLOW "no jq: git push origin main (push-guard: no stdout, exit 0)" "$PUSH_GUARD" "$(bash_main 'git push origin main')"
+expect ALLOW "no jq: git push --force origin task/a (push-guard: no stdout, exit 0)" "$PUSH_GUARD" "$(bash_main 'git push --force origin task/a')"
+RUN_PATH=""
+rm -rf "$NOJQP"
+
+# tr is the scope test's cutter. Absent, the hook skips; a tr that fails mid-run is treated the same way.
+# The control is the real tr on a PATH that keeps every other tool, so the DENY is not an artefact of the PATH.
+echo "== push-guard.sh: tr absent from PATH, and tr exiting non-zero"
+NOTRP="$(mktemp -d)"
+tools_path "$NOTRP" sh cat grep jq
+control "no-tr (push-guard)" "$NOTRP" tr sh cat jq
+RUN_PATH="$NOTRP"
+expect ALLOW "no tr: git push origin main (push-guard: no stdout, exit 0)" "$PUSH_GUARD" "$(bash_main 'git push origin main')"
+RUN_PATH=""
+rm -rf "$NOTRP"
+
+FAILTR="$(mktemp -d)"
+tools_path "$FAILTR" sh cat grep jq
+printf '#!/bin/sh\nprintf "git push origin main\\n"\nexit 2\n' > "$FAILTR/tr"
+chmod +x "$FAILTR/tr"
+"$FAILTR/tr" >/dev/null 2>&1 </dev/null
+STANDIN_TR_RC=$?
+REALTR="$(mktemp -d)"
+tools_path "$REALTR" sh cat grep jq tr
+if [ "$STANDIN_TR_RC" -ne 0 ] && has_tool "$FAILTR" tr; then
+  PASS=$((PASS + 1)); echo "ok    control tr-fails: the stand-in tr exits $STANDIN_TR_RC and resolves on its PATH"
+else
+  FAIL=$((FAIL + 1)); echo "FAIL  control tr-fails: stand-in tr rc=$STANDIN_TR_RC"
+fi
+RUN_PATH="$REALTR"
+expect DENY  "real tr on the twin PATH: git push origin main is refused (positive control)" "$PUSH_GUARD" "$(bash_main 'git push origin main')"
+RUN_PATH="$FAILTR"
+expect ALLOW "tr exits non-zero: git push origin main (check incomplete, skipped; no stdout, exit 0)" "$PUSH_GUARD" "$(bash_main 'git push origin main')"
+RUN_PATH=""
+rm -rf "$FAILTR" "$REALTR"
+
+# ---------------------------------------------------------------------------------------
 echo "== qa-guard.sh"
 # A throwaway project root with its own qa.conf. CLAUDE_PROJECT_DIR points the guard at it.
 QAROOT="$(mktemp -d)"
@@ -539,11 +814,11 @@ echo "== qa-guard.sh: the pre-filter names the agent_type key"
 expect ALLOW "doc-writer Write to .claude/agents/qa-verifier.md (names the file, not the caller)" "$QAGUARD" "$(tool_as Write "$QAROOT/.claude/agents/qa-verifier.md" doc-writer)"
 expect ALLOW "doc-writer Write whose content holds the agent_type text" "$QAGUARD" \
   "$(jq -n -c --arg p "$QAROOT/.claude/agents/qa-verifier.md" '{tool_name:"Write", agent_id:"a1", agent_type:"doc-writer", tool_input:{file_path:$p, content:"\"agent_type\": \"qa-verifier\""}}')"
-expect ALLOW "payload naming qa-verifier with no agent_type key" "$QAGUARD" '"qa-verifier"'
-expect ALLOW "empty stdin"                                    "$QAGUARD" ""
-expect ALLOW "non-object JSON from a non-QA caller (string)"  "$QAGUARD" '"just a string"'
-expect ALLOW "non-object JSON from a non-QA caller (array)"   "$QAGUARD" '[1,2]'
-expect DENY  "qa-verifier payload that is not valid JSON"     "$QAGUARD" '{"agent_type":"qa-verifier", '
+expect_raw ALLOW "payload naming qa-verifier with no agent_type key" "$QAGUARD" '"qa-verifier"'
+expect_raw ALLOW "empty stdin"                                    "$QAGUARD" ""
+expect_raw ALLOW "non-object JSON from a non-QA caller (string)"  "$QAGUARD" '"just a string"'
+expect_raw ALLOW "non-object JSON from a non-QA caller (array)"   "$QAGUARD" '[1,2]'
+expect_raw DENY  "qa-verifier payload that is not valid JSON"     "$QAGUARD" '{"agent_type":"qa-verifier", '
 expect DENY  "qa-verifier payload with no tool_input object"  "$QAGUARD" '{"agent_type":"qa-verifier","tool_name":"Read"}'
 
 echo "== qa-guard.sh: jq absent from PATH"
@@ -551,7 +826,7 @@ control "no-jq (qa-guard)" "$NOJQ" jq sh cat grep
 RUN_PATH="$NOJQ"
 expect ALLOW "no jq: doc-writer Write to .claude/agents/qa-verifier.md" "$QAGUARD" "$(tool_as Write "$QAROOT/.claude/agents/qa-verifier.md" doc-writer)"
 expect ALLOW "no jq: junior-developer Write (qa-guard silent)"          "$QAGUARD" "$(tool_as Write "$QAROOT/src/app.js" junior-developer)"
-expect ALLOW "no jq: empty stdin"                                       "$QAGUARD" ""
+expect_raw ALLOW "no jq: empty stdin"                                   "$QAGUARD" ""
 expect DENY  "no jq: qa-verifier navigation"                            "$QAGUARD" "$(nav_as qa-verifier https://example.com)"
 OUT="$(printf '%s' "$(nav_as qa-verifier https://example.com)" | PATH="$NOJQ" "$SH" "$QAGUARD" 2>/dev/null)"
 case "$OUT" in
