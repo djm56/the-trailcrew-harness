@@ -1,0 +1,409 @@
+#!/bin/sh
+#
+# gh-guard.sh
+#
+# Judges every gh call made through Bash, for every caller, at the tier that caller holds. The gh rules are
+# not in this file. They live in .claude/hooks/lib/gh-rules.awk, the one source that orchestrator-guard.sh
+# also reads. This hook loads that file with -v GH_TIER set to the caller's tier, so no rule is copied here.
+#
+# PreToolUse, registered in .claude/settings.json on Bash, after push-guard.sh. It applies to every caller,
+# the main thread and subagents alike.
+#
+# Tiers, by caller, from the hook input:
+#   write   agent_type junior-developer, senior-developer or doc-writer. That is a subagent of that type, or
+#           the main thread of a session started with claude --agent <name>.
+#   read    every other caller: the orchestrator (no agent_id, and agent_type absent or orchestrator),
+#           code-reviewer, qa-verifier, an unknown agent type, and a subagent with no agent_type. The
+#           orchestrator is judged by orchestrator-guard.sh as well, and the two agree by design.
+#   The write tier is the read tier plus the forms in gh_write_form (lib): pr create, edit, comment and ready
+#   (with --undo); issue create, comment and edit; run rerun. In the write tier --delete-last is refused, a
+#   --body-file that names a secret-looking path is refused (.env, .env.*, *.pem, *.key), and --web and -w
+#   are refused as in every tier. A Never item (gh_never in the lib) is refused in every tier.
+#
+# What it does:
+#   - Scope. The command is read by a quote-aware scanner. It keeps quoted text aside and builds a skeleton,
+#     as orchestrator-guard.sh does, and cuts the skeleton into simple commands at ; & | ( ) { } and newlines.
+#     Every simple command whose command word is gh is judged by gh_check, with the command word read as the
+#     shell reads it: quoted, escaped, bare, or any path ending in /gh. gh is also found inside $( ) and
+#     backticks, which are judged as commands in their own right, and after find -exec, -execdir, -ok and
+#     -okdir. Leading VAR=value words and the keywords if, then, do, else, while, until, ! and the braces { } are
+#     skipped to reach the command word.
+#   - Indirect runners. When a command word is a runner that can start another program (xargs, env, command,
+#     exec, eval, nohup, timeout, nice, time, sudo, sh, bash, zsh, dash and ksh, with more of the same kind:
+#     doas, su, watch, flock, source, make, the common interpreters and ssh and docker), and a gh word
+#     appears anywhere in the same command, the whole command is refused. A git command is a runner only
+#     when it has -c, --config-env, --exec-path or an alias. word, since those run a program.
+#   - Expansions. A gh argument holding $, a backtick or $( ), quoted or not, is refused: it could be an
+#     option or a body the guard cannot read. A command word that is an expansion is refused when the command
+#     text holds a gh word.
+#   - Braces and globs. An unquoted { } * ? or [ in a gh argument is refused: the shell expands it before gh
+#     runs, so {-a,} could become -a, and * could become the names of files in the directory. A command word with
+#     a brace, or with a glob that is not gh-shaped, is an expansion: refused only when the text holds a gh word,
+#     like the other expansions above. A glob whose last path component could match gh is refused outright,
+#     since the shell could then run gh from the directory. Quoted text is not expanded and is read as written.
+#   - Environment. An assignment to a name that changes where gh goes or what runs is refused when the command
+#     runs gh (or may hold a gh word): GH_*, GITHUB_*, GIT_*, LD_*, DYLD_*, PATH, IFS, HOME, XDG_CONFIG_HOME,
+#     PAGER, EDITOR, VISUAL, BROWSER, SHELL and the names orchestrator-guard.sh refuses. The assignment can
+#     be a prefix, or a word such as export GH_HOST=x.
+#   - Syntax the scanner does not model: a here-document (<<), ANSI-C quoting ($'...'), and a quote or
+#     substitution left open. A command with no gh word in it passes. One that may hold a gh word is refused,
+#     because the guard cannot read it. "May hold a gh word" means gh appears as a word once quotes and
+#     backslashes are removed, or the text has a backslash inside ANSI-C quoting.
+#   - A command with no gh word exits 0 with no output.
+#
+# Failing closed, for gh only. This is a deliberate exception to the fail-open decision of 2026-12-04, which
+# orchestrator-guard.sh and push-guard.sh keep. When jq or awk is missing, when the input is not a JSON object,
+# when the shared lib is missing, empty or unreadable, or when awk fails while reading the command, the check
+# cannot finish. If the raw input text holds gh as a word, the call is refused with exit 2. Otherwise the
+# hook exits 0, as the other hooks do. A failure of the lib therefore switches gh off, and nothing else.
+#
+# A refusal prints a permissionDecision "deny" object on stdout, the same reason on stderr, and exits 2. The
+# shape is the one push-guard.sh uses, so the reason reaches the model whichever channel Claude Code reads.
+#
+# Known limitations (not sandbox-grade; this is a guard against accidental and casual gh writes):
+#   - A command word assembled from an expansion, such as $(printf g)h, or a name split across variables, is
+#     not recognised as gh when the command text holds no gh word. The rule above is the reason.
+#   - A program run from disk (a script, a test runner, a make target that is not in the runner list) is not
+#     read. A gh call inside it is not judged. Programs outside the runner list do not trigger the runner rule.
+#   - Argument checks are word-level, not gh's own parser; see the lib's header for what each check covers.
+#   - A --body-file is judged by the name it is given. A symlink with an ordinary name that points at a secret
+#     is not seen. A body piped in on stdin (--body-file -) is allowed, as the brief allows; a pipe from a
+#     secret file into gh is not seen.
+#   - A PR or issue body written in double quotes that holds $ or a backtick is refused as an expansion. Write
+#     such a body in single quotes, or in a file with --body-file.
+#   - A backslash in a gh argument is refused, inside double quotes too, by the lib's escape rule. A body with
+#     a backslash in it goes in a file (--body-file) or is written without one.
+
+# ALLOWED: the form every refusal points back to.
+ALLOWED="gh calls are judged by tier (.claude/hooks/lib/gh-rules.awk); merging, approving and the other Never items stay with the operator."
+
+# deny <reason>: refuse the call with one actionable line.
+deny() {
+  msg="$1. $ALLOWED"
+  if ! jq -n -c --arg r "$msg" \
+    '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: $r}}'
+  then
+    printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"A gh call was refused; see stderr for the reason."}}'
+  fi
+  printf '%s\n' "$msg" >&2
+  exit 2
+}
+
+# gh_word_raw: 0 when the raw input text holds gh as a word, once quotes and backslashes are removed. It uses
+# only tr and grep, so it works when jq and awk are missing. Without tr or grep it falls back to a plain
+# substring test, which refuses more, never less.
+gh_word_raw() {
+  if command -v tr >/dev/null 2>&1 && command -v grep >/dev/null 2>&1; then
+    printf '%s' "$INPUT" | tr -d '"\\\047' | grep -Eq '(^|[^A-Za-z0-9_])gh($|[^A-Za-z0-9_-])'
+  else
+    case "$INPUT" in
+      *gh*) return 0 ;;
+    esac
+    return 1
+  fi
+}
+
+# failsafe <note>: the check cannot run. A call whose raw text names gh is refused; any other call passes.
+failsafe() {
+  if gh_word_raw; then
+    deny "gh-guard could not finish its check ($1), and the call names gh, so gh is refused until the check can run"
+  fi
+  printf '[gh-guard.sh] check skipped: %s\n' "$1" >&2
+  exit 0
+}
+
+INPUT="$(cat)"
+command -v jq >/dev/null 2>&1 || failsafe "jq not found on PATH"
+command -v awk >/dev/null 2>&1 || failsafe "awk not found on PATH"
+printf '%s' "$INPUT" | jq -e 'type == "object"' >/dev/null 2>&1 || failsafe "hook input is not a JSON object"
+
+TOOL="$(printf '%s' "$INPUT" | jq -r '.tool_name // empty' 2>/dev/null)"
+[ "$TOOL" = Bash ] || exit 0
+CMD="$(printf '%s' "$INPUT" | jq -r '.tool_input.command // empty' 2>/dev/null)"
+[ -n "$CMD" ] || exit 0
+
+# The tier. Only these three subagent types write; every other caller reads.
+AGENT_TYPE="$(printf '%s' "$INPUT" | jq -r '.agent_type // empty' 2>/dev/null)"
+case "$AGENT_TYPE" in
+  junior-developer | senior-developer | doc-writer) TIER=write ;;
+  *) TIER=read ;;
+esac
+
+# The shared rules. A missing, empty or unreadable lib fails closed for gh. TRAILCREW_GH_RULES_LIB overrides the
+# path; the test suite uses it and nothing else should set it.
+HOOK_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
+GH_RULES="${TRAILCREW_GH_RULES_LIB:-$HOOK_DIR/lib/gh-rules.awk}"
+[ -r "$GH_RULES" ] || failsafe "the shared gh rules file (lib/gh-rules.awk) is missing or unreadable"
+GH_LIB="$(cat "$GH_RULES" 2>/dev/null)" || failsafe "the shared gh rules file could not be read"
+[ -n "$GH_LIB" ] || failsafe "the shared gh rules file is empty"
+
+# The awk program below prints one line, the problem found, or nothing. The lib goes in front of it, so the rule
+# functions share one namespace with the scanner: w[], QT[], QD[], nq, sk0, unq(), found() and dynword().
+# The scanner is a copy of the one in orchestrator-guard.sh (the same skeleton and quoted-text model). The two
+# are kept in step by hand; sharing the scanner would change orchestrator-guard.sh, which this step leaves alone.
+AWK_GH='
+function found(msg) { print msg; done = 1; exit }
+function base(x) { sub(/.*\//, "", x); return x }
+
+# unq(s): the text the shell would pass for one skeleton word. Quote markers become the quoted text, and the
+# escape marks \~ are removed. Same as orchestrator-guard.sh.
+function unq(s,   out, p, q, piece) {
+  out = ""
+  while ((p = index(s, "\001")) > 0) {
+    q = index(s, "\002")
+    piece = substr(s, 1, p - 2)
+    gsub(/\\~/, "", piece)
+    out = out piece QT[substr(s, p + 1, q - p - 1)]
+    s = substr(s, q + 1)
+  }
+  gsub(/\\~/, "", s)
+  return out s
+}
+
+# qdyn(s): true when a double-quoted part of the word holds an expansion ($ or a substitution mark).
+function qdyn(s,   p, q, idx) {
+  while ((p = index(s, "\001")) > 0) {
+    q = index(s, "\002")
+    idx = substr(s, p + 1, q - p - 1)
+    if (QD[idx] && QT[idx] ~ /[$\003]/) return 1
+    s = substr(s, q + 1)
+  }
+  return 0
+}
+
+# dynword(i): word i holds an expansion, quoted or not. What it expands to is unknown.
+function dynword(i) {
+  return (w[i] ~ /[$\003]/ || qdyn(w[i]))
+}
+
+# longopt(u, full): u is a long option whose name is a prefix of full, as GNU getopt reads abbreviations.
+function longopt(u, full,   n) {
+  if (u !~ /^--/) return 0
+  n = substr(u, 3)
+  sub(/=.*/, "", n)
+  return (n != "" && index(full, n) == 1)
+}
+
+# push(k) / pop(): open and close a substitution body. The body has its own skeleton and quote state; on pop it
+# is queued for judging, and the word that held it gets the mark \003.
+function push(k) {
+  lvl++
+  sk[lvl] = ""; st[lvl] = 0; qt[lvl] = ""; kind[lvl] = k; pd[lvl] = 0
+}
+function pop() {
+  bodies = bodies "\n" sk[lvl]
+  lvl--
+  if (st[lvl] == 2) qt[lvl] = qt[lvl] "\003"
+  else sk[lvl] = sk[lvl] "\003"
+}
+
+# gh_maybe(): true when the command text could hold a gh call the scanner cannot place. Quotes and backslashes
+# are removed first, so g"h" and g\h count. The word must stand alone on the right, so gh-guard and github do
+# not count; on the left any non-word character counts, so ${x:-gh} does.
+function gh_maybe(   s) {
+  s = ENVIRON["CMD"]
+  gsub(/[\047"\\]/, "", s)
+  return (s ~ /(^|[^A-Za-z0-9_])gh($|[^A-Za-z0-9_-])/)
+}
+
+# glob_is_gh(p): true when the unquoted glob p, read as the last path component, could match the name gh.
+# The shell expands such a pattern against the files in the directory, so it may name gh. * matches any run,
+# ? one character, and [...] a set; every other character is literal.
+function glob_is_gh(p,   r, i, c, j, cls) {
+  p = unq(p)
+  sub(/.*\//, "", p)
+  r = "^"
+  for (i = 1; i <= length(p); i++) {
+    c = substr(p, i, 1)
+    if (c == "*") r = r ".*"
+    else if (c == "?") r = r "."
+    else if (c == "[") {
+      j = index(substr(p, i + 1), "]")
+      if (j == 0) return 1
+      cls = substr(p, i + 1, j - 1)
+      if (substr(cls, 1, 1) == "!") cls = "^" substr(cls, 2)
+      r = r "[" cls "]"
+      i += j
+    }
+    else if (c ~ /[A-Za-z0-9_-]/) r = r c
+    else r = r "\\" c
+  }
+  return ("gh" ~ (r "$"))
+}
+
+# gh_envbad(nm): true when an assignment to nm can change where gh goes or what runs.
+function gh_envbad(nm) {
+  return (nm ~ /^(LD_[A-Z_]+|DYLD_[A-Z_]+|GIT_[A-Z_]+|GH_[A-Z_]+|GITHUB_[A-Z_]+)$/ || (nm in ENVBAD))
+}
+
+# gh_call(from, last): judge the words w[from..last] as the arguments of a gh call. An expansion in them is
+# refused first, since the guard cannot read it. Then the shared rules judge the call at GH_TIER.
+function gh_call(from, last,   m) {
+  for (m = from; m <= last; m++) {
+    if (w[m] == "") continue
+    if (dynword(m))
+      found("`gh` has an expansion ($, a backtick or $( ) in an argument, quoted or not; the guard cannot read what it expands to, so write the argument out literally or put a body in a file")
+    # An unquoted brace, glob or bracket is expanded by the shell before gh runs, so the words gh gets are not the
+    # words the guard read: {-a,} would become -a, and * would become the names of files. Quote it, or write it out.
+    if (w[m] ~ /[{}*?\[]/)
+      found("`gh` has an unquoted brace, glob or bracket in an argument ({ } * ? [); the shell expands it before gh runs, so the guard cannot read what gh gets; quote the argument or write it out")
+  }
+  gh_seen = 1
+  gh_check(from, last)
+}
+
+BEGIN {
+  # RUN: command words that can start another program from their arguments. A gh word in the same command
+  # refuses the command. Extends the brief list with the common interpreters and wrappers.
+  split("xargs env command exec eval nohup timeout nice time sudo doas su runuser chroot setsid stdbuf ionice flock watch busybox strace script parallel sh bash zsh dash ksh source . builtin coproc alias make npm npx yarn pnpm bun deno node python python3 perl ruby php lua awk gawk mawk nawk sed gsed tclsh osascript ssh docker", rn, " ")
+  for (k in rn) RUN[rn[k]] = 1
+  # ENVBAD: names that are refused as assignments when the command runs gh, besides the patterns in gh_envbad.
+  split("PATH IFS ENV BASH_ENV SHELLOPTS PS4 PROMPT_COMMAND HOME XDG_CONFIG_HOME PAGER EDITOR VISUAL BROWSER SHELL", ev, " ")
+  for (k in ev) ENVBAD[ev[k]] = 1
+  split("then do else if elif while until ! { }", e, " ")
+  for (k in e) KEYW[e[k]] = 1
+  split("for select case done fi esac", f, " ")
+  for (k in f) SKIPW[f[k]] = 1
+
+  # --- the scanner (see the copy note above AWK_GH) ---
+  c = ENVIRON["CMD"]
+  gsub(/[\001-\006]/, "?", c)
+  n = length(c)
+  lvl = 0; sk[0] = ""; st[0] = 0; qt[0] = ""; kind[0] = ""; pd[0] = 0; nq = 0; bodies = ""
+  unmod = ""; ansi = 0
+  for (i = 1; i <= n; i++) {
+    ch = substr(c, i, 1)
+    nx = substr(c, i + 1, 1)
+    if (st[lvl] == 1) {
+      if (ch == "\047") { nq++; QT[nq] = qt[lvl]; QD[nq] = 0; qt[lvl] = ""; sk[lvl] = sk[lvl] "Q\001" nq "\002"; st[lvl] = 0 }
+      else qt[lvl] = qt[lvl] ch
+      continue
+    }
+    if (st[lvl] == 2) {
+      if (ch == "\\") { qt[lvl] = qt[lvl] ch nx; i++; continue }
+      if (ch == "\"") { nq++; QT[nq] = qt[lvl]; QD[nq] = 1; qt[lvl] = ""; sk[lvl] = sk[lvl] "Q\001" nq "\002"; st[lvl] = 0; continue }
+      if (ch == "$" && nx == "(") { push("("); i++; continue }
+      if (ch == "`") { push("`"); continue }
+      qt[lvl] = qt[lvl] ch
+      continue
+    }
+    # plain: an escaped ; becomes the bare mark "\", any other escape becomes \~ (plus the character when it is
+    # a letter, digit, _ . / or -, so unq reads \g\h as gh).
+    if (ch == "\\") {
+      if (nx == ";") sk[lvl] = sk[lvl] "\\"
+      else if (nx ~ /[-A-Za-z0-9_.\/]/) sk[lvl] = sk[lvl] "\\~" nx
+      else sk[lvl] = sk[lvl] "\\~"
+      i++; continue
+    }
+    # Syntax the scanner does not model. The command is then judged by gh_maybe alone, below.
+    if (ch == "<" && nx == "<" && unmod == "") unmod = "a here-document"
+    if (ch == "$" && nx == "\047") { ansi = 1; if (unmod == "") unmod = "ANSI-C quoting" }
+    if (ch == "\047") { st[lvl] = 1; qt[lvl] = ""; continue }
+    if (ch == "\"") { st[lvl] = 2; qt[lvl] = ""; continue }
+    if (ch == "$" && nx == "(") { push("("); i++; continue }
+    if (ch == "$" && nx == "{") {
+      rest = substr(c, i + 2)
+      q = index(rest, "}")
+      if (q > 0 && substr(rest, 1, q - 1) ~ /^[A-Za-z_][A-Za-z0-9_]*$/) { sk[lvl] = sk[lvl] "\003"; i += q + 1; continue }
+    }
+    if (ch == "(") { pd[lvl]++; sk[lvl] = sk[lvl] ch; continue }
+    if (ch == ")") {
+      if (lvl > 0 && kind[lvl] == "(" && pd[lvl] == 0) { pop(); continue }
+      pd[lvl]--; sk[lvl] = sk[lvl] ch; continue
+    }
+    if (ch == "`") { if (lvl > 0 && kind[lvl] == "`") pop(); else push("`"); continue }
+    sk[lvl] = sk[lvl] ch
+  }
+  if (unmod == "" && (st[0] != 0 || lvl > 0)) unmod = "an open quote or substitution"
+  if (unmod != "") {
+    # The guard cannot read this text. It refuses only when the text could hold gh; otherwise there is no gh to judge.
+    if (gh_maybe() || (ansi && index(ENVIRON["CMD"], "\\") > 0))
+      found("the command holds syntax the guard does not read (" unmod ") and may hold a gh call; write a body to a file and pass --body-file, or use --body")
+    exit
+  }
+  sk0 = sk[0] "\n" bodies
+
+  # --- simple commands ---
+  # { and } are not separators here. They stay in their words, so a brace expansion such as {-a,} is seen as
+  # a word and refused, not split away from the gh call it belongs to. { and } as reserved words are keywords.
+  s = sk0
+  gsub(/&&|\|\|/, "\n", s)
+  gsub(/[;|&()]/, "\n", s)
+  nseg = split(s, seg, "\n")
+  gh_seen = 0; runner_seen = 0; dyn_cmd = 0; dyn_gh = 0; envbad = ""
+
+  for (si = 1; si <= nseg; si++) {
+    nw = split(seg[si], w, /[ \t]+/)
+    j = 1
+    while (j <= nw && w[j] == "") j++
+    if (j > nw) continue
+    # An assignment to a name that changes where gh goes, anywhere in the segment, prefix or not.
+    for (k = j; k <= nw; k++) {
+      if (w[k] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
+        nm = w[k]; sub(/=.*/, "", nm)
+        if (gh_envbad(nm) && envbad == "") envbad = nm
+      }
+    }
+    while (j <= nw) {
+      if (w[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { j++; continue }
+      if (w[j] in KEYW) { j++; continue }
+      break
+    }
+    if (j > nw) continue
+    if (w[j] in SKIPW) continue
+    if (w[j] == "command" && (w[j + 1] == "-v" || w[j + 1] == "-V")) continue
+    # A command word that is an expansion cannot be read. It is refused only when the text holds a gh word (see the header).
+    # A glob whose last path component could match gh is refused outright, because it can name gh on disk.
+    if (w[j] ~ /[*?\[]/ && glob_is_gh(w[j])) { dyn_gh = 1; continue }
+    if (dynword(j) || w[j] ~ /[{}*?\[]/) { dyn_cmd = 1; continue }
+    name = base(unq(w[j]))
+    if (name == "gh") { gh_call(j + 1, nw); continue }
+    if (name in RUN) runner_seen = 1
+    if (name == "git") {
+      for (k = j + 1; k <= nw; k++)
+        if (w[k] ~ /^-c|^--config-env|^--exec-path/ || tolower(unq(w[k])) ~ /alias\./) runner_seen = 1
+    }
+    # find -exec and kin: the command after the primary is judged up to the terminator, a bare \ or +.
+    if (name == "find") {
+      for (k = j + 1; k <= nw; k++) {
+        if (unq(w[k]) ~ /^-(exec|execdir|ok|okdir)$/ && k + 1 <= nw) {
+          if (w[k + 1] ~ /[*?\[]/ && glob_is_gh(w[k + 1])) { dyn_gh = 1; continue }
+          if (dynword(k + 1) || w[k + 1] ~ /[{}*?\[]/) { dyn_cmd = 1; continue }
+          x = base(unq(w[k + 1]))
+          if (x in RUN) runner_seen = 1
+          if (x == "gh") {
+            t = nw + 1
+            for (q = k + 2; q <= nw; q++) if (w[q] == "\\" || w[q] == "+") { t = q; break }
+            gh_call(k + 2, t - 1)
+          }
+        }
+      }
+    }
+  }
+
+  # Indirect runners and expansion command words make the rest of the command unreadable: they are refused when
+  # a gh word is in the text. An environment change is refused when the command runs gh or could hold one.
+  if (runner_seen && gh_maybe())
+    found("an indirect runner (xargs, env, sh -c, eval and the like) with a gh word in the same command can start gh, which the guard cannot read; run gh as its own command")
+  if (dyn_gh)
+    found("a command word the shell expands (a brace, or a glob that could name gh) cannot be read; run gh as its own command")
+  if (dyn_cmd && gh_maybe())
+    found("a command word that is an expansion, in a command that holds a gh word, cannot be read; run gh as its own command")
+  if (envbad != "" && (gh_seen || gh_maybe()))
+    found("an assignment to " envbad " can change where gh goes or what runs; gh runs with its environment as it is")
+}
+'
+
+# The lib goes in front of the program, so the rule functions and the scanner share one namespace.
+REASON="$(CMD="$CMD" awk -v GH_TIER="$TIER" "$GH_LIB
+$AWK_GH" 2>/dev/null)"
+AWK_RC=$?
+
+# awk could not finish the program: the check is incomplete, so it fails closed for gh.
+[ "$AWK_RC" -eq 0 ] || failsafe "awk failed while reading the command"
+
+if [ -n "$REASON" ]; then
+  deny "$REASON"
+fi
+
+exit 0

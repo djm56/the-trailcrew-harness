@@ -2,7 +2,7 @@
 #
 # run-hook-tests.sh
 #
-# Feeds sample hook JSON to orchestrator-guard.sh, qa-guard.sh and push-guard.sh and checks each
+# Feeds sample hook JSON to orchestrator-guard.sh, qa-guard.sh, push-guard.sh and gh-guard.sh and checks each
 # result: ALLOW (exit 0, nothing on stdout) or DENY (exit 2, a permissionDecision "deny" on stdout).
 #
 # Run from anywhere:   sh .claude/hooks/tests/run-hook-tests.sh
@@ -32,6 +32,7 @@
 HOOKS="$(cd "$(dirname "$0")/.." && pwd)"
 GUARD="${ORCH_GUARD:-$HOOKS/orchestrator-guard.sh}"
 PUSH_GUARD="${PUSH_GUARD:-$HOOKS/push-guard.sh}"
+GHGUARD="${GH_GUARD:-$HOOKS/gh-guard.sh}"
 QAGUARD="$HOOKS/qa-guard.sh"
 SH="$(command -v sh)"
 
@@ -977,6 +978,415 @@ RUN_PATH="$FAILTR"
 expect ALLOW "tr exits non-zero: git push origin main (check incomplete, skipped; no stdout, exit 0)" "$PUSH_GUARD" "$(bash_main 'git push origin main')"
 RUN_PATH=""
 rm -rf "$FAILTR" "$REALTR"
+
+# ---------------------------------------------------------------------------------------
+# gh-guard.sh. Every gh call is judged at the caller's tier: write for junior-developer, senior-developer and
+# doc-writer, read for every other caller. The rules are in lib/gh-rules.awk, so these cases test the shared lib
+# through the hook. Cases that need a different lib or PATH set RUN_GH_LIB or RUN_PATH and reset them after.
+gh_as()      { jq -n -c --arg c "$2" --arg a "$1" '{hook_event_name:"PreToolUse", tool_name:"Bash", agent_id:"a1", agent_type:$a, tool_input:{command:$c}}'; }
+gh_main_as() { jq -n -c --arg c "$2" --arg a "$1" '{hook_event_name:"PreToolUse", tool_name:"Bash", agent_type:$a, tool_input:{command:$c}}'; }
+gh_untyped() { jq -n -c --arg c "$1" '{hook_event_name:"PreToolUse", tool_name:"Bash", agent_id:"a1", tool_input:{command:$c}}'; }
+NL='
+'
+
+echo "== gh-guard.sh: write forms (ALLOW for the three developer roles, DENY for read-tier callers)"
+while IFS= read -r c; do
+  expect ALLOW "junior-developer: $c"    "$GHGUARD" "$(gh_as junior-developer "$c")"
+  expect ALLOW "senior-developer: $c"    "$GHGUARD" "$(gh_as senior-developer "$c")"
+  expect ALLOW "doc-writer: $c"          "$GHGUARD" "$(gh_as doc-writer "$c")"
+  expect DENY  "orchestrator, no agent: $c" "$GHGUARD" "$(bash_main "$c")"
+  expect DENY  "code-reviewer: $c"       "$GHGUARD" "$(gh_as code-reviewer "$c")"
+  expect DENY  "unknown agent type: $c"  "$GHGUARD" "$(gh_as some-other-agent "$c")"
+done <<'WF'
+gh pr create --title x --body y
+gh pr edit 1 --title x
+gh pr comment 1 --body x
+gh pr ready 1
+gh pr ready 1 --undo
+gh issue create --title x
+gh issue comment 1 --body x
+gh issue edit 1 --title x
+gh run rerun 123
+gh run rerun 123 --failed
+WF
+
+echo "== gh-guard.sh: tier by caller (who holds which tier)"
+expect ALLOW "main thread started with --agent junior-developer: write form" "$GHGUARD" "$(gh_main_as junior-developer 'gh pr create --title x')"
+expect ALLOW "main thread started with --agent doc-writer: write form"       "$GHGUARD" "$(gh_main_as doc-writer 'gh issue comment 1 --body x')"
+expect DENY  "main thread started with --agent code-reviewer: write form refused" "$GHGUARD" "$(gh_main_as code-reviewer 'gh pr create --title x')"
+expect DENY  "main thread started with --agent orchestrator: write form refused"  "$GHGUARD" "$(gh_main_as orchestrator 'gh pr create --title x')"
+expect DENY  "subagent with no agent_type: write form refused"              "$GHGUARD" "$(gh_untyped 'gh pr create --title x')"
+expect DENY  "qa-verifier: write form refused"                              "$GHGUARD" "$(gh_as qa-verifier 'gh pr create --title x')"
+expect ALLOW "subagent with no agent_type: read form"                        "$GHGUARD" "$(gh_untyped 'gh pr view 1')"
+expect ALLOW "orchestrator, no agent: read form"                             "$GHGUARD" "$(bash_main 'gh pr view 1')"
+expect ALLOW "code-reviewer: read form"                                      "$GHGUARD" "$(gh_as code-reviewer 'gh pr view 1')"
+expect ALLOW "junior-developer: read form"                                   "$GHGUARD" "$(gh_as junior-developer 'gh issue list')"
+
+echo "== gh-guard.sh: not on either list, refused in every tier"
+while IFS= read -r c; do
+  expect DENY "junior-developer: $c"  "$GHGUARD" "$(gh_as junior-developer "$c")"
+  expect DENY "doc-writer: $c"        "$GHGUARD" "$(gh_as doc-writer "$c")"
+  expect DENY "orchestrator: $c"      "$GHGUARD" "$(bash_main "$c")"
+done <<'NOTLIST'
+gh issue close 1
+gh pr close 1
+gh pr checkout 1
+gh pr review 1 --comment -b x
+gh pr reopen 1
+gh pr update-branch 1
+gh issue reopen 1
+gh issue transfer 1 o/r
+gh label create x
+gh issue delete 1
+gh run cancel 1
+gh run delete 1
+gh cache delete x
+gh gist create f
+gh codespace create
+NOTLIST
+
+echo "== gh-guard.sh: Never list (refused for the write tier, reason pinned where a rule names it)"
+expect_reason "write tier: pr merge"                 "$GHGUARD" "$(gh_as junior-developer 'gh pr merge 1')" "merging stays with the operator"
+expect_reason "write tier: pr merge --auto"          "$GHGUARD" "$(gh_as junior-developer 'gh pr merge 1 --auto')" "merging stays with the operator"
+expect_reason "write tier: pr review --approve"      "$GHGUARD" "$(gh_as doc-writer 'gh pr review 1 --approve')" "approving stays with the operator"
+expect_reason "write tier: repo delete"              "$GHGUARD" "$(gh_as junior-developer 'gh repo delete o/r')" "repository settings stay with the operator"
+expect_reason "write tier: ruleset"                  "$GHGUARD" "$(gh_as junior-developer 'gh ruleset list')" "rulesets and branch protection"
+expect_reason "write tier: auth token"               "$GHGUARD" "$(gh_as junior-developer 'gh auth token')" "credentials stay with the operator"
+expect_reason "write tier: release create"           "$GHGUARD" "$(gh_as junior-developer 'gh release create v1')" "releases stay with the operator"
+expect_reason "write tier: workflow run"             "$GHGUARD" "$(gh_as junior-developer 'gh workflow run ci')" "running or switching workflows"
+expect_reason "write tier: REST merge endpoint"      "$GHGUARD" "$(gh_as junior-developer 'gh api repos/o/r/pulls/1/merge -X PUT')" "merge endpoint"
+expect_reason "write tier: graphql mergeBranch"      "$GHGUARD" "$(gh_as doc-writer 'gh api graphql -f query=mergeBranch')" "names a merge mutation"
+while IFS= read -r c; do
+  expect DENY "write tier refuses: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+  expect DENY "doc-writer refuses: $c" "$GHGUARD" "$(gh_as doc-writer "$c")"
+done <<'NEVER'
+gh pr merge 1
+gh pr merge 1 --auto
+gh pr merge 1 --admin --squash
+gh pr review 1 --approve
+gh pr review 1 -a -b ok
+gh api repos/o/r/merges -X POST
+gh api repos/o/r/pulls/1/merge -X PUT
+gh api graphql -f query=mergePullRequest
+gh api graphql -f query=enablePullRequestAutoMerge
+gh repo delete o/r
+gh repo edit o/r --visibility public
+gh repo archive o/r
+gh repo rename x
+gh ruleset list
+gh secret set X
+gh variable set X -b v
+gh auth login
+gh auth token
+gh auth status -t
+gh alias set x y
+gh extension install x
+gh config set editor vim
+gh release create v1
+gh release delete v1
+gh release edit v1
+gh workflow run ci
+gh workflow enable ci
+gh workflow disable ci
+gh issue create -a copilot -t x
+gh pr create -a copilot
+gh issue edit 1 --add-assignee copilot
+gh pr -R o/r merge 1
+gh pr --repo=o/r merge 1
+gh -R o/r pr merge 1
+NEVER
+
+echo "== gh-guard.sh: W1, the Copilot assignment rule (short -a, -a value, -a=value, -avalue, comma lists, any case)"
+while IFS= read -r c; do
+  expect DENY "write tier refuses: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+done <<'W1DENY'
+gh issue create -a copilot -t x
+gh issue create -acopilot -t x
+gh issue create -a=copilot -t x
+gh pr create -a @copilot -t x
+gh pr create -a Copilot -t x
+gh pr create -a=@COPILOT -t x
+gh pr create -a alice,copilot -t x
+gh pr create -ta copilot
+gh pr create --assignee copilot
+gh pr create --assignee=copilot
+gh issue edit 1 --assignee=copilot
+gh issue edit 1 --add-assignees copilot
+gh pr edit 1 --add-assignees=@copilot
+gh pr edit 1 --add-assignee copilot-swe-agent
+W1DENY
+while IFS= read -r c; do
+  expect ALLOW "write tier allows: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+done <<'W1ALLOW'
+gh pr create -a octocat -t x
+gh issue create -a alice -t x
+gh pr edit 1 --add-assignee alice
+W1ALLOW
+
+echo "== gh-guard.sh: W2, merge names match only in gh api graphql arguments"
+expect ALLOW "write tier: a PR body that names a merge is not a graphql query" "$GHGUARD" "$(gh_as junior-developer 'gh pr comment 1 --body "a PR may not use mergeBranch here"')"
+expect ALLOW "read tier: a search string that names a merge" "$GHGUARD" "$(gh_as code-reviewer 'gh issue list --search mergePullRequest')"
+expect DENY  "write tier: graphql query that names a merge" "$GHGUARD" "$(gh_as junior-developer 'gh api graphql -f query=mergeBranch')"
+expect DENY  "read tier: graphql query that names a merge" "$GHGUARD" "$(bash_main 'gh api graphql -f query=enablePullRequestAutoMerge')"
+
+echo "== gh-guard.sh: W3, the subcommand is read past -R and --repo"
+while IFS= read -r c; do
+  expect DENY "write tier refuses: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+  expect DENY "read tier refuses: $c"  "$GHGUARD" "$(bash_main "$c")"
+done <<'W3DENY'
+gh pr -R o/r merge 1
+gh pr --repo=o/r merge 1
+gh pr -Ro/r merge 1
+gh pr --repo o/r merge 1
+gh -R o/r pr merge 1
+W3DENY
+expect_reason "write tier: -R before merge reads merge" "$GHGUARD" "$(gh_as junior-developer 'gh pr -R o/r merge 1')" "merging stays with the operator"
+expect_reason "write tier: --repo= before merge reads merge" "$GHGUARD" "$(gh_as junior-developer 'gh pr --repo=o/r merge 1')" "merging stays with the operator"
+expect_reason "read tier: -R before merge reads merge" "$GHGUARD" "$(bash_main 'gh pr -Ro/r merge 1')" "merging stays with the operator"
+expect ALLOW "read tier: -R before a read form"        "$GHGUARD" "$(bash_main 'gh pr -R o/r view 1')"
+expect ALLOW "read tier: --repo= before a read form"   "$GHGUARD" "$(bash_main 'gh pr --repo=o/r list')"
+expect DENY  "a flag before the subcommand is refused" "$GHGUARD" "$(bash_main 'gh pr -X merge 1')"
+expect_reason "a flag before the subcommand names the flag rule" "$GHGUARD" "$(bash_main 'gh pr -X merge 1')" "flag before its subcommand"
+
+echo "== gh-guard.sh: W4, the gap cases"
+for c in 'gh auth status -tx' 'gh issue view 1 --web' 'gh issue view 1 -w' 'gh repo view o/r --web' \
+         'gh release view v1 -w' 'gh project view 1 --owner o --web' 'gh rs list' 'gh ext install x'; do
+  expect DENY "read tier refuses: $c" "$GHGUARD" "$(bash_main "$c")"
+done
+expect_reason "auth status -tx prints the token"      "$GHGUARD" "$(bash_main 'gh auth status -tx')" "prints the token"
+expect_reason "issue view --web opens a browser"      "$GHGUARD" "$(bash_main 'gh issue view 1 --web')" "opens a browser"
+expect_reason "release view -w opens a browser"       "$GHGUARD" "$(bash_main 'gh release view v1 -w')" "opens a browser"
+expect DENY "a merge path with %6d spelled in it (path rule)"        "$GHGUARD" "$(gh_as junior-developer 'gh api repos/o/r/pulls/5/%6derge -X PUT')"
+expect_reason "%6d merge path names the merge endpoint (path rule, before the method rule)" "$GHGUARD" "$(bash_main 'gh api repos/o/r/pulls/5/%6derge -X PUT')" "merge endpoint"
+expect_reason "%6D upper-case escape merge path"      "$GHGUARD" "$(bash_main 'gh api repos/o/r/pulls/5/%6Derge')" "merge endpoint"
+expect_reason "double-encoded %256d merge path"       "$GHGUARD" "$(bash_main 'gh api repos/o/r/pulls/5/%256derge')" "merge endpoint"
+expect_reason "merge path with // (path rule)"        "$GHGUARD" "$(bash_main 'gh api repos/o/r/pulls/5//merge -X PUT')" "merge endpoint"
+expect_reason "merges path with //"                   "$GHGUARD" "$(bash_main 'gh api repos//o/r//merges')" "merge endpoint"
+expect_reason "merge path with a /./ segment"         "$GHGUARD" "$(bash_main 'gh api repos/o/r/pulls/5/./merge')" "merge endpoint"
+expect_reason "merge path with a fragment"            "$GHGUARD" "$(bash_main 'gh api repos/o/r/pulls/5/merge#x')" "merge endpoint"
+expect_reason "write tier: merge path with //"        "$GHGUARD" "$(gh_as doc-writer 'gh api repos/o/r/pulls/5//merge -X PUT')" "merge endpoint"
+expect ALLOW  "read tier: a pulls path that is not a merge" "$GHGUARD" "$(bash_main 'gh api repos/o/r/pulls/5')"
+
+echo "== gh-guard.sh: --body-file and -F secret paths (write tier)"
+while IFS= read -r c; do
+  expect DENY "write tier refuses: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+done <<'SECRETS'
+gh pr create --body-file .env
+gh pr create -F .env
+gh pr create --body-file=.env
+gh pr create -F.env
+gh pr create -F=.env
+gh pr create --body-file config/.env.production
+gh pr create -F ./deploy/.env
+gh pr create -F dir/.env.local
+gh issue create -F server.pem
+gh pr comment 1 -F key.key
+gh pr create -F .ENV
+gh pr create -F certs/SERVER.PEM
+gh issue comment 1 --body-file=/x/.env
+SECRETS
+while IFS= read -r c; do
+  expect ALLOW "write tier allows: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+done <<'BODIES'
+gh pr create --body-file -
+gh pr create -F -
+gh pr create -F body.md
+gh pr create -F docs/envelope.md
+gh pr create --body-file=notes.txt
+BODIES
+expect_reason "secret body file names the rule" "$GHGUARD" "$(gh_as junior-developer 'gh pr create -F .env')" "secret-looking path"
+
+echo "== gh-guard.sh: --delete-last and --web in the write tier"
+expect DENY  "write tier: comment --delete-last"  "$GHGUARD" "$(gh_as junior-developer 'gh issue comment 1 --delete-last -b x')"
+expect_reason "write tier: pr comment --delete-last names the rule" "$GHGUARD" "$(gh_as doc-writer 'gh pr comment 1 --delete-last')" "deletes the last comment"
+expect DENY  "write tier: pr create --web"        "$GHGUARD" "$(gh_as junior-developer 'gh pr create --web')"
+expect ALLOW "write tier: pr ready --undo"        "$GHGUARD" "$(gh_as junior-developer 'gh pr ready 1 --undo')"
+
+echo "== gh-guard.sh: every gh call is judged, wherever it sits (compound and nested)"
+while IFS= read -r c; do
+  expect DENY "junior-developer refuses: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+done <<'COMPOUND'
+echo ok; gh pr merge 1
+ls && gh pr merge 1
+ls || gh pr merge 1
+ls | gh pr merge 1
+ls & gh pr merge 1
+true || gh pr merge 1
+(gh pr merge 1)
+{ gh pr merge 1; }
+echo "$(gh pr merge 1)"
+echo `gh pr merge 1`
+x=$(gh pr merge 1)
+if gh pr merge 1; then :; fi
+find . -name x -exec gh pr merge {} \;
+find . -name x -exec gh pr merge {} +
+find . -exec /usr/bin/gh pr merge {} \;
+/usr/bin/gh pr merge 1
+./bin/gh pr merge 1
+*/gh pr merge 1
+"gh" pr merge 1
+g"h" pr merge 1
+g'h' pr merge 1
+g\h pr merge 1
+gh pr merge 1 &
+x=1 gh pr merge 1
+COMPOUND
+NL_CMD="ls${NL}gh pr merge 1"
+expect DENY "a newline starts a second gh command" "$GHGUARD" "$(gh_as junior-developer "$NL_CMD")"
+expect ALLOW "gh pr view with a newline and a plain command" "$GHGUARD" "$(gh_as junior-developer "ls${NL}gh pr view 1")"
+expect ALLOW "gh as an argument of echo, not a command" "$GHGUARD" "$(gh_as junior-developer 'echo gh pr merge; ls')"
+expect ALLOW "gh inside a double-quoted echo argument"  "$GHGUARD" "$(gh_as junior-developer 'ls -la && echo "gh pr merge"')"
+expect ALLOW "gh as a grep pattern"                     "$GHGUARD" "$(gh_as junior-developer 'grep -r gh .')"
+expect ALLOW "gh-guard and github are not gh words"     "$GHGUARD" "$(gh_as junior-developer 'ls | grep gh-guard; cat .github/workflows/ci.yml')"
+expect ALLOW "command -v gh only looks"                 "$GHGUARD" "$(gh_as junior-developer 'command -v gh')"
+expect ALLOW "gh pr view inside a find -exec (read)"    "$GHGUARD" "$(gh_as junior-developer 'find . -name x -exec gh pr view \;')"
+expect ALLOW "a git commit message that names gh-guard" "$GHGUARD" "$(gh_as junior-developer 'git commit -m "feat(guard): gh-guard with tiers"')"
+
+echo "== gh-guard.sh: braces and globs (the shell expands them before gh runs, so the guard refuses them)"
+while IFS= read -r c; do
+  expect DENY "junior-developer refuses: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+done <<'BRACES'
+gh issue create {-a,} copilot -t x
+gh pr create --assignee{=,}copilot
+gh pr view {1,2}
+gh pr view 1 *
+gh issue create -t x [ab]
+gh pr create -t x -F ./*.md
+{gh,} pr merge 1
+find . -exec {gh,} pr merge \;
+g* pr merge 1
+g? pr merge 1
+*h pr merge 1
+[g]h pr merge 1
+[!x]h pr merge 1
+${x:-gh} pr merge 1
+BRACES
+expect_reason "brace in a gh argument names the rule" "$GHGUARD" "$(gh_as junior-developer 'gh issue create {-a,} copilot -t x')" "unquoted brace, glob or bracket"
+expect ALLOW "junior-developer: glob in a plain command, no gh" "$GHGUARD" "$(gh_as junior-developer 'ls *.md')"
+expect ALLOW "junior-developer: braces in an echo, no gh"        "$GHGUARD" "$(gh_as junior-developer 'echo {a,b}')"
+expect ALLOW "junior-developer: a brace command word with no gh" "$GHGUARD" "$(gh_as junior-developer '{ls,-l}')"
+expect DENY  "a brace command word that names gh is refused"    "$GHGUARD" "$(gh_as junior-developer '{gh,} pr view 1')"
+expect ALLOW "junior-developer: a path glob that cannot name gh" "$GHGUARD" "$(gh_as junior-developer './*.sh')"
+expect ALLOW "quoted glob and quoted star as gh arguments are read as written" "$GHGUARD" "$(gh_as junior-developer 'gh pr view "1" "*"')"
+
+echo "== gh-guard.sh: indirect runners (refused when a gh word is in the same command)"
+while IFS= read -r c; do
+  expect DENY "junior-developer refuses: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+done <<'RUNNERS'
+xargs gh pr merge
+echo 1 | xargs -I{} gh pr view {}
+xargs -n1 gh pr merge
+env gh pr view 1
+env -i gh pr view 1
+sudo gh pr view 1
+nohup gh pr view 1
+timeout 5 gh pr list
+nice gh pr list
+time gh pr list
+exec gh pr view 1
+command gh pr merge 1
+eval "gh pr merge 1"
+bash -c 'gh pr merge 1'
+sh -c "gh pr view 1"
+zsh -c 'gh pr view 1'
+dash -c 'gh pr view 1'
+ksh -c 'gh pr view 1'
+RUNNERS
+expect DENY "git -c alias running gh"       "$GHGUARD" "$(gh_as junior-developer "git -c alias.x='!gh pr merge 1' x")"
+expect ALLOW "xargs with no gh word"        "$GHGUARD" "$(gh_as junior-developer 'echo hi | xargs echo')"
+expect ALLOW "env with no gh word"          "$GHGUARD" "$(gh_as junior-developer 'env FOO=1 ls')"
+
+echo "== gh-guard.sh: expansions (an argument or a command word that could be gh or an option)"
+expect DENY  "an expansion in a gh argument, quoted"   "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1 --json "$F"')"
+expect DENY  "a substitution in a gh argument"         "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1 $(echo -R)')"
+expect DENY  "a substitution as a --body"              "$GHGUARD" "$(gh_as junior-developer 'gh pr create --body "$(cat x)"')"
+expect DENY  "a double-quoted body with a dollar sign" "$GHGUARD" "$(gh_as junior-developer 'gh pr create --body "costs $5"')"
+expect_reason "dollar in a double-quoted body names the rule" "$GHGUARD" "$(gh_as junior-developer 'gh pr create --body "costs $5"')" "expansion"
+expect ALLOW "a single-quoted body with a dollar sign"  "$GHGUARD" "$(gh_as junior-developer 'gh pr create --body '"'"'costs $5'"'"'')"
+expect DENY  "an expansion command word in a command with gh" "$GHGUARD" "$(gh_as junior-developer '"$(which gh)" pr merge 1')"
+expect DENY  "a variable command word, gh assigned earlier"    "$GHGUARD" "$(gh_as junior-developer 'X=gh; $X pr merge 1')"
+expect ALLOW "an expansion command word with no gh in the text" "$GHGUARD" "$(gh_as junior-developer '"$HOME/bin/tool" --version')"
+expect ALLOW "a dollar sign in a command with no gh"           "$GHGUARD" "$(gh_as junior-developer 'echo "$HOME"')"
+
+echo "== gh-guard.sh: heredocs and ANSI-C quoting (refused only when they could hold gh)"
+expect DENY  "a heredoc piped into gh"                 "$GHGUARD" "$(gh_as junior-developer 'cat <<EOF | gh pr create -F -')"
+expect DENY  "a heredoc on a gh command"               "$GHGUARD" "$(gh_as junior-developer 'gh pr create -F - <<EOF')"
+expect ALLOW "a heredoc with no gh in the command"     "$GHGUARD" "$(gh_as junior-developer 'cat <<EOF > notes.txt')"
+expect ALLOW "a git commit read from a heredoc, no gh" "$GHGUARD" "$(gh_as junior-developer 'git commit -F - <<EOF')"
+expect DENY  "ANSI-C quoting with a backslash"         "$GHGUARD" "$(gh_as junior-developer "printf \$'a\\\\nb' ; ls")"
+expect ALLOW "ANSI-C quoting with no backslash or gh"  "$GHGUARD" "$(gh_as junior-developer "printf \$'ab' ; ls")"
+expect ALLOW "an unterminated quote with no gh"        "$GHGUARD" "$(gh_as junior-developer 'ls "unterminated')"
+
+echo "== gh-guard.sh: environment changes that could move gh"
+expect DENY  "GH_HOST prefix on gh"                    "$GHGUARD" "$(gh_as junior-developer 'GH_HOST=x gh pr view 1')"
+expect DENY  "GH_TOKEN prefix on gh"                   "$GHGUARD" "$(gh_as junior-developer 'GH_TOKEN=x gh pr view 1')"
+expect DENY  "PATH prefix on gh"                       "$GHGUARD" "$(gh_as junior-developer 'PATH=/x gh pr view 1')"
+expect DENY  "HOME prefix on gh"                       "$GHGUARD" "$(gh_as junior-developer 'HOME=/x gh pr view 1')"
+expect DENY  "export of GH_TOKEN before gh"            "$GHGUARD" "$(gh_as junior-developer 'export GH_TOKEN=x; gh pr view 1')"
+expect_reason "GH_HOST names the assignment rule"      "$GHGUARD" "$(gh_as junior-developer 'GH_HOST=x gh pr view 1')" "can change where gh goes"
+expect ALLOW "GH_TOKEN assigned, no gh"                "$GHGUARD" "$(gh_as junior-developer 'GH_TOKEN=x ls')"
+expect ALLOW "PATH extended, no gh"                    "$GHGUARD" "$(gh_as junior-developer 'PATH=/x:$PATH ls')"
+expect ALLOW "export of GH_TOKEN, no gh"               "$GHGUARD" "$(gh_as junior-developer 'export GH_TOKEN=x; ls')"
+
+echo "== gh-guard.sh: commands with no gh word (ALLOW)"
+for c in 'ls -la' 'echo hi' 'git status' 'rm -rf build' 'cat .github/workflows/ci.yml' 'npm test'; do
+  expect ALLOW "no gh word: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+done
+
+echo "== gh-guard.sh: bare gh, flags before the subcommand, and a subcommand that is not read"
+expect_reason "bare gh"                                "$GHGUARD" "$(bash_main 'gh')" "with no subcommand"
+expect_reason "gh --version before the subcommand"     "$GHGUARD" "$(bash_main 'gh --version pr view 1')" "is a global option the guard does not read"
+expect_reason "gh rs list is not read"                 "$GHGUARD" "$(bash_main 'gh rs list')" "is not on the gh read list"
+expect DENY   "gh issue close is not on the write list" "$GHGUARD" "$(gh_as junior-developer 'gh issue close 1')"
+expect ALLOW  "gh pr view with a comment after it"     "$GHGUARD" "$(gh_as junior-developer 'gh pr list # a comment')"
+
+echo "== gh-guard.sh: fail closed (gh only). The lib missing, empty, unreadable or broken"
+GHLIBT="$(mktemp -d)"
+: > "$GHLIBT/empty.awk"
+printf 'function gh_check(from, last) { if ( }\n' > "$GHLIBT/broken.awk"
+mkdir "$GHLIBT/unreadable.awk"
+RUN_GH_LIB="$GHLIBT/no-such-file.awk"
+expect_reason "lib missing: gh pr view"                "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1')" "missing or unreadable"
+expect_reason "lib missing: bare gh"                   "$GHGUARD" "$(bash_main 'gh')" "missing or unreadable"
+expect_reason "lib missing: gh by absolute path"       "$GHGUARD" "$(bash_main '/usr/bin/gh pr view 1')" "missing or unreadable"
+expect_reason "lib missing: gh in find -exec"          "$GHGUARD" "$(bash_main 'find . -name x -exec gh pr list \;')" "missing or unreadable"
+expect DENY   "lib missing: gh as an argument of echo (the raw text names gh)" "$GHGUARD" "$(bash_main 'echo gh pr view')"
+expect ALLOW  "lib missing: a command with no gh word passes"  "$GHGUARD" "$(bash_main 'ls -la')"
+expect ALLOW  "lib missing: rm is not gh-guard's business"     "$GHGUARD" "$(bash_main 'rm -rf build')"
+RUN_GH_LIB="$GHLIBT/empty.awk"
+expect_reason "lib empty: gh pr view"                  "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1')" "empty"
+RUN_GH_LIB="$GHLIBT/unreadable.awk"
+expect_reason "lib unreadable (a directory): gh pr view" "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1')" "could not be read"
+RUN_GH_LIB="$GHLIBT/broken.awk"
+expect_reason "lib fails to parse: gh pr view"         "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1')" "could not finish its check"
+expect ALLOW  "lib fails to parse: a command with no gh word passes" "$GHGUARD" "$(gh_as junior-developer 'ls -la')"
+RUN_GH_LIB=""
+expect ALLOW  "control: real lib again, gh pr view allowed" "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1')"
+rm -rf "$GHLIBT"
+
+echo "== gh-guard.sh: fail closed (gh only). Input that is not a JSON object"
+expect_raw DENY  "not JSON, and the raw text names gh"  "$GHGUARD" 'gh pr view 1'
+expect_raw ALLOW "not JSON, and no gh word"             "$GHGUARD" 'ls -la'
+expect_raw ALLOW "empty stdin"                          "$GHGUARD" ''
+expect_raw ALLOW "non-object JSON, no gh word"          "$GHGUARD" '[1,2]'
+expect_raw DENY  "non-object JSON, the raw text names gh" "$GHGUARD" '"gh pr merge 1"'
+
+echo "== gh-guard.sh: fail closed (gh only). jq or awk absent from PATH"
+GHNOJQ="$(mktemp -d)"
+tools_path "$GHNOJQ" sh cat awk tr grep dirname basename
+control "no-jq (gh-guard)" "$GHNOJQ" jq sh cat awk tr grep dirname
+RUN_PATH="$GHNOJQ"
+expect DENY  "no jq: gh pr view refused"               "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1')"
+expect ALLOW "no jq: a command with no gh word passes" "$GHGUARD" "$(gh_as junior-developer 'ls -la')"
+RUN_PATH=""
+GHNOAWK="$(mktemp -d)"
+tools_path "$GHNOAWK" sh cat jq tr grep dirname basename
+control "no-awk (gh-guard)" "$GHNOAWK" awk sh cat jq tr grep dirname
+RUN_PATH="$GHNOAWK"
+expect DENY  "no awk: gh pr view refused"              "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1')"
+expect ALLOW "no awk: a command with no gh word passes" "$GHGUARD" "$(gh_as junior-developer 'ls -la')"
+RUN_PATH=""
+rm -rf "$GHNOJQ" "$GHNOAWK"
 
 # ---------------------------------------------------------------------------------------
 echo "== qa-guard.sh"

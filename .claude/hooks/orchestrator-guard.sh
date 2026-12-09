@@ -111,7 +111,7 @@
 #                  `notes list` or `notes show`. -c, --config-env and --exec-path are refused,
 #                  and so are --output, -O and --open-files-in-pager.
 #       gh         the gh rules live in .claude/hooks/lib/gh-rules.awk, the one source shared with
-#                  gh-guard.sh (a later step). This guard loads that file in front of its program
+#                  gh-guard.sh (the subagents' guard). This guard loads that file in front of its program
 #                  and runs it with GH_TIER=read (the orchestrator's tier). The forms, in the read
 #                  tier:
 #                    pr view, diff, checks, list, status; run list, view (--log-failed and --log
@@ -150,7 +150,7 @@
 #                  Known limitations: the flag parsing is word-level and not gh's own parser;
 #                  "mutation" is matched as text, so a query that merely mentions the word is
 #                  over-refused; the merge names (mergePullRequest and the rest) are matched the
-#                  same way, anywhere in the command; gh's own config and aliases are not read; a `gh api` GET can still
+#                  same way, but only in the arguments of a `gh api graphql` call; gh's own config and aliases are not read; a `gh api` GET can still
 #                  read anything the token can read, including private repos and org data. Only the
 #                  -H values named above are checked; other headers are not read. --jq, -q and
 #                  --template programs are not read, so --jq '$ENV.GH_TOKEN' prints the token, which
@@ -385,7 +385,7 @@ esac
 # --- Bash: read the command text; allow only listed read-only commands. ---
 #
 # The gh rules are not in this file. They live in .claude/hooks/lib/gh-rules.awk, shared with the
-# gh-guard that a later step adds. The run joins the lib's text in front of AWK_MAIN (the program below)
+# gh-guard.sh, which also reads it. The run joins the lib's text in front of AWK_MAIN (the program below)
 # and passes -v GH_TIER=read. If the lib is missing, unreadable, empty or fails to parse, GH_STUB takes
 # the lib's place: it refuses every gh call and leaves other commands judged as before.
 # TRAILCREW_GH_RULES_LIB overrides the lib path. The test suite uses it; nothing else should set it.

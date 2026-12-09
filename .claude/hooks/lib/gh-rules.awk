@@ -1,8 +1,8 @@
 # gh-rules.awk
 #
 # The shared gh rules: the one place that says what `gh` may run, and at which tier. The
-# orchestrator guard reads it now (tier "read"). A later step of the github-access-tiers mission adds
-# gh-guard.sh for the subagents, which reads the same file (tier "write" for the developer agents).
+# orchestrator guard reads it (tier "read"), and gh-guard.sh reads it for the subagents (tier "read" or
+# "write", by caller). Neither guard carries a copy of a rule.
 #
 # How it is loaded. orchestrator-guard.sh puts this file's text in front of its own awk program and runs
 # the two as one program. So the functions here share one namespace with the guard's helpers: found(),
@@ -17,12 +17,14 @@
 #
 # Tiers.
 #   read   gh_read_form: the listed read forms, and gh api as GET or query-only graphql (see gh_api).
-#   write  everything read accepts, plus what gh_write_form accepts. gh_write_form is the hook point for
-#          the write subcommands. It accepts nothing yet, so the write tier behaves exactly as read until
-#          the write forms are added there.
+#   write  everything read accepts, plus gh_write_form: pr create, edit, comment, ready (with --undo);
+#          issue create, comment, edit; run rerun. A --body-file that names a secret-looking path is refused
+#          (gh_body_file), and --delete-last is refused. Nothing else is accepted in this tier.
 #
-# The Never list. gh_never, the merge text in gh_text_flags, and the merge endpoints in gh_merge_path are
-# refused in every tier. gh_check runs them before it asks any tier for a form, so no tier can reach them.
+# The Never list. gh_never, the merge names in gh_api (graphql arguments only) and the merge endpoints in
+# gh_merge_path are refused in every tier. gh_check runs them before it asks any tier for a form, so no tier
+# can reach them. Default-deny is the backstop: a subcommand in neither gh_read_form nor gh_write_form is
+# refused, so a Never word that the lists miss still cannot run.
 #
 # Portability. POSIX awk only: no gensub, no gawk-only functions, no -e. Runs under gawk, mawk and BSD awk.
 
@@ -32,7 +34,7 @@ function gh_web(from, last,   q, u) {
   for (q = from; q <= last; q++) {
     if (w[q] == "") continue
     u = unq(w[q])
-    if (u ~ /^--web/ || u ~ /^-[A-Za-z]*w/) found("`gh --web` (or -w) opens a browser; the orchestrator reads gh output in the terminal")
+    if (u ~ /^--web/ || u ~ /^-[A-Za-z]*w/) found("`gh --web` (or -w) opens a browser; gh output is read in the terminal")
   }
 }
 
@@ -73,30 +75,57 @@ function hdr_refused(v) {
   return (tolower(v) ~ /override|authorization|x-http/)
 }
 
-# gh_merge_path(p): true when a gh api endpoint names a merge: a /merges path segment, or /pulls/<n>/merge.
-# The path is lower-cased and a %2f is read as a slash first, so the case and the encoding do not hide it.
-# A leading slash is added so that a path with no leading slash matches the same way.
-function gh_merge_path(p,   s) {
-  s = "/" tolower(p)
-  gsub(/%2f/, "/", s)
-  return (s ~ /\/merges([\/?]|$)/ || s ~ /\/pulls\/[^\/]*\/merge([\/?]|$)/)
+# gh_pct(p): p with its %XX escapes decoded, in either hex case. The API decodes a path before it routes it, so
+# an encoded letter (%6d is m) or slash (%2f) must be read as what it stands for. Decoding repeats up to three
+# times, so a doubly encoded spelling such as %256d is read too.
+function gh_pct(p,   pass, out, i, c, h, hx, v) {
+  hx = "0123456789abcdef"
+  for (pass = 0; pass < 3 && index(p, "%") > 0; pass++) {
+    out = ""
+    i = 1
+    while (i <= length(p)) {
+      c = substr(p, i, 1)
+      if (c == "%" && i + 2 <= length(p)) {
+        h = tolower(substr(p, i + 1, 2))
+        if (h ~ /^[0-9a-f][0-9a-f]$/) {
+          v = (index(hx, substr(h, 1, 1)) - 1) * 16 + (index(hx, substr(h, 2, 1)) - 1)
+          out = out sprintf("%c", v)
+          i += 3
+          continue
+        }
+      }
+      out = out c
+      i++
+    }
+    if (out == p) break
+    p = out
+  }
+  return p
 }
 
-# gh_text_flags(): sets MUTX and MERGX from the whole command, in any letter case, quoted or not.
-# MUTX: the word mutation; it blocks gh api graphql, the one place where query text could change the server.
-# MERGX: mergePullRequest, enablePullRequestAutoMerge or mergeBranch; these name the merge mutations, so the
-# text is refused in every tier even when it is not in a mutation. Called once per gh_check.
+# gh_merge_path(p): true when a gh api endpoint names a merge: a /merges path segment, or /pulls/<n>/merge.
+# The path is decoded (gh_pct), lower-cased, has repeated slashes collapsed and /./ segments removed, so the
+# encoding, the case and the spelling of the slashes do not hide it. A leading slash is added so that a path
+# with no leading slash matches the same way. A query or fragment (? or #) ends the path segment.
+function gh_merge_path(p,   s) {
+  s = "/" tolower(gh_pct(p))
+  gsub(/\/+/, "/", s)
+  gsub(/\/\.\//, "/", s)
+  return (s ~ /\/merges([\/?#]|$)/ || s ~ /\/pulls\/[^\/]*\/merge([\/?#]|$)/)
+}
+
+# gh_text_flags(): sets MUTX from the whole command, in any letter case, quoted or not. MUTX is the word
+# mutation; it blocks gh api graphql, the one place where query text could change the server. Called once
+# per gh_check. The merge names are not read here: gh_api reads them from the arguments of its own graphql
+# call (see there), so a merge name in some other part of the command, such as a PR body, does not refuse it.
 function gh_text_flags(   k, s) {
   MUTX = 0
-  MERGX = 0
   for (k = 1; k <= nq; k++) {
     s = tolower(QT[k])
     if (s ~ /mutation/) MUTX = 1
-    if (s ~ /mergepullrequest|enablepullrequestautomerge|mergebranch/) MERGX = 1
   }
   s = tolower(unq(sk0))
   if (s ~ /mutation/) MUTX = 1
-  if (s ~ /mergepullrequest|enablepullrequestautomerge|mergebranch/) MERGX = 1
 }
 
 # gh_api(from, last): the arguments of `gh api`. A REST call is read-only only as GET, and it may carry
@@ -165,6 +194,14 @@ function gh_api(from, last,   m, u, nm, val, hasval, cl, k, c, rest, path, haspa
   if (path ~ /:\/\// || substr(path, 1, 2) == "//") found("`gh api` endpoint contains :// or starts with //; only a path under the API is read")
   if (gh_merge_path(path)) found("`gh api` path names a merge endpoint (/merges or /pulls/<n>/merge); merging stays with the operator in every tier")
   gql = (path == "graphql")
+  if (gql) {
+    # Merge names are read from this call's own arguments only: the query is in them, and nothing else is.
+    for (k = from; k <= last; k++) {
+      if (w[k] == "") continue
+      if (tolower(unq(w[k])) ~ /mergepullrequest|enablepullrequestautomerge|mergebranch/)
+        found("`gh api graphql` text names a merge mutation (mergePullRequest, enablePullRequestAutoMerge or mergeBranch); merging stays with the operator in every tier")
+    }
+  }
   if (hasmeth) {
     mu = toupper(meth)
     if (mu != "GET" && (!gql || mu != "POST")) found("`gh api -X " meth "` can change the server; the orchestrator reads with GET (graphql may also POST)")
@@ -224,16 +261,32 @@ function gh_never(from, last, top, sec,   q, u, val) {
     # Assigning an issue or PR to Copilot is refused whatever the subcommand, so a later write form inherits it.
     for (q = from + 1; q <= last; q++) {
       if (w[q] == "") continue
-      u = unq(w[q])
-      if (u ~ /^--(add-)?assignees?(=|$)/) {
-        val = ""
-        if (index(u, "=") > 0) val = substr(u, index(u, "=") + 1)
-        else if (q + 1 <= last) val = unq(w[q + 1])
-        if (tolower(val) ~ /copilot/)
-          found("assigning an issue or PR to Copilot is refused in every tier: that stays with the operator")
-      }
+      if (gh_assign_copilot(q, last))
+        found("assigning an issue or PR to Copilot is refused in every tier: that stays with the operator")
     }
   }
+}
+
+# gh_assign_copilot(q, last): true when word q is an assignee flag whose value names Copilot. The long flags are
+# --assignee, --assignees, --add-assignee and --add-assignees, in any letter case of the flag name; the value
+# follows = or is the next word. The short flag -a is read as -a VALUE, -a=VALUE or -aVALUE, and inside a cluster
+# such as -ta. The value is matched in any letter case, so Copilot, @copilot and copilot-swe-agent all count, and
+# so does a comma list that names one of them.
+function gh_assign_copilot(q, last,   u, val, k, rest) {
+  u = unq(w[q])
+  if (u ~ /^--/) {
+    if (tolower(u) !~ /^--(add-)?assignees?(=|$)/) return 0
+    val = ""
+    if (index(u, "=") > 0) val = substr(u, index(u, "=") + 1)
+    else if (q + 1 <= last) val = unq(w[q + 1])
+  } else if (u ~ /^-[A-Za-z]*a/) {
+    k = index(u, "a")
+    rest = substr(u, k + 1)
+    if (substr(rest, 1, 1) == "=") rest = substr(rest, 2)
+    if (rest == "" && q + 1 <= last) rest = unq(w[q + 1])
+    val = rest
+  } else return 0
+  return (tolower(val) ~ /copilot/)
 }
 
 # gh_read_form(top, sec): true when top and sec are a read form of the read tier. See the header.
@@ -252,18 +305,64 @@ function gh_read_form(top, sec,   ok) {
   return ok
 }
 
-# gh_write_form(top, sec, from, last): the write tier's forms. This is the hook point. The write subcommands
-# (pr create, edit, comment, ready; issue create, comment, edit; run rerun) are accepted here by the write
-# step of the mission. Until then it accepts nothing, so the write tier equals the read tier.
-# Returns 1 when the form is accepted, 0 when it is not.
-function gh_write_form(top, sec, from, last) {
+# gh_secret_path(p): true when path p looks like a secret file, so that a --body-file cannot send it to GitHub:
+# .env, .env.<anything>, any path that ends in /.env or holds /.env. in it, and *.pem and *.key. Any letter case.
+function gh_secret_path(p,   s, b) {
+  s = tolower(p)
+  b = s
+  sub(/.*\//, "", b)
+  if (b == ".env" || b ~ /^\.env\./ || b ~ /\.(pem|key)$/) return 1
+  if (s ~ /\/\.env\./) return 1
   return 0
+}
+
+# gh_body_file(from, last): refuses a --body-file (or -F) whose value is a secret-looking path (gh_secret_path).
+# The value is read in every spelling: --body-file VALUE, --body-file=VALUE, -F VALUE, -FVALUE, -F=VALUE, and a
+# short cluster holding F. The value - (stdin) is not a file and is allowed. Only the file's name is judged here;
+# a file that is a link to a secret under an ordinary name is not seen.
+function gh_body_file(from, last,   m, u, v, hit, rest) {
+  for (m = from; m <= last; m++) {
+    if (w[m] == "") continue
+    u = unq(w[m])
+    v = ""; hit = 0
+    if (u == "--body-file" || u == "-F") { hit = 1; if (m + 1 <= last) v = unq(w[m + 1]) }
+    else if (u ~ /^--body-file=/) { hit = 1; v = substr(u, 13) }
+    else if (u ~ /^-[A-Za-z]*F/ && u !~ /^--/) {
+      hit = 1
+      rest = substr(u, index(u, "F") + 1)
+      if (substr(rest, 1, 1) == "=") rest = substr(rest, 2)
+      if (rest == "" && m + 1 <= last) rest = unq(w[m + 1])
+      v = rest
+    }
+    if (hit && gh_secret_path(v))
+      found("`gh` --body-file names a secret-looking path (.env, .env.*, *.pem or *.key); a secret file is not sent to GitHub")
+  }
+}
+
+# gh_write_form(top, sec, from, last): the write tier's forms, and returns 1 when the form is accepted, 0 when it
+# is not. The forms: pr create, edit, comment, ready (with --undo); issue create, comment, edit; run rerun. Any
+# other form returns 0, so the write tier reaches nothing else. A body read from a file is checked by gh_body_file.
+# --delete-last deletes the last comment, which is a deletion this tier is not given, so it is refused.
+function gh_write_form(top, sec, from, last,   ok, m, u) {
+  ok = 0
+  if (top == "pr") ok = (sec ~ /^(create|edit|comment|ready)$/)
+  else if (top == "issue") ok = (sec ~ /^(create|comment|edit)$/)
+  else if (top == "run") ok = (sec == "rerun")
+  if (!ok) return 0
+  gh_body_file(from, last)
+  for (m = from; m <= last; m++) {
+    if (w[m] == "") continue
+    u = unq(w[m])
+    if (u == "--delete-last")
+      found("`gh " top " " sec " --delete-last` deletes the last comment; deletion is refused in the write tier")
+  }
+  return 1
 }
 
 # gh_check(from, last): the arguments of gh. Global -R or --repo, with a value of at most one /, is a
 # read target and is allowed. Then the Never list is checked, then the tier's forms. Every other word is
 # refused, and so is any unknown subcommand, because aliases and extensions can run anything. See the header.
-function gh_check(from, last,   m, u, top, sec, ok, q) {
+function gh_check(from, last,   m, u, top, sec, ok, q, s) {
   if (GH_TIER != "read" && GH_TIER != "write") found("the guard was given an unknown gh tier, so gh is refused")
   for (m = from; m <= last; m++) if (gh_escaped(m)) found("`gh` word with a backslash escape; the orchestrator reads gh commands with no escapes")
   gh_repo(from, last)
@@ -278,12 +377,23 @@ function gh_check(from, last,   m, u, top, sec, ok, q) {
   }
   if (m > last) found("`gh` with no subcommand; the orchestrator runs only the listed read forms")
   top = unq(w[m])
-  sec = (m + 1 <= last) ? unq(w[m + 1]) : ""
   gh_web(m, last)
   gh_text_flags()
-  if (MERGX) found("`gh` text names a merge mutation (mergePullRequest, enablePullRequestAutoMerge or mergeBranch); merging stays with the operator in every tier")
-  gh_never(m, last, top, sec)
   if (top == "api") { gh_api(m + 1, last); return }
+  # The subcommand is the first word after the top word that is not -R or --repo or the value of either, so
+  # `gh pr -R o/r merge 1` reads merge. The only flag gh reads before the subcommand is -R or --repo, so any
+  # other flag in that place is refused. Default-deny is the backstop: an unread sec fails the lists below.
+  s = m + 1
+  while (s <= last) {
+    if (w[s] == "") { s++; continue }
+    u = unq(w[s])
+    if (u == "-R" || u == "--repo") { s += 2; continue }
+    if (u ~ /^--repo=/ || u ~ /^-R./) { s++; continue }
+    break
+  }
+  sec = (s <= last) ? unq(w[s]) : ""
+  if (sec ~ /^-/) found("`gh " top "` has a flag before its subcommand; only -R or --repo may sit there")
+  gh_never(m, last, top, sec)
   ok = gh_read_form(top, sec)
   if (!ok && GH_TIER == "write") ok = gh_write_form(top, sec, m, last)
   # pr checks --watch and -i/--interval poll until the checks finish, so the command may not return.
