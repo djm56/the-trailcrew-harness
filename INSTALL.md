@@ -65,7 +65,7 @@ The QA verifier needs at least one browser MCP server, registered under one of t
 | `chrome-devtools` | Yes, with `--headless --isolated` | Optional. Adds performance, console and network detail. |
 | `claude-in-chrome` | No. It drives your real Chrome through the extension. | Interactive only, and only when the operator names it for a run (a target behind a login). |
 
-`.mcp.json` is already committed and registers `playwright` as `@playwright/mcp@latest` with `--headless --isolated`. The playwright entry also sets `--output-dir .claude/qa/.playwright-mcp`, so the server's automatic snapshots and logs land in a folder that is git-ignored. A project with its own `.mcp.json` should add that flag or keep the `.gitignore` entry. The command that produces it, run from the harness root, is:
+`.mcp.json` is already committed and registers `playwright` as `@playwright/mcp@latest` with `--headless --isolated`. The playwright entry also sets `--output-dir .claude/qa/.playwright-mcp`, so the server's automatically named output files (page snapshots, console logs, screenshots taken without a file name, and the like) land in a folder that is git-ignored. The path is resolved against the directory the server starts in, so it points at the project's QA folder only when the server runs from the project root. A project with its own `.mcp.json` should add that flag and keep both `.gitignore` entries. The command that produces it, run from the harness root, is:
 
 ```bash
 claude mcp add --scope project playwright -- npx -y @playwright/mcp@latest --headless --isolated --output-dir .claude/qa/.playwright-mcp

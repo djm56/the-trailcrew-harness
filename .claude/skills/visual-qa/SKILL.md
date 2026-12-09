@@ -19,7 +19,7 @@ This is how the QA verifier does the work. Where it sits in a mission, passes an
    Anything missing → stop and report to the orchestrator.
 
 2. Capability check.
-3. Make the run folder `.claude/missions/<mission-folder>/qa/<run-id>/`, where `<run-id>` is `YYYYMMDD-HHMM-<label>` in UTC (for example `20261002-1530-initial` or `20261002-1610-reverify-1`). Outside a mission, the run folder is `.claude/qa/<run-id>/`. Every file you or a browser tool writes goes there, with an explicit path.
+3. Make the run folder `.claude/missions/<mission-folder>/qa/<run-id>/`, where `<run-id>` is `YYYYMMDD-HHMM-<label>` in UTC (for example `20261002-1530-initial` or `20261002-1610-reverify-1`). Outside a mission, the run folder is `.claude/qa/<run-id>/`. Every file you write, and every file a browser tool writes to a path you give it, goes there, with an explicit path. The exception is the Playwright server's automatically named output files (page snapshots, console logs, screenshots taken without a file name, and the like). The server writes those to `.claude/qa/.playwright-mcp/`, not the run folder. They are not evidence, they are not listed in the files-written line, and that is not a violation.
 4. Settle the page.
 5. Visual fidelity.
 6. Functional flow.
@@ -148,7 +148,7 @@ Before citing a saved file, confirm it landed in the run folder — some tools r
 
 ## How To Report
 
-1. The files-written line, as defined in `.claude/agents/qa-verifier.md`. It includes files a browser tool wrote.
+1. The files-written line, as defined in `.claude/agents/qa-verifier.md`. It includes files you and a browser tool wrote into the run folder, but not the Playwright server's automatically named output files.
 2. A setup line covering: browser server(s); mode (isolated automation browser, the operator's browser as named in the brief, or screenshot-only as authorised); environment; target URL; reference; pass label.
 3. The capability-to-tool map.
 4. Findings under grade headings, only grades that have findings, in the format defined in `.claude/agents/qa-verifier.md`.

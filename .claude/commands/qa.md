@@ -109,7 +109,7 @@ Rules for the brief:
 
 ## 6. After The QA Verifier Reports
 
-- Check its files-written line. Every path must be inside `.claude/missions/<mission-folder>/qa/<run-id>/` in a mission, or `.claude/qa/<run-id>/` for standalone QA.
+- Check its files-written line. Every path must be inside `.claude/missions/<mission-folder>/qa/<run-id>/` in a mission, or `.claude/qa/<run-id>/` for standalone QA. The Playwright server's automatically named output files, which sit under `.claude/qa/.playwright-mcp/`, are not listed there and are not a violation.
 - **PASS** — meets intent.
 - **DEFECT** — blocks.
   - In a mission, the fix follows orchestrator.md: a fix round under the rule Senior developer by escalation only in `.claude/agents/orchestrator.md#delegation-rules`, then `code-reviewer`, then a re-verify.
