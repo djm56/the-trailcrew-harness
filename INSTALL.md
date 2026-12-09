@@ -65,10 +65,10 @@ The QA verifier needs at least one browser MCP server, registered under one of t
 | `chrome-devtools` | Yes, with `--headless --isolated` | Optional. Adds performance, console and network detail. |
 | `claude-in-chrome` | No. It drives your real Chrome through the extension. | Interactive only, and only when the operator names it for a run (a target behind a login). |
 
-`.mcp.json` is already committed and registers `playwright` as `@playwright/mcp@latest` with `--headless --isolated`. The command that produces it, run from the harness root, is:
+`.mcp.json` is already committed and registers `playwright` as `@playwright/mcp@latest` with `--headless --isolated`. The playwright entry also sets `--output-dir .claude/qa/.playwright-mcp`, so the server's automatic snapshots and logs land in a folder that is git-ignored. A project with its own `.mcp.json` should add that flag or keep the `.gitignore` entry. The command that produces it, run from the harness root, is:
 
 ```bash
-claude mcp add --scope project playwright -- npx -y @playwright/mcp@latest --headless --isolated
+claude mcp add --scope project playwright -- npx -y @playwright/mcp@latest --headless --isolated --output-dir .claude/qa/.playwright-mcp
 ```
 
 Caution on `@latest`: `npx` fetches the newest release on every run, so an unattended run can pick up a version nobody has tested. Pinning an exact tested version (`@playwright/mcp@<version>`, in `.mcp.json`) is recommended for unattended runs. The operator has not yet chosen a version.

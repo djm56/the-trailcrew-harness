@@ -75,6 +75,8 @@ It does not see clicks, form submits, scripts that set `location`, server redire
 - Never `fetch` or open a cross-origin URL from a page script.
 - If you have reason to think the guard isn't running — the brief told you to expect a denial and none came, say — put that at the top of your report.
 
+The Playwright server writes its own page snapshots and console logs to `.claude/qa/.playwright-mcp/`, without any path in your calls. These files are not QA evidence, the guard does not see them, and `.gitignore` keeps them out of git. Evidence still goes in the QA run folder.
+
 ## Safety — Write Operations
 
 Form submits, authentication, uploads, and anything that changes state happen only against the non-production target the brief names.
