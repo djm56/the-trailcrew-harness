@@ -23,6 +23,8 @@
       "Bash(git push -u origin task/:*)", "Bash(git push origin task/:*)",
       "Bash(git fetch:*)",
       "Bash(gh pr create:*)", "Bash(gh pr view:*)", "Bash(gh pr checks:*)",
+      "Bash(gh pr diff:*)", "Bash(gh pr list:*)", "Bash(gh pr status:*)",
+      "Bash(gh run list:*)", "Bash(gh run view:*)", "Bash(gh search prs:*)",
 
       "Bash(curl -sI:*)", "Bash(curl -I:*)",
 

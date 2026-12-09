@@ -48,7 +48,8 @@
 #     instead. Leading VAR=value words and the keywords then/do/else/if/elif/while/until/!
 #     are skipped to reach the command word; `command -v` and `command -V` are skipped as a
 #     whole; for/select/case/done/fi/esac segments name no command. An assignment to PATH,
-#     IFS, ENV, BASH_ENV, SHELLOPTS, PS4, PROMPT_COMMAND, LD_*, DYLD_* or GIT_* is refused.
+#     IFS, ENV, BASH_ENV, SHELLOPTS, PS4, PROMPT_COMMAND, LD_*, DYLD_*, GIT_*, GH_* or GITHUB_*
+#     (the prefix, then one or more capitals or underscores) is refused.
 #   - Output redirects are refused, except to /dev/null, /dev/stderr, /dev/stdout and /dev/tty
 #     and fd copies (2>&1, >&2, >&-). An exception holds only when it ends at a word boundary
 #     (end of text, whitespace, ; & | or a parenthesis): >&2x, >&2.md and >/dev/nullx are file
@@ -98,8 +99,8 @@
 #                  --connect-timeout with a plain number (--max-time=N too); -X or --request
 #                  with GET or HEAD only; and http:// or https:// URLs. Everything else is
 #                  refused, so -o -O -c -D -K -w -d -T and every long write option are out
-#                  without being named. The guard cannot tell whether a GET changes a server,
-#                  and it does not read a .curlrc.
+#                  without being named. The guard cannot tell whether a GET changes a server, it does
+#                  not read a .curlrc, and it does not read the value of a curl -H or --header.
 #       git        only the subcommands in GITREAD, plus these listing forms: exactly `git
 #                  remote` or `git remote -v` with nothing after, `branch` with no write option
 #                  and no operand except the value of --list, -l, --contains, --merged,
@@ -109,9 +110,36 @@
 #                  `stash list|show`, `worktree list`, `reflog` or `reflog show`, and `notes`,
 #                  `notes list` or `notes show`. -c, --config-env and --exec-path are refused,
 #                  and so are --output, -O and --open-files-in-pager.
+#       gh         read forms only: pr view, pr diff, pr checks, pr list, pr status; run list and
+#                  run view (--log-failed and --log included); search prs; api <path> as GET, with
+#                  no -f, -F, --field, --raw-field or --input; api graphql with query=... text and
+#                  plain name=value variables (no @ file value), POST or GET, and no "mutation" in
+#                  any letter case anywhere in the command. A global -R or --repo with a value (at
+#                  most one /; see Refused outright) is allowed. --web and -w are refused, and so is
+#                  any -w cluster (run list -w, which names --workflow, is refused too). pr checks
+#                  refuses --watch and -i/--interval.
+#                  Every other subcommand and every unknown word is refused, because aliases and
+#                  extensions can run anything. The GH_* and GITHUB_* variables are refused as
+#                  assignments (see above).
+#                  Refused outright: any gh word carrying a backslash escape, unquoted or inside
+#                  double quotes; an api endpoint containing :// or starting with //; a -R or --repo
+#                  value with more than one /, in every spelling and before or after the subcommand;
+#                  -H or --header values containing override, authorization or x-http in any letter
+#                  case; and a second word after the api endpoint.
+#                  Known limitations: the flag parsing is word-level and not gh's own parser;
+#                  "mutation" is matched as text, so a query that merely mentions the word is
+#                  over-refused; gh's own config and aliases are not read; a `gh api` GET can still
+#                  read anything the token can read, including private repos and org data. Only the
+#                  -H values named above are checked; other headers are not read. --jq, -q and
+#                  --template programs are not read, so --jq '$ENV.GH_TOKEN' prints the token, which
+#                  is no new capability because echo can already. --cache writes into gh's own cache
+#                  directory. --paginate can run long. The -w cluster check over-refuses any
+#                  short-option cluster holding a w. gh api is unreachable in its plain spelling
+#                  because settings.json denies Bash(gh api:*). That deny is a prefix match, so the
+#                  spelling gh -R o/r api ... misses it and reaches the operator's permission prompt.
 #       sh, bash, zsh, dash, ksh   only with -n among the leading options (a syntax check);
 #                  -c in any cluster and any +option are refused.
-#     For sed, gsed, sort, tree, curl, git, uniq, date, file, rg, the awk family and the shells,
+#     For sed, gsed, sort, tree, curl, git, gh, uniq, date, file, rg, the awk family and the shells,
 #     any argument word that holds an expansion ($, a backtick or $( ), quoted or not, is
 #     refused because it could be an option the guard cannot read: sort "$X" out and
 #     sh -n "$f" are refused. Write such an argument out literally, or delegate. For find, any
@@ -553,6 +581,170 @@ function git_check(from, last,   m, u, q, sub_, ok) {
   if (!ok) found("`git " sub_ "` changes the repository; the orchestrator only reads it (status, log, diff, show, blame)")
 }
 
+# gh_web(from, last): --web opens a browser, and -w is its short form. Any short cluster holding w is
+# refused too, because -w also names --workflow in some gh commands; over-refusal is the design here.
+function gh_web(from, last,   q, u) {
+  for (q = from; q <= last; q++) {
+    if (w[q] == "") continue
+    u = unq(w[q])
+    if (u ~ /^--web/ || u ~ /^-[A-Za-z]*w/) found("`gh --web` (or -w) opens a browser; the orchestrator reads gh output in the terminal")
+  }
+}
+
+# gh_escaped(i): true when gh word i carries a backslash escape, unquoted or inside double quotes. An
+# unquoted escape is left in the skeleton as \~ (or a bare \ for an escaped ;). Double-quoted text keeps
+# its backslashes in QT, so a backslash there marks the word too. Single quotes take no escape.
+function gh_escaped(i,   s, p, q, idx) {
+  if (w[i] ~ /\\/) return 1
+  s = w[i]
+  while ((p = index(s, "\001")) > 0) {
+    q = index(s, "\002")
+    idx = substr(s, p + 1, q - p - 1)
+    if (QD[idx] && QT[idx] ~ /\\/) return 1
+    s = substr(s, q + 1)
+  }
+  return 0
+}
+
+# gh_repo(from, last): every -R or --repo value, in any spelling and before or after the subcommand,
+# must hold at most one /. A value with more is host-qualified (host/owner/repo), which is not read.
+function gh_repo(from, last,   m, u, v, n, hit) {
+  for (m = from; m <= last; m++) {
+    if (w[m] == "") continue
+    u = unq(w[m])
+    v = ""; hit = 0
+    if (u == "-R" || u == "--repo") { hit = 1; if (m + 1 <= last) v = unq(w[m + 1]) }
+    else if (u ~ /^--repo=/) { hit = 1; v = substr(u, 8) }
+    else if (u ~ /^-R./) { hit = 1; v = substr(u, 3) }
+    if (!hit) continue
+    n = gsub(/\//, "/", v)
+    if (n > 1) found("`gh` -R or --repo value has more than one /; a host-qualified repository is not read")
+  }
+}
+
+# hdr_refused(v): true when a -H or --header value names a header the guard refuses: override,
+# authorization or x-http, in any letter case. Other headers are not read.
+function hdr_refused(v) {
+  return (tolower(v) ~ /override|authorization|x-http/)
+}
+
+# gh_api(from, last): the arguments of `gh api`. A REST call is read-only only as GET, and it may carry
+# no field and no --input, since those make it a request body. A graphql call may POST, but only with
+# query=... text and plain name=value variables, never a file (a value starting with @), never --input,
+# and never the word mutation. Option values are read as the shell passes them, quotes removed.
+# The shorthand value flags are -X -F -f -H -q -t -p, and the long ones take the same values.
+# GAF holds the -f, -F, --field and --raw-field values, in order.
+function gh_api(from, last,   m, u, nm, val, hasval, cl, k, c, rest, path, haspath, meth, hasmeth, nin, nf, fv, fval, gql, mu, i, endopts) {
+  path = ""; haspath = 0; meth = ""; hasmeth = 0; nin = 0; nf = 0; endopts = 0
+  split("", GAF)
+  m = from
+  while (m <= last) {
+    if (w[m] == "") { m++; continue }
+    u = unq(w[m])
+    if (!endopts && u == "--") { endopts = 1; m++; continue }
+    if (endopts || u == "-" || u !~ /^-/) {
+      # gh api takes one endpoint. After --, a flag-shaped word is positional, so it is refused here too.
+      if (haspath) found("`gh api` takes one endpoint; a second word is refused")
+      path = u; haspath = 1
+      m++; continue
+    }
+    if (u ~ /^--/) {
+      nm = substr(u, 3); hasval = 0; val = ""
+      if (index(nm, "=") > 0) { val = substr(nm, index(nm, "=") + 1); nm = substr(nm, 1, index(nm, "=") - 1); hasval = 1 }
+      if (nm == "method" || nm == "field" || nm == "raw-field" || nm == "header" || nm == "jq" || nm == "template" || nm == "preview" || nm == "cache") {
+        if (!hasval) {
+          if (m + 1 > last) found("`gh api " u "` has no value")
+          val = unq(w[m + 1]); m++
+        }
+        if (nm == "header" && hdr_refused(val)) found("`gh api` sets a -H or --header value the guard refuses (override, authorization or x-http)")
+        if (nm == "method") { hasmeth = 1; meth = val }
+        else if (nm == "field" || nm == "raw-field") { nf++; GAF[nf] = val }
+      }
+      else if (nm == "input") {
+        # --input takes a file name, which is read as its value, so the name is not a second word.
+        nin = 1
+        if (!hasval) { if (m + 1 > last) found("`gh api " u "` has no value"); m++ }
+      }
+      else if (!(nm == "include" || nm == "paginate" || nm == "slurp" || nm == "silent" || nm == "verbose"))
+        found("`gh api " u "` is an option the guard does not read")
+      m++; continue
+    }
+    cl = substr(u, 2)
+    for (k = 1; k <= length(cl); k++) {
+      c = substr(cl, k, 1)
+      if (c == "X" || c == "F" || c == "f" || c == "H" || c == "q" || c == "t" || c == "p") {
+        rest = substr(cl, k + 1)
+        if (substr(rest, 1, 1) == "=") rest = substr(rest, 2)
+        if (rest == "") {
+          if (m + 1 > last) found("`gh api -" c "` has no value")
+          rest = unq(w[m + 1]); m++
+        }
+        if (c == "X") { hasmeth = 1; meth = rest }
+        else if (c == "F" || c == "f") { nf++; GAF[nf] = rest }
+        else if (c == "H" && hdr_refused(rest)) found("`gh api` sets a -H or --header value the guard refuses (override, authorization or x-http)")
+        break
+      }
+      if (c == "i" || c == "h") continue
+      found("`gh api " u "` has an option the guard does not read")
+    }
+    m++
+  }
+  if (!haspath) found("`gh api` has no endpoint")
+  if (path ~ /:\/\// || substr(path, 1, 2) == "//") found("`gh api` endpoint contains :// or starts with //; only a path under the API is read")
+  gql = (path == "graphql")
+  if (hasmeth) {
+    mu = toupper(meth)
+    if (mu != "GET" && (!gql || mu != "POST")) found("`gh api -X " meth "` can change the server; the orchestrator reads with GET (graphql may also POST)")
+  }
+  if (!gql) {
+    if (nf > 0 || nin) found("`gh api` with -f, -F, --field, --raw-field or --input sends a request body, which is a write; the orchestrator reads with GET only")
+    return
+  }
+  if (nin) found("`gh api graphql --input` reads the request from a file")
+  for (i = 1; i <= nf; i++) {
+    fv = GAF[i]
+    if (fv !~ /^[A-Za-z_][A-Za-z0-9_]*=/) found("`gh api graphql` field `" fv "` is not query=... or a plain name=value")
+    fval = substr(fv, index(fv, "=") + 1)
+    if (substr(fval, 1, 1) == "@") found("`gh api graphql` field value starts with @, which reads a file")
+  }
+  if (MUTX) found("`gh api graphql` with the word mutation in the command; the orchestrator reads only")
+}
+
+# gh_check(from, last): the arguments of gh. Global -R or --repo, with a value of at most one /, is a
+# read target and is allowed. Then the subcommand must be one of the listed read forms. Every other word
+# is refused, and so is any unknown subcommand, because aliases and extensions can run anything. See the header.
+function gh_check(from, last,   m, u, top, sec, ok, q) {
+  for (m = from; m <= last; m++) if (gh_escaped(m)) found("`gh` word with a backslash escape; the orchestrator reads gh commands with no escapes")
+  gh_repo(from, last)
+  m = from
+  while (m <= last) {
+    if (w[m] == "") { m++; continue }
+    u = unq(w[m])
+    if (u == "-R" || u == "--repo") { m += 2; continue }
+    if (u ~ /^--repo=/ || u ~ /^-R./) { m++; continue }
+    if (u ~ /^-/) found("`gh " u "` is a global option the guard does not read")
+    break
+  }
+  if (m > last) found("`gh` with no subcommand; the orchestrator runs only the listed read forms")
+  top = unq(w[m])
+  sec = (m + 1 <= last) ? unq(w[m + 1]) : ""
+  gh_web(m, last)
+  if (top == "api") { gh_api(m + 1, last); return }
+  ok = 0
+  if (top == "pr") ok = (sec ~ /^(view|diff|checks|list|status)$/)
+  if (top == "run") ok = (sec ~ /^(list|view)$/)
+  if (top == "search") ok = (sec == "prs")
+  # pr checks --watch and -i/--interval poll until the checks finish, so the command may not return.
+  if (top == "pr" && sec == "checks") {
+    for (q = m + 1; q <= last; q++) {
+      if (w[q] == "") continue
+      u = unq(w[q])
+      if (u ~ /^--watch/ || u ~ /^--interval/ || u ~ /^-i/) found("`gh pr checks` with --watch or -i/--interval polls until the checks finish; the orchestrator reads them once")
+    }
+  }
+  if (!ok) found("`gh " top " " sec "` is not on the orchestrator read-only list (pr view, diff, checks, list, status; run list, view; search prs; api)")
+}
+
 # find_check(from, last): the arguments of find. See the header for the rules.
 function find_check(from, last,   m, q, t, u, uu, x, pathsec) {
   pathsec = 1
@@ -599,6 +791,7 @@ function check_reader(v, from, last,   m, u, np, ok) {
   if (v == "find") { find_check(from, last); return }
   if (v == "sed" || v == "gsed") { sed_check(from, last); return }
   if (v == "git") { git_check(from, last); return }
+  if (v == "gh") { gh_check(from, last); return }
   if (v in SHELLS) {
     ok = 0
     for (m = from; m <= last; m++) {
@@ -692,12 +885,12 @@ BEGIN {
   SYSPATH = "^(/usr/local/bin|/usr/bin|/bin|/usr/sbin|/sbin|/opt/homebrew/bin)/[A-Za-z][A-Za-z0-9_.+-]*$"
 
   # READ: the only commands the orchestrator may run. Everything else is refused.
-  split("ls cat head tail wc grep egrep fgrep rg find diff cmp stat file date pwd which type tree sort uniq cut jq awk gawk mawk nawk sed gsed echo printf test [ sh bash zsh dash ksh git unzip curl cd true false basename dirname realpath readlink du tr nl sleep uname whoami id", a, " ")
+  split("ls cat head tail wc grep egrep fgrep rg find diff cmp stat file date pwd which type tree sort uniq cut jq awk gawk mawk nawk sed gsed echo printf test [ sh bash zsh dash ksh git gh unzip curl cd true false basename dirname realpath readlink du tr nl sleep uname whoami id", a, " ")
   for (k in a) READ[a[k]] = 1
   # EXECOK: what find -exec may run. READ without find, cd and [.
   for (k in READ) if (k != "find" && k != "cd" && k != "[") EXECOK[k] = 1
   # CHECKED: readers whose unquoted expansion arguments are refused (they could be options).
-  split("sed gsed sort tree curl git uniq date file rg awk gawk mawk nawk sh bash zsh dash ksh", b, " ")
+  split("sed gsed sort tree curl git gh uniq date file rg awk gawk mawk nawk sh bash zsh dash ksh", b, " ")
   for (k in b) CHECKED[b[k]] = 1
   split("sh bash zsh dash ksh", d, " ")
   for (k in d) SHELLS[d[k]] = 1
@@ -766,6 +959,12 @@ BEGIN {
   if (st[0] != 0 || lvl > 0) found("an unterminated quote or substitution")
   sk0 = sk[0] "\n" bodies
 
+  # MUTX: the word mutation in any letter case, in quoted text or outside it, anywhere in the command.
+  # It blocks gh api graphql, the one place where query text could change the server.
+  MUTX = 0
+  for (k = 1; k <= nq; k++) if (tolower(QT[k]) ~ /mutation/) MUTX = 1
+  if (tolower(unq(sk0)) ~ /mutation/) MUTX = 1
+
   # --- redirects ---
   # Only fd copies (2>&1, >&2, >&-) and writes to /dev/null, /dev/stderr, /dev/stdout and
   # /dev/tty are removed, and only when the match ends at a word boundary.
@@ -792,7 +991,7 @@ BEGIN {
       if (w[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
         nm = w[j]
         sub(/=.*/, "", nm)
-        if (nm ~ /^(PATH|IFS|ENV|BASH_ENV|SHELLOPTS|PS4|PROMPT_COMMAND|LD_[A-Z_]+|DYLD_[A-Z_]+|GIT_[A-Z_]+)$/) found("an assignment to " nm " can change what runs")
+        if (nm ~ /^(PATH|IFS|ENV|BASH_ENV|SHELLOPTS|PS4|PROMPT_COMMAND|LD_[A-Z_]+|DYLD_[A-Z_]+|GIT_[A-Z_]+|GH_[A-Z_]+|GITHUB_[A-Z_]+)$/) found("an assignment to " nm " can change what runs")
         j++; continue
       }
       if (w[j] in KEYW) { j++; continue }
