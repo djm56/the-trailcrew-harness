@@ -4,3 +4,6 @@
 .claude/qa.conf
 .claude/missions/*
 !.claude/missions/.gitkeep
+# Playwright MCP server's automatic snapshots and logs: raw page content, never evidence
+.claude/qa/.playwright-mcp/
+.playwright-mcp/

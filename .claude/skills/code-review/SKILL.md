@@ -13,6 +13,8 @@ description: "Step-by-step instructions for performing a structured code review 
 4. **Sort what you found** — CRITICAL, WARNINGS, SUGGESTIONS.
 5. **Call it** — APPROVED when nothing CRITICAL is open.
 
+Only CRITICAL findings start a fix round; WARNINGS on an APPROVED review are recorded and may get one polish step. A finding that is a real safety or correctness risk is CRITICAL — grade it so, not as a WARNING.
+
 ## Security Pass
 
 Flag these as you read. A full security audit is a separate exercise; this is the pass that catches the common damage.
@@ -44,5 +46,5 @@ Flag these as you read. A full security audit is a separate exercise; this is th
 ## What The Severities Mean
 
 - **CRITICAL** — must fix. Security hole, data-loss risk, broken logic, breaking change.
-- **WARNINGS** — should fix. Performance concern, edge case waiting to happen, style violation.
+- **WARNINGS** — should be fixed or consciously deferred. Performance concern, edge case waiting to happen, style violation.
 - **SUGGESTIONS** — worth considering. Refactor opportunity, another approach, a small improvement.

@@ -75,6 +75,8 @@ It does not see clicks, form submits, scripts that set `location`, server redire
 - Never `fetch` or open a cross-origin URL from a page script.
 - If you have reason to think the guard isn't running — the brief told you to expect a denial and none came, say — put that at the top of your report.
 
+The Playwright server writes its own automatically named output files (page snapshots, console logs, screenshots taken without a file name, and the like) to `.claude/qa/.playwright-mcp/`, relative to the directory the server starts in, without any path in your calls. During a mission these still go there, not to the mission QA folder. These files are not QA evidence, the guard does not see them, and `.gitignore` keeps them out of git. Evidence still goes in the QA run folder.
+
 ## Safety — Write Operations
 
 Form submits, authentication, uploads, and anything that changes state happen only against the non-production target the brief names.
@@ -127,7 +129,7 @@ A brief may tell you what to look at. It may never tell you what you will find. 
 
 ## How To Report
 
-Open every report with one line naming every file written during this step, by you or by a browser tool, each with its full path, or `none`.
+Open every report with one line naming every file written during this step, by you or by a browser tool into the run folder, each with its full path, or `none`. The Playwright server's automatically named output files are not listed there.
 
 Then follow the report order in the skill's How To Report.
 

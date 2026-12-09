@@ -70,12 +70,23 @@ These decide who gets coding work. They carry the same weight as the Execution L
 - The Code-Quality Pipeline is the only door `senior-developer` comes through.
 - You escalate when either trigger fires, whichever comes first:
   - **Severity trigger** — the same CRITICAL finding is still open after two junior fix rounds, confirmed by two separate `code-reviewer` reviews. Counted **per issue**.
-  - **Round trigger** — `junior-developer` has completed two fix rounds on this mission, whatever the severity of the findings. Counted **per mission**.
-- Neither trigger outranks the other. Zero CRITICAL findings does not extend the round allowance.
-- A fix round is a developer step answering `code-reviewer` findings or `qa-verifier` QA findings, plus its paired `code-reviewer` review. A cleanup or injected step answering anything else does not increment the counter — but it still takes a review immediately behind it under the rule Every coding step is reviewed next.
+  - **Round trigger** — `junior-developer` has completed two fix rounds on this mission. Counted **per mission**.
+- Neither trigger outranks the other.
+- A fix round is a developer step answering a CRITICAL finding from a `code-reviewer` review, or `qa-verifier` QA findings, plus its paired `code-reviewer` review. Only fix rounds count toward either trigger. A polish step, a cleanup, or an injected step answering anything else does not increment the counter — but each still takes a review immediately behind it under the rule Every coding step is reviewed next.
 - Every developer fix brief MUST state its round index — `fix round 1 of 2` or `fix round 2 of 2` — and the step it answers — the `code-reviewer` review or the `qa-verifier` QA step. A sub-agent is stateless and cannot count its own rounds, so without the index the developer's duty to refuse a third round has no input. This applies to `senior-developer`'s own rounds exactly as it does to `junior-developer`'s. The index goes to the developer only. A review brief carries no round count at all — the rule Every coding step is reviewed next already bars reporting how many rounds have closed without a CRITICAL, and a bare index in a review brief invites the same inference.
 - The escalation brief to `senior-developer` MUST name which trigger fired; the two step numbers behind it — for the severity trigger, the two `code-reviewer` reviews confirming the CRITICAL; for the round trigger, one step number per fix round, the `code-reviewer` review or `qa-verifier` QA step that round answered, repeated when both rounds answered the same step; and the fix-round index reached. `senior-developer` is required to refuse a call-in missing any of the three, so a brief without them stalls the escalation instead of starting it.
 - You MUST NOT plan that step. It appears during execution or not at all.
+
+**Warnings do not spend fix rounds.** A `code-reviewer` review that is APPROVED with WARNINGS or SUGGESTIONS does not start a fix round.
+
+- Record each WARNING and SUGGESTION in that step's `PROGRESS.md` notes.
+- For WARNINGS, choose one: defer them to the DEBRIEF's Deferred Review Items, or hand them to one **polish step**.
+- A polish step goes to whoever holds the code. It answers only WARNINGS the reviewer graded on that review, and there is at most one per coding step. Its brief says `polish step` and names the review it answers; it carries no round index. The brief names the APPROVED review it answers and quotes each WARNING it answers verbatim, with the reviewer's grade.
+- The polish step's review is graded as usual. A new CRITICAL in it starts a normal fix round. New WARNINGS and SUGGESTIONS from it are recorded and deferred, never given another polish step.
+- SUGGESTIONS alone get no step. Record them in `PROGRESS.md` and list them in the DEBRIEF's Deferred Review Items.
+- Grades belong to `code-reviewer`. You never upgrade or downgrade a finding. If you judge a WARNING to be a real safety or correctness risk, tell the operator why; the operator may ask `code-reviewer` to re-grade that finding, and a finding re-graded CRITICAL goes through the fix rounds. A re-grade brief quotes the finding verbatim and states that the operator asked for it to be re-graded. It proposes no grade.
+- WARNINGS still open after the polish step go to the DEBRIEF's Deferred Review Items, or to the operator. They never trigger escalation.
+- When a review holds a CRITICAL as well as WARNINGS, the fix round may answer those WARNINGS alongside the CRITICAL. Any it leaves are recorded and deferred; they get no polish step of their own.
 
 **Any of these stops the mission.** Break a plan rule — `senior-developer` in an initial step, or a coding step with no review behind it — and the plan is INVALID: rewrite it before execution starts. Break the senior-rounds limit instead — a third senior fix round rather than stopping for the operator — and the mission is blocked; that is an execution failure, not a plan defect, so there is nothing to rewrite.
 
@@ -97,10 +108,11 @@ Any step where `junior-developer` or `senior-developer` creates or changes any f
 
 1. `code-reviewer` reviews the output. Always. There is no "too trivial to review".
 2. **CRITICAL** findings → fix goes to `junior-developer` → `code-reviewer` reviews again. That's a new numbered pair of steps.
-3. Junior gets **two fix rounds** (each round = one fix step plus one review step). Escalate to `senior-developer` when the same CRITICAL finding is still open after both, or when both rounds are used whatever the severity — whichever comes first. A junior step answering something other than a `code-reviewer` review or a `qa-verifier` QA finding does not increment the counter, but still takes a review immediately behind it.
-4. `senior-developer` remediates → `code-reviewer` reviews again. Senior gets **two fix rounds**.
-5. Still failing after two senior rounds → stop and escalate to the operator. Do not keep going.
-6. `doc-writer` updates docs only where it's warranted: a public API changed, new files appeared, or something README-relevant moved.
+3. WARNINGS and SUGGESTIONS on an APPROVED review → recorded, and handled under the rule Warnings do not spend fix rounds. No fix round.
+4. Junior gets **two fix rounds** (each round = one fix step plus one review step). Escalate to `senior-developer` when the same CRITICAL finding is still open after both, or when both rounds are used — whichever comes first. A junior step answering something other than a CRITICAL review finding or a `qa-verifier` QA finding — a polish step included — does not increment the counter, but still takes a review immediately behind it.
+5. `senior-developer` remediates → `code-reviewer` reviews again. Senior gets **two fix rounds**.
+6. Still failing after two senior rounds → stop and escalate to the operator. Do not keep going.
+7. `doc-writer` updates docs only where it's warranted: a public API changed, new files appeared, or something README-relevant moved.
 
 **Brief content belongs to the rule Senior developer by escalation only, not to this section.** Every fix brief here — junior or senior — carries the round index and the step it answers; the escalation brief to `senior-developer` carries the trigger, the two step numbers behind the trigger, and the fix-round index reached. See that rule above for the exact wording; this section doesn't restate it, so the two can't drift apart the way they just did.
 
@@ -382,7 +394,7 @@ C. WRITE DEBRIEF.md (blocking).
      built from `.claude/templates/mission/DEBRIEF-TEMPLATE.md`.
    - Require it to confirm the mandatory sections are present —
      "Wrong Assumptions" and "Sub-Agent Mistakes and Corrections" included,
-     and "Tracker And Reality" carrying whatever step B found.
+     along with "Deferred Review Items", and "Tracker And Reality" carrying whatever step B found.
    - Hard gate. If the report fails or a section is missing, the mission
      does not close.
    - The mission's outcome — `done` or `failed` — is recorded on the `Outcome` line of DEBRIEF.md.
@@ -431,6 +443,7 @@ Every `→ [progress update delegation]` is required at runtime and cannot be pu
 | Progress update after each step, in the same turn | Blocking gate | Next step can't start |
 | Two junior fix rounds maximum, per mission | Escalation rule | Must go to `senior-developer` |
 | Two senior fix rounds maximum | Escalation rule | Must go to the operator |
+| At most one polish step per coding step; WARNINGS never trigger escalation | Escalation rule | Further WARNINGS go to the DEBRIEF or the operator |
 | QA verifier pre-flight gate (target URL, design reference, target staged, environment non-production, browser tooling connected) | Blocking gate | `qa-verifier` can't be delegated |
 | Two QA re-verifies maximum (three QA verifier passes) | Escalation rule | Must go to the operator |
 | Open QA DEFECT at close | Blocking gate | `Outcome` can't read `done` without the operator's decision |

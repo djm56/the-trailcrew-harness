@@ -46,6 +46,7 @@ Must contain:
 - A recap of completed logical steps, drawn from `PROGRESS.md`.
 - A deliverables section with tight "what changed and why" lines.
 - **Tracker And Reality** — the trackers checked at the closing gate, any drift found, and how it was resolved. Drift is labelled with the three states from `.claude/agents/orchestrator.md` → Three Kinds Of Not Done: not done, done but untracked, never in plan.
+- **Deferred Review Items (Mandatory)** — every WARNING and SUGGESTION recorded but not fixed, with the review step that raised it and why it was deferred. `none` when there are none.
 - **Wrong Assumptions (Mandatory)** — at least one row.
 - **Sub-Agent Mistakes and Corrections (Mandatory)** — per agent, what was corrected and how it gets avoided next time.
 
