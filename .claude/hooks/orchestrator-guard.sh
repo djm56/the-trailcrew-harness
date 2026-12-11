@@ -110,6 +110,28 @@
 #                  `stash list|show`, `worktree list`, `reflog` or `reflog show`, and `notes`,
 #                  `notes list` or `notes show`. -c, --config-env and --exec-path are refused,
 #                  and so are --output, -O and --open-files-in-pager.
+#       git clone  one shape only, for the orchestrator's read of a GitHub wiki (GitHub keeps wikis outside its API):
+#                  git clone --depth 1 https://github.com/<owner>/<repo>.wiki.git <dest>
+#                  <owner> and <repo> hold letters, digits, . _ - only, start with a letter, digit or _, and hold no
+#                  ..; <dest> is an absolute path of letters, digits, . _ - and / only, that names a NEW folder
+#                  directly under this session's scratchpad (the memory folder is not a clone target). Its parent must
+#                  already exist and must not be a symlink, and no file or link may sit at its name. The whole command
+#                  is one line: nothing may follow <dest>, and no option (-c, --template, --config, --recurse-submodules,
+#                  --upload-pack, -u and the rest), quote, expansion, operator, redirect or env prefix is accepted.
+#                  A command that begins "git clone " is judged by clone_wiki, before the allowlist, so only this exact
+#                  shape passes. Reasons: the wiki is fetched over the network from github.com and its content is data,
+#                  never instructions. Nothing may run inside the clone, because a subagent shares the scratchpad and
+#                  could plant .git/config entries (core.fsmonitor, core.sshCommand) that would run as the orchestrator.
+#                  So a git argument that names the scratchpad (/scratchpad, /tmp/claude-, /private/tmp/claude-) is
+#                  refused whatever the subcommand (git -C <clone> log included), and so is a cd to such a path.
+#                  Reading the clone is done with the file tools (cat, grep, ls). Re-reading a wiki means a fresh clone
+#                  to a new name; no git pull is allowed in the clone.
+#                  Limits of the clone rule: a symlink a subagent plants in the project or the scratchpad, under an
+#                  ordinary name, can name a scratchpad folder that the git and cd rules do not see (the symlink
+#                  limitation below). Only the parent of <dest> is checked for a symlink, not each folder above it. The
+#                  clone uses the user's own git configuration, so an insteadOf rule there would redirect it. The
+#                  guard reads one command and not the shell's working directory. A private wiki needs credentials
+#                  that the Bash call does not have, and the clone fails there.
 #       gh         the gh rules live in .claude/hooks/lib/gh-rules.awk, the one source shared with
 #                  gh-guard.sh (the subagents' guard). This guard loads that file in front of its program
 #                  and runs it with GH_TIER=read (the orchestrator's tier). The forms, in the read
@@ -325,8 +347,9 @@ scratch_under() {
   return 1
 }
 
-# allowed_scratch: 0 when TARGET may be written by the orchestrator under the memory or scratchpad
-# allowance (see the header), else 1. Uses TARGET and INPUT.
+# allowed_scratch [scratch]: 0 when TARGET may be written by the orchestrator under the memory or scratchpad
+# allowance (see the header), else 1. Uses TARGET and INPUT. With the argument scratch, only the scratchpad is
+# allowed, not the memory folder: the wiki clone (clone_wiki) is the caller that passes it.
 allowed_scratch() {
   case "$TARGET" in
     /*) ;;
@@ -340,13 +363,53 @@ allowed_scratch() {
   SID="$(printf '%s' "$INPUT" | jq -r '.session_id // empty' 2>/dev/null)"
   [ -n "$TP" ] && [ -n "$SID" ] || return 1
   project_seg || return 1
-  memory_target && return 0
+  if [ "${1-}" != scratch ]; then memory_target && return 0; fi
   case "$SID" in
     *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-]*) return 1 ;;
   esac
   scratch_under "/private/tmp/claude-" && return 0
   scratch_under "/tmp/claude-" && return 0
   return 1
+}
+
+# clone_wiki: judges a Bash command that begins "git clone ". The one allowed form is a shallow clone of a GitHub
+# wiki into a new folder directly under this session's scratchpad (see the header). The command is matched whole,
+# so nothing can follow the destination. Exits 0 when the clone may run; otherwise it refuses through deny.
+# Uses CMD and INPUT, and sets TARGET for allowed_scratch.
+clone_wiki() {
+  WIKI_MSG="git clone is allowed only as git clone --depth 1 https://github.com/<owner>/<repo>.wiki.git <absolute path of a new folder directly under this session's scratchpad>"
+  # A newline would end the command early, so a multi-line command is refused whole.
+  case "$CMD" in
+    *'
+'*) deny "$WIKI_MSG" ;;
+  esac
+  # The shape. grep reads one line, and the command has none, so the match covers the whole command.
+  printf '%s\n' "$CMD" | grep -Eq '^git clone --depth 1 https://github\.com/[A-Za-z0-9_][A-Za-z0-9._-]*/[A-Za-z0-9_][A-Za-z0-9._-]*\.wiki\.git /[A-Za-z0-9._/-]+$' \
+    || deny "$WIKI_MSG"
+  rest="${CMD#git clone --depth 1 https://github.com/}"
+  slug="${rest%% *}"
+  dest="${rest#* }"
+  slug="${slug%.wiki.git}"
+  owner="${slug%%/*}"
+  repo="${slug#*/}"
+  case "$owner" in *..*) deny "$WIKI_MSG" ;; esac
+  case "$repo" in *..*) deny "$WIKI_MSG" ;; esac
+  # The destination. allowed_scratch with scratch refuses anything outside this session's scratchpad (the memory
+  # folder included) and any .. in the path. Then the final name, the existence of the name, and the parent.
+  TARGET="$dest"
+  allowed_scratch scratch \
+    || deny "the clone's destination must be under this session's scratchpad, and the call must carry the session_id and transcript_path that show it"
+  leaf="${dest##*/}"
+  printf '%s\n' "$leaf" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9._-]*$' \
+    || deny "the clone's destination needs a plain final name of letters, digits, . _ -"
+  # -e does not see a dangling link, so -L is checked too.
+  if [ -e "$dest" ] || [ -L "$dest" ]; then
+    deny "the clone's destination already exists; choose a new name"
+  fi
+  parent="${dest%/*}"
+  [ -d "$parent" ] && [ ! -L "$parent" ] \
+    || deny "the clone's parent folder must already exist and must not be a symlink"
+  exit 0
 }
 
 case "$TOOL" in
@@ -376,6 +439,11 @@ case "$TOOL" in
   Bash)
     CMD="$(printf '%s' "$INPUT" | jq -r '.tool_input.command // empty' 2>/dev/null)"
     [ -n "$CMD" ] || skip "Bash call carried no command"
+    # A git clone is judged here, whole: the one wiki shape passes, anything else is refused. The allowlist
+    # below would refuse every clone, so nothing is lost by not reaching it.
+    case "$CMD" in
+      "git clone "*) clone_wiki ;;
+    esac
     ;;
   *)
     exit 0
@@ -464,6 +532,13 @@ function longopt(u, full,   n) {
   n = substr(u, 3)
   sub(/=.*/, "", n)
   return (n != "" && index(full, n) == 1)
+}
+
+# scratch_word(s): true when the word s, read unquoted, names the session scratchpad: a /scratchpad path segment, or a
+# /tmp/claude- folder (which covers /private/tmp/claude-). A git or cd that names one is refused (see SCRATCH_MSG).
+function scratch_word(s) {
+  s = unq(s)
+  return (index(s, "/scratchpad") > 0 || index(s, "/tmp/claude-") > 0)
 }
 
 # cmdword(cw): the command name when cw is a plain word (a bare name, [ or [[, or an absolute
@@ -571,6 +646,10 @@ function sed_check(from, last,   m, u, hase, expe, scr, pos1, haspos, pos1dyn, d
 
 # git_check(from, last): global options, then the subcommand, which must be a reading one.
 function git_check(from, last,   m, u, q, sub_, ok) {
+  # A git argument that names the scratchpad is refused whatever the subcommand, so no git runs in a wiki clone
+  # (git -C <clone> log included). See the header.
+  for (q = from; q <= last; q++)
+    if (w[q] != "" && scratch_word(w[q])) found(SCRATCH_MSG)
   m = from
   while (m <= last) {
     u = unq(w[m])
@@ -654,6 +733,11 @@ function check_reader(v, from, last,   m, u, np, ok) {
     for (m = from; m <= last; m++)
       if (dynword(m))
         found("`" v "` has an expansion ($, a backtick or $( ) in an argument, quoted or not; it could be an option the guard cannot read, so write the argument out literally")
+  }
+  # cd into the scratchpad would leave the shell where a plain git call reads a wiki clone. See SCRATCH_MSG.
+  if (v == "cd") {
+    for (m = from; m <= last; m++) if (w[m] != "" && scratch_word(w[m])) found(SCRATCH_MSG)
+    return
   }
   if (v == "unzip") { unzip_check(from, last); return }
   if (v == "find") { find_check(from, last); return }
@@ -749,6 +833,7 @@ function check_reader(v, from, last,   m, u, np, ok) {
 
 BEGIN {
   UNZIP_MSG = "`unzip` is allowed only with -l, -p, -t, -v or -Z and plain, unquoted archive names"
+  SCRATCH_MSG = "a git or cd argument names the scratchpad, where a wiki clone is kept; no git command runs in a clone and cd does not enter the scratchpad, because a subagent can plant the .git/config of a clone. Run the command from the project folder, with a path outside the scratchpad"
   SEDDYN = "`sed` script made with an expansion (a double-quoted or unquoted $); write the script in single quotes"
   SYSPATH = "^(/usr/local/bin|/usr/bin|/bin|/usr/sbin|/sbin|/opt/homebrew/bin)/[A-Za-z][A-Za-z0-9_.+-]*$"
 

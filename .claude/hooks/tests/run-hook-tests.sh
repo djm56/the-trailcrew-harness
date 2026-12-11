@@ -844,6 +844,79 @@ RUN_PATH="$FAILAWK"
 expect ALLOW "awk exits non-zero: Bash rm -rf build (check incomplete, documented fail-open)" "$GUARD" "$(bash_main 'rm -rf build')"
 RUN_PATH=""
 
+# git clone of a GitHub wiki (clone_wiki in orchestrator-guard.sh). The one shape goes to a new folder directly under
+# the session's scratchpad. The guard checks the path text and the parent folder on disk, so the scratchpad here is real:
+# /tmp/claude-$$/-p-one/<S1>/scratchpad, with a symlinked parent and a symlinked name beside it. $$ is digits, which is
+# the uid shape the guard accepts. The folder tree is removed at the end of this section. Nothing is cloned: the hook
+# only reads the command.
+echo "== orchestrator-guard.sh: git clone of a wiki into the scratchpad (allowed and refused)"
+WSP="/tmp/claude-$$/-p-one/$S1/scratchpad"
+mkdir -p "$WSP/real" "$WSP/elsewhere" "$WSP/exists"
+ln -s "$WSP/real" "$WSP/linkp"
+ln -s "$WSP/elsewhere" "$WSP/linkdest"
+WIKI="https://github.com/o/r.wiki.git"
+# wclone <command>: a Bash call from the orchestrator (no agent_id) that carries this session's session_id and
+# transcript_path, so the scratchpad can be established.
+wclone() { jq -n -c --arg c "$1" --arg s "$S1" --arg tp "$TPJ" '{hook_event_name:"PreToolUse", tool_name:"Bash", tool_input:{command:$c}, session_id:$s, transcript_path:$tp}'; }
+
+expect ALLOW "wiki clone: the one shape into a new folder under the scratchpad" "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/clone1")"
+expect ALLOW "wiki clone: owner with dots and underscores, repo with dashes"    "$GUARD" "$(wclone "git clone --depth 1 https://github.com/my.org_x/repo-1.wiki.git $WSP/clone-2")"
+expect ALLOW "control: reading a file in the scratchpad with cat is still allowed" "$GUARD" "$(wclone "cat $WSP/real/x")"
+expect ALLOW "control: listing the scratchpad is still allowed"               "$GUARD" "$(wclone "ls $WSP")"
+
+# The same clone without the session fields cannot be placed in the scratchpad, so it is refused.
+expect DENY  "wiki clone with no session_id or transcript_path"  "$GUARD" "$(bash_main "git clone --depth 1 $WIKI $WSP/clone3")"
+expect_reason "wiki clone into the project, not the scratchpad" "$GUARD" "$(wclone "git clone --depth 1 $WIKI $PWD/wiki-clone")" "must be under this session's scratchpad"
+expect_reason "wiki clone into the memory folder (the scratchpad only)" "$GUARD" "$(wclone "git clone --depth 1 $WIKI $HOME/.claude/projects/-p-one/memory/wiki")" "must be under this session's scratchpad"
+expect_reason "wiki clone to a path outside the scratchpad" "$GUARD" "$(wclone "git clone --depth 1 $WIKI /p/wiki")" "must be under this session's scratchpad"
+expect DENY  "wiki clone with .. in the destination"             "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/../escape")"
+expect DENY  "wiki clone with a destination name starting with ." "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/.hidden")"
+expect_reason "wiki clone onto an existing folder" "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/exists")" "already exists"
+expect_reason "wiki clone onto a symlink (name is a link to elsewhere)" "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/linkdest")" "already exists"
+expect_reason "wiki clone whose parent is a symlink" "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/linkp/new")" "parent folder must already exist"
+expect_reason "wiki clone whose parent does not exist" "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/nodir/new")" "parent folder must already exist"
+
+# The URL: one host, one shape, no .. and no leading dot or dash in owner or repo.
+expect DENY  "wiki clone of a non-wiki repository (.git, not .wiki.git)" "$GUARD" "$(wclone "git clone --depth 1 https://github.com/o/r.git $WSP/c4")"
+expect DENY  "wiki clone over http://"                                   "$GUARD" "$(wclone "git clone --depth 1 http://github.com/o/r.wiki.git $WSP/c4")"
+expect DENY  "wiki clone from another host"                              "$GUARD" "$(wclone "git clone --depth 1 https://gitlab.com/o/r.wiki.git $WSP/c4")"
+expect_reason "wiki clone with .. in the owner"                          "$GUARD" "$(wclone "git clone --depth 1 https://github.com/o..x/r.wiki.git $WSP/c4")" "git clone is allowed only as"
+expect_reason "wiki clone with .. in the repository"                     "$GUARD" "$(wclone "git clone --depth 1 https://github.com/o/r..x.wiki.git $WSP/c4")" "git clone is allowed only as"
+expect DENY  "wiki clone with a leading dot in the owner"                "$GUARD" "$(wclone "git clone --depth 1 https://github.com/.o/r.wiki.git $WSP/c4")"
+expect DENY  "wiki clone with a leading dash in the owner"               "$GUARD" "$(wclone "git clone --depth 1 https://github.com/-o/r.wiki.git $WSP/c4")"
+
+# Options: none beyond --depth 1 are accepted, and --depth 1 is required.
+expect DENY  "wiki clone with -c"                     "$GUARD" "$(wclone "git clone -c x=y --depth 1 $WIKI $WSP/c5")"
+expect DENY  "wiki clone with --template"             "$GUARD" "$(wclone "git clone --depth 1 --template=/x $WIKI $WSP/c5")"
+expect DENY  "wiki clone with --recurse-submodules"   "$GUARD" "$(wclone "git clone --depth 1 --recurse-submodules $WIKI $WSP/c5")"
+expect DENY  "wiki clone with --upload-pack"          "$GUARD" "$(wclone "git clone --depth 1 --upload-pack=x $WIKI $WSP/c5")"
+expect DENY  "wiki clone with --config"               "$GUARD" "$(wclone "git clone --depth 1 --config x=y $WIKI $WSP/c5")"
+expect DENY  "wiki clone with -u"                     "$GUARD" "$(wclone "git clone --depth 1 -u x $WIKI $WSP/c5")"
+expect DENY  "wiki clone without --depth 1"           "$GUARD" "$(wclone "git clone $WIKI $WSP/c5")"
+expect DENY  "wiki clone with --depth 2"              "$GUARD" "$(wclone "git clone --depth 2 $WIKI $WSP/c5")"
+
+# Whole-command shape: no env prefix, second command, operator, quote, expansion, redirect or newline.
+expect DENY  "wiki clone with a GIT_ env prefix"          "$GUARD" "$(wclone "GIT_TEMPLATE_DIR=/x git clone --depth 1 $WIKI $WSP/c6")"
+expect DENY  "wiki clone followed by ; rm"                "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/c7; rm -rf x")"
+expect DENY  "wiki clone followed by &&"                  "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/c8 && ls")"
+expect DENY  "wiki clone with a quoted URL"               "$GUARD" "$(wclone "git clone --depth 1 'https://github.com/o/r.wiki.git' $WSP/c9")"
+expect DENY  "wiki clone with a substitution in the destination" "$GUARD" "$(wclone "git clone --depth 1 $WIKI \$(echo $WSP/c9)")"
+expect DENY  "wiki clone with a redirect"                 "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/c10 > log")"
+expect DENY  "wiki clone with a newline and a second command" "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/c11${NL}ls")"
+
+# Nothing runs inside the clone: a git argument or a cd that names the scratchpad is refused, whatever the subcommand.
+expect_reason "git pull inside the clone (-C)"               "$GUARD" "$(bash_main "git -C $WSP/clone1 pull --ff-only")" "names the scratchpad"
+expect_reason "git log inside the clone (-C), a read, still refused" "$GUARD" "$(bash_main "git -C $WSP/clone1 log")" "names the scratchpad"
+expect_reason "git --git-dir into the clone"                 "$GUARD" "$(bash_main "git --git-dir=$WSP/clone1/.git log")" "names the scratchpad"
+expect_reason "git -C into any scratchpad folder"            "$GUARD" "$(bash_main "git -C $WSP/real status")" "names the scratchpad"
+expect_reason "cd into the clone, then a plain git call"     "$GUARD" "$(bash_main "cd $WSP/clone1 && git log")" "names the scratchpad"
+expect_reason "cd into the clone, then git pull"             "$GUARD" "$(bash_main "cd $WSP/clone1 && git pull --ff-only")" "names the scratchpad"
+expect_reason "cd into the scratchpad through the /tmp/claude- root" "$GUARD" "$(bash_main "cd /tmp/claude-$$/-p-one && ls")" "names the scratchpad"
+expect DENY  "git pull with no path (the subcommand is not a read)" "$GUARD" "$(bash_main "git pull --ff-only")"
+expect ALLOW "control: git -C a project folder is still a read"     "$GUARD" "$(bash_main "git -C /p log --oneline")"
+
+rm -rf "/tmp/claude-$$"
+
 # ---------------------------------------------------------------------------------------
 # push-guard.sh. Every caller, main thread and subagent alike. The DENY cases are the positive controls for the
 # ALLOW cases above and below: the same command shape with a plain task/ branch is allowed.
