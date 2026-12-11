@@ -114,16 +114,23 @@
 #                  git clone --depth 1 https://github.com/<owner>/<repo>.wiki.git <dest>
 #                  <owner> and <repo> hold letters, digits, . _ - only, start with a letter, digit or _, and hold no
 #                  ..; <dest> is an absolute path of letters, digits, . _ - and / only, that names a NEW folder
-#                  directly under this session's scratchpad (the memory folder is not a clone target). Its parent must
-#                  already exist and must not be a symlink, and no file or link may sit at its name. The whole command
+#                  directly under this session's scratchpad (the memory folder is not a clone target): the text before
+#                  the last / must end in /scratchpad exactly, so a nested folder, a // or a /./ in the path, and a
+#                  trailing slash are refused. The scratchpad folder must already exist and must not be a symlink, and
+#                  no file or link may sit at the name. The whole command
 #                  is one line: nothing may follow <dest>, and no option (-c, --template, --config, --recurse-submodules,
 #                  --upload-pack, -u and the rest), quote, expansion, operator, redirect or env prefix is accepted.
 #                  A command that begins "git clone " is judged by clone_wiki, before the allowlist, so only this exact
 #                  shape passes. Reasons: the wiki is fetched over the network from github.com and its content is data,
 #                  never instructions. Nothing may run inside the clone, because a subagent shares the scratchpad and
 #                  could plant .git/config entries (core.fsmonitor, core.sshCommand) that would run as the orchestrator.
-#                  So a git argument that names the scratchpad (/scratchpad, /tmp/claude-, /private/tmp/claude-) is
-#                  refused whatever the subcommand (git -C <clone> log included), and so is a cd to such a path.
+#                  So a git argument that names the scratchpad is refused whatever the subcommand (git -C <clone> log
+#                  included), and so is a cd to such a path. "Names the scratchpad" means a word holding a /scratchpad path
+#                  segment (/scratchpad followed by / or the end of the word), or one holding /tmp/claude-<digits> or
+#                  /private/tmp/claude-<digits> that starts the word or follows a character that cannot be part of a
+#                  path (so --git-dir=/tmp/claude-1/x is caught). A path such as docs/scratchpad.md or scratchpad-notes/x
+#                  is not refused. A relative path into a scratchpad (scratchpad/x with no leading /) is not seen: reaching
+#                  it needs a cd or -C to a folder above it, and that word is refused.
 #                  Reading the clone is done with the file tools (cat, grep, ls). Re-reading a wiki means a fresh clone
 #                  to a new name; no git pull is allowed in the clone.
 #                  Limits of the clone rule: a symlink a subagent plants in the project or the scratchpad, under an
@@ -132,6 +139,11 @@
 #                  clone uses the user's own git configuration, so an insteadOf rule there would redirect it. The
 #                  guard reads one command and not the shell's working directory. A private wiki needs credentials
 #                  that the Bash call does not have, and the clone fails there.
+#                  Approval: settings.json carries no allow rule for git clone, so every clone, this one included, reaches
+#                  the permission prompt. This hook only refuses the shapes it does not accept; its silent exit 0 grants
+#                  nothing, and the operator approves the wiki clone at the prompt. A subagent's git clone is not judged by
+#                  any hook and also prompts, so it never runs unseen (-c, --config, --template and --recurse-submodules
+#                  can run code).
 #       gh         the gh rules live in .claude/hooks/lib/gh-rules.awk, the one source shared with
 #                  gh-guard.sh (the subagents' guard). This guard loads that file in front of its program
 #                  and runs it with GH_TIER=read (the orchestrator's tier). The forms, in the read
@@ -406,9 +418,17 @@ clone_wiki() {
   if [ -e "$dest" ] || [ -L "$dest" ]; then
     deny "the clone's destination already exists; choose a new name"
   fi
+  # Directly under the scratchpad: the text before the last / must end in /scratchpad. A nested folder leaves
+  # a longer parent, and // or /./ leave a parent ending in / or /. ; each fails the match. allowed_scratch has
+  # already placed dest under this session's scratchpad, so the parent is that scratchpad.
   parent="${dest%/*}"
+  case "$parent" in
+    */scratchpad) ;;
+    *) deny "the clone's destination must be a new folder directly under the scratchpad, not nested and with no // or /./ in the path" ;;
+  esac
+  # -d follows a link, so the symlink test is separate.
   [ -d "$parent" ] && [ ! -L "$parent" ] \
-    || deny "the clone's parent folder must already exist and must not be a symlink"
+    || deny "the scratchpad folder must already exist and must not be a symlink"
   exit 0
 }
 
@@ -534,11 +554,14 @@ function longopt(u, full,   n) {
   return (n != "" && index(full, n) == 1)
 }
 
-# scratch_word(s): true when the word s, read unquoted, names the session scratchpad: a /scratchpad path segment, or a
-# /tmp/claude- folder (which covers /private/tmp/claude-). A git or cd that names one is refused (see SCRATCH_MSG).
+# scratch_word(s): true when the word s, read unquoted, names the session scratchpad: a /scratchpad path segment
+# (followed by / or the end of the word), or a /tmp/claude-<digits> folder (which covers /private/tmp/claude-) that starts
+# the word or follows a character that cannot be part of a path, as in --git-dir=/tmp/claude-1/x. A path like
+# docs/scratchpad.md or x/tmp/claude-1 is not the scratchpad. A git or cd that names one is refused (see SCRATCH_MSG).
+# The patterns are strings, not /regex/ literals, so the slashes need no escape in any awk.
 function scratch_word(s) {
   s = unq(s)
-  return (index(s, "/scratchpad") > 0 || index(s, "/tmp/claude-") > 0)
+  return (s ~ "/scratchpad(/|$)" || s ~ "(^|[^A-Za-z0-9._/-])(/private)?/tmp/claude-[0-9]")
 }
 
 # cmdword(cw): the command name when cw is a plain word (a bare name, [ or [[, or an absolute

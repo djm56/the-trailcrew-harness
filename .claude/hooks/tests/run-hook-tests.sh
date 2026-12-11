@@ -873,8 +873,27 @@ expect DENY  "wiki clone with .. in the destination"             "$GUARD" "$(wcl
 expect DENY  "wiki clone with a destination name starting with ." "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/.hidden")"
 expect_reason "wiki clone onto an existing folder" "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/exists")" "already exists"
 expect_reason "wiki clone onto a symlink (name is a link to elsewhere)" "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/linkdest")" "already exists"
-expect_reason "wiki clone whose parent is a symlink" "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/linkp/new")" "parent folder must already exist"
-expect_reason "wiki clone whose parent does not exist" "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/nodir/new")" "parent folder must already exist"
+# Directly under the scratchpad (W4): the text before the last / must end in /scratchpad.
+expect_reason "wiki clone nested one folder below the scratchpad"      "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/real/new")" "directly under the scratchpad"
+expect_reason "wiki clone nested through a symlinked folder"           "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/linkp/new")" "directly under the scratchpad"
+expect_reason "wiki clone nested under a folder that does not exist"   "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/nodir/new")" "directly under the scratchpad"
+expect_reason "wiki clone nested two folders deep"                     "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/real/a/b")" "directly under the scratchpad"
+expect_reason "wiki clone with // before the name"                     "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP//new")" "directly under the scratchpad"
+expect_reason "wiki clone with // above the scratchpad (not this session's path)" "$GUARD" "$(wclone "git clone --depth 1 $WIKI /tmp/claude-$$/-p-one//$S1/scratchpad/new")" "must be under this session's scratchpad"
+expect_reason "wiki clone with /./ before the name"                    "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/./new")" "directly under the scratchpad"
+expect_reason "wiki clone with /./ then a nested folder"               "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/real/./new")" "directly under the scratchpad"
+expect_reason "wiki clone with a trailing slash"                       "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/new/")" "plain final name"
+expect_reason "wiki clone onto the scratchpad itself"                  "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP")" "must be under this session's scratchpad"
+expect ALLOW "control: the same name directly under the scratchpad is allowed"  "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/new")"
+# The scratchpad folder itself must exist and must not be a symlink (the parent test of clone_wiki). Two more sessions
+# of the same project: one whose scratchpad is a symlink, one whose scratchpad does not exist.
+SYMS="sess-link"; NOS="sess-none"
+mkdir -p "/tmp/claude-$$/-p-one/$SYMS" "/tmp/claude-$$/-p-one/$NOS"
+ln -s "$WSP/real" "/tmp/claude-$$/-p-one/$SYMS/scratchpad"
+# wclone_s <session id> <command>: as wclone, for another session of the project.
+wclone_s() { jq -n -c --arg c "$2" --arg s "$1" --arg tp "$TPJ" '{hook_event_name:"PreToolUse", tool_name:"Bash", tool_input:{command:$c}, session_id:$s, transcript_path:$tp}'; }
+expect_reason "wiki clone whose scratchpad folder is a symlink" "$GUARD" "$(wclone_s "$SYMS" "git clone --depth 1 $WIKI /tmp/claude-$$/-p-one/$SYMS/scratchpad/new")" "must not be a symlink"
+expect_reason "wiki clone whose scratchpad folder does not exist" "$GUARD" "$(wclone_s "$NOS" "git clone --depth 1 $WIKI /tmp/claude-$$/-p-one/$NOS/scratchpad/new")" "must already exist"
 
 # The URL: one host, one shape, no .. and no leading dot or dash in owner or repo.
 expect DENY  "wiki clone of a non-wiki repository (.git, not .wiki.git)" "$GUARD" "$(wclone "git clone --depth 1 https://github.com/o/r.git $WSP/c4")"
@@ -912,6 +931,22 @@ expect_reason "git -C into any scratchpad folder"            "$GUARD" "$(bash_ma
 expect_reason "cd into the clone, then a plain git call"     "$GUARD" "$(bash_main "cd $WSP/clone1 && git log")" "names the scratchpad"
 expect_reason "cd into the clone, then git pull"             "$GUARD" "$(bash_main "cd $WSP/clone1 && git pull --ff-only")" "names the scratchpad"
 expect_reason "cd into the scratchpad through the /tmp/claude- root" "$GUARD" "$(bash_main "cd /tmp/claude-$$/-p-one && ls")" "names the scratchpad"
+expect_reason "git -C a nested folder of the clone, then log"  "$GUARD" "$(bash_main "git -C $WSP/clone1/sub log")" "names the scratchpad"
+expect_reason "git -C the scratchpad itself (word ends at /scratchpad)" "$GUARD" "$(bash_main "git -C $WSP log")" "names the scratchpad"
+expect_reason "git --work-tree=<scratchpad path>"            "$GUARD" "$(bash_main "git --work-tree=$WSP/clone1 status")" "names the scratchpad"
+expect_reason "git --git-dir=<root> with no scratchpad segment" "$GUARD" "$(bash_main "git --git-dir=/tmp/claude-$$/x log")" "names the scratchpad"
+expect_reason "git with a /private/tmp/claude- path"         "$GUARD" "$(bash_main "git -C /private/tmp/claude-501/seg/s/y log")" "names the scratchpad"
+expect_reason "git -C a quoted scratchpad path"              "$GUARD" "$(bash_main "git -C '$WSP/clone1' log")" "names the scratchpad"
+expect_reason "git log of a path in some other /scratchpad folder" "$GUARD" "$(bash_main "git log -- /home/u/scratchpad/x.txt")" "names the scratchpad"
+# W3: the match is a path segment, not a substring. A tracked file or folder that merely contains the word is read.
+expect ALLOW "git log of docs/scratchpad.md (word is a file name stem)"    "$GUARD" "$(bash_main "git log -- docs/scratchpad.md")"
+expect ALLOW "git log of docs/scratchpad-notes/x (word is a name prefix)"  "$GUARD" "$(bash_main "git log -- docs/scratchpad-notes/x.md")"
+expect ALLOW "git log of notes.scratchpad (word ends a name)"              "$GUARD" "$(bash_main "git log -- notes.scratchpad")"
+expect ALLOW "git log of a folder named my_scratchpad/x"                   "$GUARD" "$(bash_main "git log -- my_scratchpad/x")"
+expect ALLOW "git show of a ref spelled with scratchpad in a name"         "$GUARD" "$(bash_main "git show HEAD:docs/scratchpad.md")"
+expect ALLOW "git log of a relative tmp/claude-1 folder (not the root /tmp)" "$GUARD" "$(bash_main "git log -- x/tmp/claude-1/f")"
+expect ALLOW "git log of /tmp/claudex (not /tmp/claude-<digits>)"          "$GUARD" "$(bash_main "git log -- /tmp/claudex/f")"
+expect ALLOW "cd into a project folder named scratchpad.d"                 "$GUARD" "$(bash_main "cd docs/scratchpad.d && ls")"
 expect DENY  "git pull with no path (the subcommand is not a read)" "$GUARD" "$(bash_main "git pull --ff-only")"
 expect ALLOW "control: git -C a project folder is still a read"     "$GUARD" "$(bash_main "git -C /p log --oneline")"
 
