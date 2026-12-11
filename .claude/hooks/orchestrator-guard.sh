@@ -2,7 +2,7 @@
 #
 # orchestrator-guard.sh
 #
-# The orchestrator does not change files, except plan files, this project's Claude memory and this
+# The orchestrator does not change files, except plan files, this project's Claude memory and the
 # session's scratchpad (see below). This hook makes that a refusal instead of a request.
 #
 # PreToolUse, registered in .claude/settings.json on Edit|Write|MultiEdit|NotebookEdit|Bash.
@@ -26,17 +26,29 @@
 #                                        transcript_path is $HOME/.claude/projects/<seg>/<file>.jsonl,
 #                                        <seg> one segment, <file> one name ending in .jsonl with no slash.
 #                                        A <seg> of "." is refused, though it resolves to this folder.
-#       this session's scratchpad        /private/tmp/claude-<N>/<seg>/<session_id>/scratchpad/ and
-#                                        below, or the same under /tmp/claude-<N>/. <N> is one or more
-#                                        ASCII digits and nothing else. The uid is not checked: any
-#                                        digit-only claude-<N> folder matches, and the session id and
-#                                        project segment bind the path to this session. <seg> is the
-#                                        project segment of transcript_path above, and session_id is
-#                                        non-empty and made only of A-Z a-z 0-9 _ -.
-#     The memory and scratchpad allowances need both session_id and transcript_path in the input, and
-#     an input missing either is refused for them.
-#     The scratchpad layout is Claude Code's own, not a documented API. If it changes, the allowance
-#     stops matching and the guard refuses, which is the safe direction. Short of the accepted bypass
+#       the session's scratchpad, in two layouts (either one passes):
+#         old layout       /private/tmp/claude-<N>/<seg>/<session_id>/scratchpad/ and below, or the same
+#                          under /tmp/claude-<N>/. <N> is one or more ASCII digits and nothing else. The uid
+#                          is not checked: any digit-only claude-<N> folder matches. <seg> is the project
+#                          segment of transcript_path above, and session_id is non-empty and made only of
+#                          A-Z a-z 0-9 _ -. Those bind the path to this session. Still produced for some
+#                          paths (the task output folder, for one), so it stays accepted.
+#         current layout   /private/tmp/claude-<U>/s/<D>/scratchpad/ and below, or the same under
+#                          /tmp/claude-<U>/. <U> is the uid of the hook process (id -u), and <D> is one or
+#                          more ASCII digits and nothing else. If id -u fails, this layout is refused.
+#                          Nothing in the hook input ties <D> to the session: the folder name is not the
+#                          session_id, and the folder holds only `scratchpad`. So this allowance is NOT
+#                          tied to this session. It accepts any scratchpad of the same user in this layout.
+#                          That is a loosening, not a project write: it lets the orchestrator write into
+#                          another of the same user's session scratchpads. It is flagged to the operator
+#                          as an open decision (mission 2026-12-11-cross-repo-guard-fixes); no acceptance
+#                          is recorded in this file.
+#     Both allowances still need session_id and transcript_path in the input, and an input missing either
+#     is refused for them. The session_id shape check and the project segment check are unchanged.
+#     The hooks reference lists a scratchpad_dir input field (Claude Code 2.1.257 or later). It was not
+#     used: its docs example shows the old layout, and it has not been seen in live input on this machine.
+#     Both layouts are Claude Code's own, not a documented API. If they change, the allowance stops
+#     matching and the guard refuses, which is the safe direction. Short of the accepted bypass
 #     classes listed in this header, the orchestrator cannot create a symlink, because `ln` is not on
 #     its allowlist.
 #   - Bash: every simple command must start with a command word that is a plain, unquoted,
@@ -124,7 +136,7 @@
 #                  git clone --depth 1 https://github.com/<owner>/<repo>.wiki.git <dest>
 #                  <owner> and <repo> hold letters, digits, . _ - only, start with a letter, digit or _, and hold no
 #                  ..; <dest> is an absolute path of letters, digits, . _ - and / only, that names a NEW folder
-#                  directly under this session's scratchpad (the memory folder is not a clone target): the text before
+#                  directly under the session's scratchpad, in either layout (see the header; the memory folder is not a clone target): the text before
 #                  the last / must end in /scratchpad exactly, so a nested folder, a // or a /./ in the path, and a
 #                  trailing slash are refused. The scratchpad folder must already exist and must not be a symlink, and
 #                  no file or link may sit at the name. The whole command
@@ -403,6 +415,35 @@ scratch_under() {
   return 1
 }
 
+# scratch_new_under <root>: 0 when TARGET is <root><U>/s/<D>/scratchpad/<something>, with <root> /private/tmp/claude-
+# or /tmp/claude-, <U> the uid of this process (id -u) and <D> one or more digits. The folder name <D> is not tied to
+# the session (nothing in the hook input names it), so any of the user's session scratchpads in this layout matches.
+# Needs no project_seg result. If id -u fails or prints a non-digit value, nothing matches (the layout is refused).
+scratch_new_under() {
+  case "$TARGET" in
+    "$1"*) ;;
+    *) return 1 ;;
+  esac
+  nrest="${TARGET#"$1"}"
+  uid="$(id -u 2>/dev/null)" || return 1
+  case "$uid" in
+    "" | *[!0-9]*) return 1 ;;
+  esac
+  case "$nrest" in
+    "$uid"/s/*) ;;
+    *) return 1 ;;
+  esac
+  nrest="${nrest#"$uid"/s/}"
+  dseg="${nrest%%/*}"
+  case "$dseg" in
+    "" | *[!0-9]*) return 1 ;;
+  esac
+  case "$nrest" in
+    "$dseg"/scratchpad/?*) return 0 ;;
+  esac
+  return 1
+}
+
 # allowed_scratch [scratch]: 0 when TARGET may be written by the orchestrator under the memory or scratchpad
 # allowance (see the header), else 1. Uses TARGET and INPUT. With the argument scratch, only the scratchpad is
 # allowed, not the memory folder: the wiki clone (clone_wiki) is the caller that passes it.
@@ -425,6 +466,8 @@ allowed_scratch() {
   esac
   scratch_under "/private/tmp/claude-" && return 0
   scratch_under "/tmp/claude-" && return 0
+  scratch_new_under "/private/tmp/claude-" && return 0
+  scratch_new_under "/tmp/claude-" && return 0
   return 1
 }
 

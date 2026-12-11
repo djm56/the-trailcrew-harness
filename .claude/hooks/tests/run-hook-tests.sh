@@ -261,16 +261,48 @@ RUN_HOME=""
 expect DENY  "empty HOME: the same memory file is refused" "$GUARD" "$EHMEM"
 unset RUN_HOME
 
-# The guard does not call id, so a scratchpad write passes with id absent from PATH. The control first
+# The guard calls id only for the current scratchpad layout (/tmp/claude-<uid>/s/<digits>/), so an old-layout
+# scratchpad write passes with id absent from PATH, and a current-layout one is refused. The control first
 # shows that id is absent from the stripped PATH.
 echo "== orchestrator-guard.sh: scratchpad with id absent from PATH"
 NOID="$(mktemp -d)"
 tools_path "$NOID" sh cat jq awk
 control "no-id" "$NOID" id sh cat jq awk
 RUN_PATH="$NOID"
-expect ALLOW "no id on PATH: scratchpad write allowed" "$GUARD" "$(sess_tool Write "/private/tmp/claude-$UIDN/-p-one/$S1/scratchpad/x" "$S1" "$TPJ")"
+expect ALLOW "no id on PATH: old-layout scratchpad write allowed" "$GUARD" "$(sess_tool Write "/private/tmp/claude-$UIDN/-p-one/$S1/scratchpad/x" "$S1" "$TPJ")"
+expect DENY  "no id on PATH: current-layout scratchpad write refused (uid unknown)" "$GUARD" "$(sess_tool Write "/tmp/claude-$UIDN/s/273370002910/scratchpad/x" "$S1" "$TPJ")"
 RUN_PATH=""
 rm -rf "$NOID"
+
+# Current scratchpad layout: /tmp/claude-<uid>/s/<digits>/scratchpad, with <uid> the running uid (id -u). The guard
+# reads id -u, so these cases use this machine's uid, not UIDN. OTHERUID is the next uid, which the guard must refuse.
+# The folder name is not tied to the session, so another session's folder in this layout is allowed too (the loosening).
+echo "== orchestrator-guard.sh: current scratchpad layout (allowed)"
+REALUID="$(id -u)"
+OTHERUID=$((REALUID + 1))
+NSD="273370002910"
+NSP="/tmp/claude-$REALUID/s/$NSD/scratchpad"
+expect ALLOW "Write to the current-layout scratchpad (session fields present)"  "$GUARD" "$(sess_tool Write "$NSP/notes.md" "$S1" "$TPJ")"
+expect ALLOW "Edit to the current-layout scratchpad"                            "$GUARD" "$(sess_tool Edit "$NSP/notes.md" "$S1" "$TPJ")"
+expect ALLOW "Write to the current-layout scratchpad under /private/tmp"        "$GUARD" "$(sess_tool Write "/private/tmp/claude-$REALUID/s/$NSD/scratchpad/notes.md" "$S1" "$TPJ")"
+expect ALLOW "Write deeper in the current-layout scratchpad"                    "$GUARD" "$(sess_tool Write "$NSP/a/b/c.md" "$S1" "$TPJ")"
+expect ALLOW "Write to another folder name in the current layout (not tied to session_id)" "$GUARD" "$(sess_tool Write "/tmp/claude-$REALUID/s/999999999999/scratchpad/x" "$S1" "$TPJ")"
+expect DENY  "current layout: missing session_id"                                "$GUARD" "$(sess_tool Write "$NSP/notes.md" "" "$TPJ")"
+expect DENY  "current layout: missing transcript_path"                           "$GUARD" "$(sess_tool Write "$NSP/notes.md" "$S1" "")"
+expect DENY  "current layout: transcript_path outside the projects folder"       "$GUARD" "$(sess_tool Write "$NSP/notes.md" "$S1" "/elsewhere/$S1.jsonl")"
+expect DENY  "current layout: session_id holding *"                              "$GUARD" "$(sess_tool Write "$NSP/notes.md" "sess*" "$TPJ")"
+
+echo "== orchestrator-guard.sh: current scratchpad layout (refused)"
+expect DENY  "current layout: the scratchpad folder itself, no file name"        "$GUARD" "$(sess_tool Write "$NSP" "$S1" "$TPJ")"
+expect DENY  "current layout: scratchpadx (name is a prefix of scratchpad)"      "$GUARD" "$(sess_tool Write "/tmp/claude-$REALUID/s/$NSD/scratchpadx/x" "$S1" "$TPJ")"
+expect DENY  "current layout: folder name with a letter (12a)"                  "$GUARD" "$(sess_tool Write "/tmp/claude-$REALUID/s/12a/scratchpad/x" "$S1" "$TPJ")"
+expect DENY  "current layout: empty folder name (s//)"                           "$GUARD" "$(sess_tool Write "/tmp/claude-$REALUID/s//scratchpad/x" "$S1" "$TPJ")"
+expect DENY  "current layout: a folder between the name and scratchpad"        "$GUARD" "$(sess_tool Write "/tmp/claude-$REALUID/s/$NSD/x/scratchpad/y" "$S1" "$TPJ")"
+expect DENY  "current layout: another uid (claude-$OTHERUID)"                   "$GUARD" "$(sess_tool Write "/tmp/claude-$OTHERUID/s/$NSD/scratchpad/x" "$S1" "$TPJ")"
+expect DENY  "current layout: .. inside the path"                               "$GUARD" "$(sess_tool Write "$NSP/../x" "$S1" "$TPJ")"
+expect DENY  "current layout: trailing slash, no file name"                     "$GUARD" "$(sess_tool Write "$NSP/" "$S1" "$TPJ")"
+expect DENY  "current layout: relative path"                                    "$GUARD" "$(sess_tool Write "tmp/claude-$REALUID/s/$NSD/scratchpad/x" "$S1" "$TPJ")"
+expect DENY  "current layout: /tmp/claude- with no uid folder (s only)"         "$GUARD" "$(sess_tool Write "/tmp/claude-/s/$NSD/scratchpad/x" "$S1" "$TPJ")"
 
 echo "== orchestrator-guard.sh: Bash, read-only (allowed)"
 for c in \
@@ -894,6 +926,25 @@ ln -s "$WSP/real" "/tmp/claude-$$/-p-one/$SYMS/scratchpad"
 wclone_s() { jq -n -c --arg c "$2" --arg s "$1" --arg tp "$TPJ" '{hook_event_name:"PreToolUse", tool_name:"Bash", tool_input:{command:$c}, session_id:$s, transcript_path:$tp}'; }
 expect_reason "wiki clone whose scratchpad folder is a symlink" "$GUARD" "$(wclone_s "$SYMS" "git clone --depth 1 $WIKI /tmp/claude-$$/-p-one/$SYMS/scratchpad/new")" "must not be a symlink"
 expect_reason "wiki clone whose scratchpad folder does not exist" "$GUARD" "$(wclone_s "$NOS" "git clone --depth 1 $WIKI /tmp/claude-$$/-p-one/$NOS/scratchpad/new")" "must already exist"
+
+# The same clone rules in the current layout, /tmp/claude-<uid>/s/<$$>/scratchpad (a real folder, removed below).
+# $$ is digits, so it stands for <digits>; the uid is this machine's (REALUID). Nothing is cloned.
+echo "== orchestrator-guard.sh: git clone of a wiki into the current-layout scratchpad (allowed and refused)"
+NWSP="/tmp/claude-$REALUID/s/$$/scratchpad"
+mkdir -p "$NWSP/real"
+ln -s "$NWSP/real" "$NWSP/linkp"
+expect ALLOW "wiki clone: a new folder directly under the current-layout scratchpad" "$GUARD" "$(wclone "git clone --depth 1 $WIKI $NWSP/w1")"
+expect ALLOW "control: reading a file in the current-layout scratchpad with cat"    "$GUARD" "$(wclone "cat $NWSP/real/x")"
+expect_reason "wiki clone nested under the current-layout scratchpad"               "$GUARD" "$(wclone "git clone --depth 1 $WIKI $NWSP/real/w2")" "directly under the scratchpad"
+expect_reason "wiki clone nested through a symlinked folder (current layout)"       "$GUARD" "$(wclone "git clone --depth 1 $WIKI $NWSP/linkp/w2")" "directly under the scratchpad"
+expect_reason "wiki clone onto an existing folder (current layout)"                 "$GUARD" "$(wclone "git clone --depth 1 $WIKI $NWSP/real")" "already exists"
+expect_reason "wiki clone into a scratchpadx folder (current layout)"               "$GUARD" "$(wclone "git clone --depth 1 $WIKI /tmp/claude-$REALUID/s/$$/scratchpadx/w1")" "must be under this session's scratchpad"
+expect_reason "wiki clone into another uid's current-layout scratchpad"             "$GUARD" "$(wclone "git clone --depth 1 $WIKI /tmp/claude-$OTHERUID/s/$$/scratchpad/w1")" "must be under this session's scratchpad"
+expect_reason "wiki clone with a letter in the folder name (current layout)"        "$GUARD" "$(wclone "git clone --depth 1 $WIKI /tmp/claude-$REALUID/s/$$x/scratchpad/w1")" "must be under this session's scratchpad"
+expect_reason "git -C a current-layout scratchpad folder (names the scratchpad)"    "$GUARD" "$(bash_main "git -C $NWSP/w1 log")" "names the scratchpad"
+expect_reason "git --git-dir into the current layout, /tmp root"                    "$GUARD" "$(bash_main "git --git-dir=/tmp/claude-$REALUID/s/$$/x log")" "names the scratchpad"
+expect_reason "git --work-tree into the current layout, /private/tmp root"          "$GUARD" "$(bash_main "git --work-tree=/private/tmp/claude-$REALUID/s/$$/scratchpad/w1 status")" "names the scratchpad"
+rm -rf "/tmp/claude-$REALUID/s/$$"
 
 # The URL: one host, one shape, no .. and no leading dot or dash in owner or repo.
 expect DENY  "wiki clone of a non-wiki repository (.git, not .wiki.git)" "$GUARD" "$(wclone "git clone --depth 1 https://github.com/o/r.git $WSP/c4")"
