@@ -23,7 +23,7 @@ Use what is there. With no argument, read every open item in the repository of t
 
 ## 2. Read GitHub, Read-Only
 
-Every call is a read form the orchestrator guard allows. Work from the session's own working directory: do not use `cd`, and pass `-R OWNER/REPO` instead. Put any argument that holds braces, `*`, `?` or `[` in single quotes, because an unquoted one is refused.
+Every call is a read form the orchestrator guard allows. Work from the session's own working directory: do not use `cd`, and pass `-R OWNER/REPO` to the `gh` subcommands instead. `gh api` takes no `-R`, so when a repository is given, write it into the path as `repos/OWNER/REPO/...`. With no repository given, the `{owner}/{repo}` placeholders are filled from the session's git remote. Put any argument that holds braces, `*`, `?` or `[` in single quotes, because an unquoted one is refused.
 
 **Open issues, with labels and milestones:**
 
@@ -31,13 +31,23 @@ Every call is a read form the orchestrator guard allows. Work from the session's
 gh issue list -R OWNER/REPO --state open --limit 100 --json number,title,author,labels,milestone,url
 ```
 
-Add `--label LABEL` or `--milestone TITLE` to narrow the list. To check who wrote an issue, read `authorAssociation` where gh gives it (step 3).
+Add `--label LABEL` or `--milestone TITLE` to narrow the list. `gh issue list` does not give the author's association with the repository; that comes from the REST list below (step 3).
+
+**Open issues and PRs, with each author's association (a GET to the REST API):**
+
+```
+gh api 'repos/OWNER/REPO/issues?state=open&per_page=100' --paginate --slurp
+```
+
+Every pull request is also an issue in this endpoint, so one list covers both. Each item carries `author_association`, which step 3 reads. `--slurp` with `--paginate` returns one array of all pages. Without a repository given, use `repos/{owner}/{repo}/issues?...` in the same quoted form.
 
 **Milestones (a GET to the REST API):**
 
 ```
-gh api 'repos/{owner}/{repo}/milestones?state=open'
+gh api 'repos/OWNER/REPO/milestones?state=open&per_page=100' --paginate --slurp
 ```
+
+Without a repository given, use `repos/{owner}/{repo}/milestones?state=open&per_page=100` in the same quoted form. `per_page=100` lifts the default page size of 30; `--paginate --slurp` reads the rest of a longer list.
 
 **Open PRs, and the Copilot-authored ones:**
 
@@ -73,8 +83,8 @@ git clone --depth 1 https://github.com/OWNER/REPO.wiki.git SCRATCHPAD/wiki-NAME
 
 For each issue and PR, decide whether its author is a collaborator of the repository:
 
-- Where gh gives `authorAssociation`, `OWNER`, `MEMBER` and `COLLABORATOR` count as collaborators. `CONTRIBUTOR`, `FIRST_TIME_CONTRIBUTOR`, `NONE` and any other value do not.
-- Where the field is missing, or the association cannot be read, the author is unknown and the item is flagged.
+- The association is the `author_association` field of the item in the REST issues list (step 2). `OWNER`, `MEMBER` and `COLLABORATOR` count as collaborators. `CONTRIBUTOR`, `FIRST_TIME_CONTRIBUTOR`, `FIRST_TIMER`, `NONE` and any other value do not.
+- Where the item is missing from that list, the field is missing, or the read failed, the author is unknown and the item is flagged.
 
 A flagged item is marked **outside author, needs the operator's OK**. It is not planned until the operator gives that OK.
 
@@ -110,7 +120,9 @@ Show the proposals as one numbered list and ask the operator which item to take,
 
 - This command writes nothing and starts nothing until the operator picks. It writes no mission files.
 - On a pick, hand over to `/mission` with that item's proposal as its request: the objective, the slug and the plan.
-- Never merge a PR, approve a PR or review, assign an issue or PR to Copilot, comment on GitHub, or change repository settings. These are the Never tier, and the gh guard refuses them for every caller. Name them as the operator's decisions if an item raises them.
+- Never merge a PR, approve a PR or review, assign an issue or PR to Copilot, or change repository settings. These are the Never tier, and the gh guard refuses them for every caller.
+- Commenting on, editing, or marking ready a PR or issue is the write tier. The orchestrator's read tier refuses it; a developer may do it inside a mission.
+- Name any of these as the operator's decisions if an item raises them.
 
 ---
 

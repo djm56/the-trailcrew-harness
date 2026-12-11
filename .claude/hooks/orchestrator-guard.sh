@@ -233,9 +233,10 @@
 #                  --template programs are not read, so --jq '$ENV.GH_TOKEN' prints the token, which
 #                  is no new capability because echo can already. --cache writes into gh's own cache
 #                  directory. --paginate can run long. The -w cluster check over-refuses any
-#                  short-option cluster holding a w. gh api is unreachable in its plain spelling
-#                  because settings.json denies Bash(gh api:*). That deny is a prefix match, so the
-#                  spelling gh -R o/r api ... misses it and reaches the operator's permission prompt.
+#                  short-option cluster holding a w. settings.json allows Bash(gh api:*) and denies
+#                  no gh api form, so a plain gh api call reaches this guard, and gh-rules decides it:
+#                  GET only, or query-only graphql. The allow is a prefix match, so the spelling
+#                  gh -R o/r api ... misses it and reaches the operator's permission prompt.
 #       sh, bash, zsh, dash, ksh   only with -n among the leading options (a syntax check);
 #                  -c in any cluster and any +option are refused.
 #     For sed, gsed, sort, tree, curl, git, gh, uniq, date, file, rg, the awk family and the shells,
