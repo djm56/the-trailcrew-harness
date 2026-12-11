@@ -16,7 +16,9 @@
 # guard's check_reader calls it. Every refusal goes through found(), which ends the program with the reason.
 #
 # Tiers.
-#   read   gh_read_form: the listed read forms, and gh api as GET or query-only graphql (see gh_api).
+#   read   gh_read_form: the listed read forms, and gh api as GET or query-only graphql (see gh_api). gh_version_form:
+#          `gh version` and `gh --version` with no other word, in every tier. gh api --jq and -q programs are judged
+#          by gh_jq_refused (env, input, import, include, module, $ and __loc__ are refused).
 #   write  everything read accepts, plus gh_write_form: pr create, edit, comment, ready (with --undo);
 #          issue create, comment, edit; run rerun. A --body-file that names a secret-looking path is refused
 #          (gh_body_file), and --delete-last is refused. Nothing else is accepted in this tier.
@@ -128,16 +130,28 @@ function gh_text_flags(   k, s) {
   if (s ~ /mutation/) MUTX = 1
 }
 
+# gh_jq_refused(v): true when a --jq or -q program holds a word or character that can read the environment or a
+# file, or load a module. gh's built-in jq runs the program itself, so env, $ENV and input would print GH_TOKEN or
+# another file into the agent's output. The test is a plain substring match on the lower-cased program, so a longer
+# word that holds one of these (environment, importance) is refused too; over-refusal is the design here. Any $ is
+# refused: gh gives no --arg, so no legitimate filter needs a $ variable, and $ENV and $__loc__ are the ones to stop.
+function gh_jq_refused(v,   s) {
+  s = tolower(v)
+  return (s ~ /env/ || s ~ /input/ || s ~ /import/ || s ~ /include/ || s ~ /module/ || s ~ /__loc__/ || index(s, "$") > 0)
+}
+
 # gh_api(from, last): the arguments of `gh api`. A REST call is read-only only as GET, and it may carry
 # no field and no --input, since those make it a request body. A graphql call may POST, but only with
 # query=... text and plain name=value variables, never a file (a value starting with @), never --input,
 # and never the word mutation. Option values are read as the shell passes them, quotes removed.
 # The shorthand value flags are -X -F -f -H -q -t -p, and the long ones take the same values.
-# GAF holds the -f, -F, --field and --raw-field values, in order. A merge endpoint is refused whatever the
-# method, so the merge path check runs before the method check.
-function gh_api(from, last,   m, u, nm, val, hasval, cl, k, c, rest, path, haspath, meth, hasmeth, nin, nf, fv, fval, gql, mu, i, endopts) {
-  path = ""; haspath = 0; meth = ""; hasmeth = 0; nin = 0; nf = 0; endopts = 0
+# GAF holds the -f, -F, --field and --raw-field values, in order. JQV holds the --jq and -q programs, in order;
+# each is judged by gh_jq_refused after the loop, whatever the method, so --jq never makes a write pass.
+# A merge endpoint is refused whatever the method, so the merge path check runs before the method check.
+function gh_api(from, last,   m, u, nm, val, hasval, cl, k, c, rest, path, haspath, meth, hasmeth, nin, nf, nj, j, fv, fval, gql, mu, i, endopts) {
+  path = ""; haspath = 0; meth = ""; hasmeth = 0; nin = 0; nf = 0; nj = 0; endopts = 0
   split("", GAF)
+  split("", JQV)
   m = from
   while (m <= last) {
     if (w[m] == "") { m++; continue }
@@ -160,6 +174,7 @@ function gh_api(from, last,   m, u, nm, val, hasval, cl, k, c, rest, path, haspa
         if (nm == "header" && hdr_refused(val)) found("`gh api` sets a -H or --header value the guard refuses (override, authorization or x-http)")
         if (nm == "method") { hasmeth = 1; meth = val }
         else if (nm == "field" || nm == "raw-field") { nf++; GAF[nf] = val }
+        if (nm == "jq") { nj++; JQV[nj] = val }
       }
       else if (nm == "input") {
         # --input takes a file name, which is read as its value, so the name is not a second word.
@@ -183,6 +198,7 @@ function gh_api(from, last,   m, u, nm, val, hasval, cl, k, c, rest, path, haspa
         if (c == "X") { hasmeth = 1; meth = rest }
         else if (c == "F" || c == "f") { nf++; GAF[nf] = rest }
         else if (c == "H" && hdr_refused(rest)) found("`gh api` sets a -H or --header value the guard refuses (override, authorization or x-http)")
+        else if (c == "q") { nj++; JQV[nj] = rest }
         break
       }
       if (c == "i" || c == "h") continue
@@ -190,6 +206,8 @@ function gh_api(from, last,   m, u, nm, val, hasval, cl, k, c, rest, path, haspa
     }
     m++
   }
+  for (j = 1; j <= nj; j++)
+    if (gh_jq_refused(JQV[j])) found("`gh api --jq` or -q program names the environment, a file or a module (env, input, import, include, module, $ or __loc__); the orchestrator filters output with plain jq only")
   if (!haspath) found("`gh api` has no endpoint")
   if (path ~ /:\/\// || substr(path, 1, 2) == "//") found("`gh api` endpoint contains :// or starts with //; only a path under the API is read")
   if (gh_merge_path(path)) found("`gh api` path names a merge endpoint (/merges or /pulls/<n>/merge); merging stays with the operator in every tier")
@@ -359,12 +377,22 @@ function gh_write_form(top, sec, from, last,   ok, m, u) {
   return 1
 }
 
+# gh_version_form(from, last): true when the words are exactly `version` or `--version`, and nothing follows.
+# gh prints its version and reads nothing else, so every tier may run it. A word after either is not this form.
+function gh_version_form(from, last,   u) {
+  if (last != from) return 0
+  u = unq(w[from])
+  return (u == "version" || u == "--version")
+}
+
 # gh_check(from, last): the arguments of gh. Global -R or --repo, with a value of at most one /, is a
 # read target and is allowed. Then the Never list is checked, then the tier's forms. Every other word is
 # refused, and so is any unknown subcommand, because aliases and extensions can run anything. See the header.
 function gh_check(from, last,   m, u, top, sec, ok, q, s) {
   if (GH_TIER != "read" && GH_TIER != "write") found("the guard was given an unknown gh tier, so gh is refused")
   for (m = from; m <= last; m++) if (gh_escaped(m)) found("`gh` word with a backslash escape; the orchestrator reads gh commands with no escapes")
+  # gh --version is a global option, which the loop below refuses, so the version forms are read before it.
+  if (gh_version_form(from, last)) return
   gh_repo(from, last)
   m = from
   while (m <= last) {
@@ -404,5 +432,5 @@ function gh_check(from, last,   m, u, top, sec, ok, q, s) {
       if (u ~ /^--watch/ || u ~ /^--interval/ || u ~ /^-i/) found("`gh pr checks` with --watch or -i/--interval polls until the checks finish; the orchestrator reads them once")
     }
   }
-  if (!ok) found("`gh " top " " sec "` is not on the gh read list for this tier (pr view, diff, checks, list, status; issue list, view, status; repo view; label list; release list, view; workflow list, view; project list, view, item-list, field-list; search prs, issues, code, commits, repos; auth status; run list, view; api)")
+  if (!ok) found("`gh " top " " sec "` is not on the gh read list for this tier (pr view, diff, checks, list, status; issue list, view, status; repo view; label list; release list, view; workflow list, view; project list, view, item-list, field-list; search prs, issues, code, commits, repos; auth status; run list, view; api; version and --version with no other word)")
 }

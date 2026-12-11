@@ -210,7 +210,8 @@
 #                    api <path> as GET, with no -f, -F, --field, --raw-field or --input; api graphql
 #                    with query=... text and plain name=value variables (no @ file value), POST or
 #                    GET, and no "mutation" in any letter case anywhere in the command.
-#                    --comments on issue view and pr view is a read.
+#                    --comments on issue view and pr view is a read. gh version and gh --version, with no
+#                    other word, are read in every tier.
 #                  A global -R or --repo with a value (at most one /; see Refused outright) is
 #                  allowed. --web and -w are refused, and so is any -w cluster (run list -w, which
 #                  names --workflow, is refused too). pr checks refuses --watch and -i/--interval.
@@ -241,9 +242,10 @@
 #                  over-refused; the merge names (mergePullRequest and the rest) are matched the
 #                  same way, but only in the arguments of a `gh api graphql` call; gh's own config and aliases are not read; a `gh api` GET can still
 #                  read anything the token can read, including private repos and org data. Only the
-#                  -H values named above are checked; other headers are not read. --jq, -q and
-#                  --template programs are not read, so --jq '$ENV.GH_TOKEN' prints the token, which
-#                  is no new capability because echo can already. --cache writes into gh's own cache
+#                  -H values named above are checked; other headers are not read. --template programs
+#                  are not read. The --jq and -q programs of gh api are judged by gh-rules (gh_jq_refused):
+#                  env, input, import, include, module, $ and __loc__ are refused, so the token cannot be
+#                  printed through them. --cache writes into gh's own cache
 #                  directory. --paginate can run long. The -w cluster check over-refuses any
 #                  short-option cluster holding a w. settings.json allows Bash(gh api:*) and denies
 #                  no gh api form, so a plain gh api call reaches this guard, and gh-rules decides it:

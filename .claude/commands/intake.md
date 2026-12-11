@@ -36,18 +36,18 @@ Add `--label LABEL` or `--milestone TITLE` to narrow the list. `gh issue list` d
 **Open issues and PRs, with each author's association (a GET to the REST API):**
 
 ```
-gh api 'repos/OWNER/REPO/issues?state=open&per_page=100' --paginate --slurp
+gh api 'repos/OWNER/REPO/issues?state=open&per_page=100' --paginate --jq '.[] | {number: .number, title: .title, user: .user.login, author_association: .author_association, is_pull_request: (.pull_request != null), labels: [.labels[].name], milestone: .milestone.title, html_url: .html_url} | tojson'
 ```
 
-Every pull request is also an issue in this endpoint, so one list covers both. Each item carries `author_association`, which step 3 reads. `--slurp` with `--paginate` returns one array of all pages. Without a repository given, use `repos/{owner}/{repo}/issues?...` in the same quoted form.
+Every pull request is also an issue in this endpoint, so one list covers both. `--paginate` fetches every page, and the `--jq` filter runs on each page and prints one compact JSON object per line, one line per item. Each line carries `author_association`, which step 3 reads. `--jq` is read-only and works on gh releases that lack `--slurp`. Without a repository given, use `repos/{owner}/{repo}/issues?...` in the same quoted form.
 
 **Milestones (a GET to the REST API):**
 
 ```
-gh api 'repos/OWNER/REPO/milestones?state=open&per_page=100' --paginate --slurp
+gh api 'repos/OWNER/REPO/milestones?state=open&per_page=100' --paginate --jq '.[] | {number: .number, title: .title, due_on: .due_on, open_issues: .open_issues, html_url: .html_url} | tojson'
 ```
 
-Without a repository given, use `repos/{owner}/{repo}/milestones?state=open&per_page=100` in the same quoted form. `per_page=100` lifts the default page size of 30; `--paginate --slurp` reads the rest of a longer list.
+Without a repository given, use `repos/{owner}/{repo}/milestones?state=open&per_page=100` in the same quoted form. `per_page=100` lifts the default page size of 30; `--paginate` reads the rest of a longer list, and each line is one milestone.
 
 **Open PRs, and the Copilot-authored ones:**
 

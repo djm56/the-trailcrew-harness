@@ -789,6 +789,61 @@ expect_reason "gh api unknown short option" "$GUARD" "$(bash_main 'gh api repos/
 expect_reason "gh api with no endpoint" "$GUARD" "$(bash_main 'gh api --paginate')" "has no endpoint"
 expect_reason "gh api graphql field without =" "$GUARD" "$(bash_main 'gh api graphql -f query=x -f bare')" "is not query=..."
 
+# gh api --jq and -q: the two /intake commands as intake.md writes them, the value forms, the write forms that --jq
+# must not carry through, and the jq words that read the environment or a file. Each refusal of a jq word is pinned
+# to its reason, so the case cannot pass on a different rule.
+echo "== orchestrator-guard.sh: gh api --jq and -q (intake commands and value forms allowed)"
+while IFS= read -r c; do
+  expect ALLOW "intake and jq forms: $c" "$GUARD" "$(bash_main "$c")"
+done <<'JQALLOW'
+gh api 'repos/OWNER/REPO/issues?state=open&per_page=100' --paginate --jq '.[] | {number: .number, title: .title, user: .user.login, author_association: .author_association, is_pull_request: (.pull_request != null), labels: [.labels[].name], milestone: .milestone.title, html_url: .html_url} | tojson'
+gh api 'repos/OWNER/REPO/milestones?state=open&per_page=100' --paginate --jq '.[] | {number: .number, title: .title, due_on: .due_on, open_issues: .open_issues, html_url: .html_url} | tojson'
+gh api 'repos/{owner}/{repo}/issues?state=open&per_page=100' --paginate --jq '.[] | {number: .number, title: .title, user: .user.login, author_association: .author_association, is_pull_request: (.pull_request != null), labels: [.labels[].name], milestone: .milestone.title, html_url: .html_url} | tojson'
+gh api 'repos/{owner}/{repo}/milestones?state=open&per_page=100' --paginate --jq '.[] | {number: .number, title: .title, due_on: .due_on, open_issues: .open_issues, html_url: .html_url} | tojson'
+gh api repos/o/r/pulls --paginate --jq=.[].number
+gh api repos/o/r/pulls -q .[].number
+gh api repos/o/r/pulls -q.[].number
+gh api repos/o/r/pulls -iq .[].number
+gh api -X GET repos/o/r/pulls --jq '.[].number'
+JQALLOW
+
+echo "== orchestrator-guard.sh: gh api --jq and -q never make a write pass (refused)"
+while IFS= read -r c; do
+  expect DENY "jq does not carry a write: $c" "$GUARD" "$(bash_main "$c")"
+done <<'JQWRITE'
+gh api repos/o/r/issues --jq '.[]' -X POST
+gh api repos/o/r/issues --jq '.[]' -f a=b
+gh api repos/o/r/issues --jq '.[]' --input x
+gh api -q '.[]' -X DELETE repos/o/r/issues/1
+gh api --jq=.x -X PATCH repos/o/r/issues/1
+gh api repos/o/r/pulls/1/merge --jq '.[]' -X PUT
+gh api repos/o/r/merges --jq '.[]' -X POST
+gh api repos/o/r/pulls/1/merge --jq '.[]'
+JQWRITE
+
+echo "== orchestrator-guard.sh: gh api jq programs that read the environment, a file or a module (refused)"
+expect_reason "jq word env"                          "$GUARD" "$(bash_main 'gh api repos/o/r --jq env')" "names the environment, a file or a module"
+expect_reason "jq env.GH_TOKEN"                      "$GUARD" "$(bash_main "gh api repos/o/r --jq 'env.GH_TOKEN'")" "names the environment, a file or a module"
+expect_reason "jq word input"                        "$GUARD" "$(bash_main "gh api repos/o/r --jq 'input'")" "names the environment, a file or a module"
+expect_reason "jq word inputs in an array"           "$GUARD" "$(bash_main "gh api repos/o/r --jq '[inputs]'")" "names the environment, a file or a module"
+expect_reason "jq word input_filename"               "$GUARD" "$(bash_main "gh api repos/o/r --jq 'input_filename'")" "names the environment, a file or a module"
+expect_reason "jq word import"                       "$GUARD" "$(bash_main "gh api repos/o/r --jq 'import \"x\" as x; .'")" "names the environment, a file or a module"
+expect_reason "jq word include"                      "$GUARD" "$(bash_main "gh api repos/o/r --jq 'include \"x\"; .'")" "names the environment, a file or a module"
+expect_reason "jq word modulemeta through -q"        "$GUARD" "$(bash_main "gh api repos/o/r -q 'modulemeta(\"x\")'")" "names the environment, a file or a module"
+expect_reason "jq word env through the cluster -qenv" "$GUARD" "$(bash_main 'gh api repos/o/r -qenv')" "names the environment, a file or a module"
+expect_reason "jq word env inside a longer identifier" "$GUARD" "$(bash_main "gh api repos/o/r --jq '.[] | .environment'")" "names the environment, a file or a module"
+expect DENY "jq \$ENV.GH_TOKEN" "$GUARD" "$(bash_main "gh api repos/o/r --jq '\$ENV.GH_TOKEN'")"
+expect DENY "jq \$__loc__" "$GUARD" "$(bash_main "gh api repos/o/r --jq '\$__loc__'")"
+expect DENY "jq with a \$ variable (gh gives no --arg)" "$GUARD" "$(bash_main "gh api repos/o/r --jq '.[] | select(.x == \$y)'")"
+
+echo "== orchestrator-guard.sh: gh version and gh --version, read in every tier (exact words only)"
+expect ALLOW "gh version"                            "$GUARD" "$(bash_main 'gh version')"
+expect ALLOW "gh --version"                          "$GUARD" "$(bash_main 'gh --version')"
+expect_reason "gh version x (a word after version)"  "$GUARD" "$(bash_main 'gh version x')" "version and --version with no other word"
+expect_reason "gh --version x (a word after --version)" "$GUARD" "$(bash_main 'gh --version x')" "global option the guard does not read"
+expect_reason "gh version -R o/r (a flag after version)" "$GUARD" "$(bash_main 'gh version -R o/r')" "version and --version with no other word"
+expect DENY "gh version --json x"                    "$GUARD" "$(bash_main 'gh version --json x')"
+
 echo "== orchestrator-guard.sh: GITHUB_ assignment on a non-gh command (refused)"
 expect DENY "GITHUB_X=1 ls" "$GUARD" "$(bash_main 'GITHUB_X=1 ls')"
 
@@ -1633,6 +1688,38 @@ gh_main_as() { jq -n -c --arg c "$2" --arg a "$1" '{hook_event_name:"PreToolUse"
 gh_untyped() { jq -n -c --arg c "$1" '{hook_event_name:"PreToolUse", tool_name:"Bash", agent_id:"a1", tool_input:{command:$c}}'; }
 NL='
 '
+
+echo "== gh-guard.sh: gh version, gh --version and the intake forms (allowed for every tier)"
+while IFS= read -r c; do
+  expect ALLOW "junior-developer: $c"       "$GHGUARD" "$(gh_as junior-developer "$c")"
+  expect ALLOW "code-reviewer: $c"          "$GHGUARD" "$(gh_as code-reviewer "$c")"
+  expect ALLOW "doc-writer: $c"             "$GHGUARD" "$(gh_as doc-writer "$c")"
+  expect ALLOW "orchestrator, no agent: $c" "$GHGUARD" "$(bash_main "$c")"
+done <<'VERSION'
+gh version
+gh --version
+VERSION
+while IFS= read -r c; do
+  expect ALLOW "junior-developer: $c"      "$GHGUARD" "$(gh_as junior-developer "$c")"
+  expect ALLOW "code-reviewer: $c"         "$GHGUARD" "$(gh_as code-reviewer "$c")"
+  expect ALLOW "orchestrator, no agent: $c" "$GHGUARD" "$(bash_main "$c")"
+done <<'INTAKE'
+gh api 'repos/OWNER/REPO/issues?state=open&per_page=100' --paginate --jq '.[] | {number: .number, title: .title, user: .user.login, author_association: .author_association, is_pull_request: (.pull_request != null), labels: [.labels[].name], milestone: .milestone.title, html_url: .html_url} | tojson'
+gh api 'repos/OWNER/REPO/milestones?state=open&per_page=100' --paginate --jq '.[] | {number: .number, title: .title, due_on: .due_on, open_issues: .open_issues, html_url: .html_url} | tojson'
+gh api repos/o/r/pulls -q '.[].number'
+INTAKE
+while IFS= read -r c; do
+  expect DENY "junior-developer: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+  expect DENY "code-reviewer: $c"    "$GHGUARD" "$(gh_as code-reviewer "$c")"
+done <<'VERSIONDENY'
+gh version x
+gh --version x
+gh api repos/o/r/issues --jq '.[]' -X POST
+gh api repos/o/r/issues --jq '.[]' -f a=b
+gh api repos/o/r/issues --jq '.[]' --input x
+VERSIONDENY
+expect_reason "junior-developer: jq env is refused in the write tier too" "$GHGUARD" "$(gh_as junior-developer 'gh api repos/o/r --jq env')" "names the environment, a file or a module"
+expect_reason "code-reviewer: jq input is refused"                       "$GHGUARD" "$(gh_as code-reviewer "gh api repos/o/r --jq 'input'")" "names the environment, a file or a module"
 
 echo "== gh-guard.sh: write forms (ALLOW for the three developer roles, DENY for read-tier callers)"
 while IFS= read -r c; do

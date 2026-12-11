@@ -53,6 +53,7 @@
       "Bash(gh project list:*)", "Bash(gh project view:*)",
       "Bash(gh project item-list:*)", "Bash(gh project field-list:*)",
       "Bash(gh auth status:*)", "Bash(gh api:*)",
+      "Bash(gh version)", "Bash(gh --version)",
 
       "Bash(curl -sI:*)", "Bash(curl -I:*)",
 
