@@ -30,7 +30,7 @@ Running on Claude Code, the pieces sit like this:
 |------------|------|------|-------|--------------|
 | `orchestrator` | coordinator | primary | opus | Coordinates the specialists. Frames, delegates, checks, closes. Writes no code. |
 | `junior-developer` | junior developer | subagent | sonnet | Builds. Takes every scoped coding step. |
-| `senior-developer` | senior developer | subagent | opus | **Reserve.** Enters only by escalation: after two `junior-developer` fix rounds, or when the same CRITICAL is still open after two reviews. Never in an initial plan. |
+| `senior-developer` | senior developer | subagent | opus | **Reserve.** Enters only by escalation: after two `junior-developer` fix rounds, or when the same CRITICAL is still open after two junior fix rounds, confirmed by two reviews. Never in an initial plan. |
 | `code-reviewer` | code reviewer | subagent | opus | Reads changed files for correctness, security, style, and docs. Holds no shell, so any diff or command output it needs must come from the brief. |
 | `doc-writer` | doc writer | subagent | haiku | READMEs, docblocks, changelogs, API docs, and every mission file. |
 | `qa-verifier` | QA verification | subagent | opus | Drives a browser to verify rendered work against intent — visual fidelity, functional flow, responsive behaviour, accessibility. Reports findings; never fixes. Terminal, opt-in phase. |
