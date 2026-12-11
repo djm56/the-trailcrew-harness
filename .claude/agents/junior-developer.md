@@ -1,7 +1,7 @@
 ---
 name: junior-developer
 description: "Junior implementer. Builds the well-scoped coding work the orchestrator hands over — clean, commented, documented, and inside the lines of the brief."
-model: haiku
+model: sonnet
 tools: Read, Glob, Grep, Edit, Write, Bash, WebFetch, WebSearch, TodoWrite
 disallowedTools: Agent, Task
 skills:

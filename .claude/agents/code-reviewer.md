@@ -1,7 +1,7 @@
 ---
 name: code-reviewer
 description: "Code reviewer. Reads diffs and changed files for correctness, security, style, craft, and documentation. Reports findings; never rewrites the code."
-model: sonnet
+model: opus
 tools: Read, Glob, Grep, WebFetch, WebSearch, TodoWrite
 disallowedTools: Agent, Task
 skills:

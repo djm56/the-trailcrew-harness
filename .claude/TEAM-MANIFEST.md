@@ -29,9 +29,9 @@ Running on Claude Code, the pieces sit like this:
 | Identifier | Role | Mode | Model | What it does |
 |------------|------|------|-------|--------------|
 | `orchestrator` | coordinator | primary | opus | Coordinates the specialists. Frames, delegates, checks, closes. Writes no code. |
-| `junior-developer` | junior developer | subagent | haiku | Builds. Takes every scoped coding step. |
-| `senior-developer` | senior developer | subagent | sonnet | **Reserve.** Picks up code after `junior-developer` completes two fix rounds. Never in an initial plan. |
-| `code-reviewer` | code reviewer | subagent | sonnet | Reads changed files for correctness, security, style, and docs. Holds no shell, so any diff or command output it needs must come from the brief. |
+| `junior-developer` | junior developer | subagent | sonnet | Builds. Takes every scoped coding step. |
+| `senior-developer` | senior developer | subagent | opus | **Reserve.** Picks up code after `junior-developer` completes two fix rounds. Never in an initial plan. |
+| `code-reviewer` | code reviewer | subagent | opus | Reads changed files for correctness, security, style, and docs. Holds no shell, so any diff or command output it needs must come from the brief. |
 | `doc-writer` | doc writer | subagent | haiku | READMEs, docblocks, changelogs, API docs, and every mission file. |
 | `qa-verifier` | QA verification | subagent | opus | Drives a browser to verify rendered work against intent — visual fidelity, functional flow, responsive behaviour, accessibility. Reports findings; never fixes. Terminal, opt-in phase. |
 

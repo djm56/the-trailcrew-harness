@@ -1,7 +1,7 @@
 ---
 name: senior-developer
 description: "Senior developer, held in reserve. Takes on architecture calls, performance-sensitive work, refactors, and anything needing deeper judgement — but only by escalation."
-model: sonnet
+model: opus
 tools: Read, Glob, Grep, Edit, Write, Bash, WebFetch, WebSearch, TodoWrite
 disallowedTools: Agent, Task
 skills:
