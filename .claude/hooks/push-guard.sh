@@ -107,7 +107,8 @@
 #
 # A refusal prints a permissionDecision "deny" object on stdout, the same reason on stderr, and exits 2. That is
 # the shape orchestrator-guard.sh and gh-guard.sh use, so the reason reaches the model whichever channel
-# Claude Code reads.
+# Claude Code reads. Every reason, the fail-closed ones too, starts with "push-guard: ", added once in refuse(),
+# so the operator can tell which guard refused a call.
 #
 # Known limitations. This hook is a guard against accidental pushes, not a sandbox against deliberate evasion.
 #   - A split-quoted spelling such as g"i"t is not recognised by the scope test. Whether Claude Code's permission
@@ -148,11 +149,12 @@ ALLOWED="Allowed: git push [-u|--set-upstream] origin <branch> for a branch that
 # refuse <reason>: refuse the call. The reason goes out as a permissionDecision "deny" object on stdout and to
 # stderr, and the hook exits 2. jq builds the object; without jq a fixed reason is printed instead.
 refuse() {
-  msg="$1"
+  # Every refusal, fail-closed ones included, passes through here, so this one prefix names the guard in all of them.
+  msg="push-guard: $1"
   if ! { command -v jq >/dev/null 2>&1 && jq -n -c --arg r "$msg" \
     '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: $r}}'; }
   then
-    printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"A git push was refused; see stderr for the reason."}}'
+    printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"push-guard: a git push was refused; see stderr for the reason."}}'
   fi
   printf '%s\n' "$msg" >&2
   exit 2
@@ -193,7 +195,7 @@ raw_names_push() {
 # passes, with a note on stderr.
 failsafe() {
   if raw_names_push; then
-    refuse "push-guard could not finish its check ($1), and the call may be a git push, so it is refused until the check can run. Install jq and tr. $ALLOWED"
+    refuse "could not finish its check ($1), and the call may be a git push, so it is refused until the check can run. Install jq and tr. $ALLOWED"
   fi
   printf '[push-guard.sh] check skipped: %s\n' "$1" >&2
   exit 0

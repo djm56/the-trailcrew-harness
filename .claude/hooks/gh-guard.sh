@@ -102,7 +102,9 @@
 # check reads the decoded command, not the raw input.
 #
 # A refusal prints a permissionDecision "deny" object on stdout, the same reason on stderr, and exits 2. The
-# shape is the one push-guard.sh uses, so the reason reaches the model whichever channel Claude Code reads.
+# shape is the one push-guard.sh uses, so the reason reaches the model whichever channel Claude Code reads. Every
+# reason, the fail-closed ones too, starts with "gh-guard: ", added once in deny(), so the operator can tell which
+# guard refused a call.
 #
 # Known limitations (not sandbox-grade; this is a guard against accidental and casual gh writes):
 #   - Every refusal above, and every check, applies only to a command that could hold gh. A command word
@@ -139,11 +141,12 @@ ALLOWED="gh calls are judged by tier (.claude/hooks/lib/gh-rules.awk); merging, 
 
 # deny <reason>: refuse the call with one actionable line.
 deny() {
-  msg="$1. $ALLOWED"
+  # The one place the guard is named: every refusal, fail-closed ones included, passes through here.
+  msg="gh-guard: $1. $ALLOWED"
   if ! jq -n -c --arg r "$msg" \
     '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: $r}}'
   then
-    printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"A gh call was refused; see stderr for the reason."}}'
+    printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"gh-guard: a gh call was refused; see stderr for the reason."}}'
   fi
   printf '%s\n' "$msg" >&2
   exit 2
@@ -181,7 +184,7 @@ raw_names_gh() {
 # text is the raw input unless the caller passes one; the awk-failure path passes the decoded command.
 failsafe() {
   if raw_names_gh "${2-$INPUT}"; then
-    deny "gh-guard could not finish its check ($1), and the call may name gh, so the call is refused until the check can run"
+    deny "could not finish its check ($1), and the call may name gh, so the call is refused until the check can run"
   fi
   printf '[gh-guard.sh] check skipped: %s\n' "$1" >&2
   exit 0

@@ -167,6 +167,25 @@ expect_reason() {
   fi
 }
 
+# expect_prefix <label> <hook> <json> <prefix>: a DENY with exit 2 whose reason STARTS with <prefix>, so the
+# operator can tell which guard refused. Counts as one check. The prefix is matched literally.
+expect_prefix() {
+  run "$2" "$3"
+  REASON_TEXT="$(printf '%s' "$OUT" | jq -r '.hookSpecificOutput.permissionDecisionReason' 2>/dev/null)"
+  case "$REASON_TEXT" in
+    "$4"*) STARTS=1 ;;
+    *) STARTS=0 ;;
+  esac
+  if [ "$RESULT" = DENY ] && [ "$RC" -eq 2 ] && [ "$STARTS" = 1 ]; then
+    PASS=$((PASS + 1))
+    printf 'ok    DENY  %s (reason starts with "%s")\n' "$1" "$4"
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL  want DENY with reason starting "%s": %s (got %s rc=%s)\n' "$4" "$1" "$RESULT" "$RC"
+    [ -n "$OUT" ] && printf '      %s\n' "$OUT"
+  fi
+}
+
 echo "== orchestrator-guard.sh: file tools"
 expect DENY  "main session Edit"                       "$GUARD" "$(tool_main Edit /p/src/app.js)"
 expect DENY  "main session Write"                      "$GUARD" "$(tool_main Write /p/README.md)"
@@ -1437,6 +1456,7 @@ expect_reason "git --git-dir=x (unspaced)" "$PUSH_GUARD" "$(bash_main 'git --git
 # A git reached by its path is still git: the */git scope arm puts it in scope, and the first-word check refuses it.
 echo "== push-guard.sh: git reached by path (refused, reason pinned)"
 expect_reason "/usr/bin/git push origin main" "$PUSH_GUARD" "$(bash_main '/usr/bin/git push origin main')" "the command must start with git push"
+expect_prefix "push-guard refusal starts with the guard name (protected branch)" "$PUSH_GUARD" "$(bash_main 'git push origin main')" "push-guard: "
 
 # FLIP (2026-12-09): the push guard fails closed for pushes. Without jq, a call whose raw text holds git and push
 # as words is refused, including a plain push that the full check would allow. The other calls pass.
@@ -1446,6 +1466,7 @@ tools_path "$NOJQP" sh cat grep
 control "no-jq (push-guard)" "$NOJQP" jq sh cat grep
 RUN_PATH="$NOJQP"
 expect DENY  "no jq: git push origin main is refused (FLIP: was ALLOW, no check ran)" "$PUSH_GUARD" "$(bash_main 'git push origin main')"
+expect_prefix "no jq: the fixed fallback reason names push-guard" "$PUSH_GUARD" "$(bash_main 'git push origin main')" "push-guard: "
 expect DENY  "no jq: git push --force origin task/a is refused (FLIP: was ALLOW)" "$PUSH_GUARD" "$(bash_main 'git push --force origin task/a')"
 expect DENY  "no jq: git push origin task/a is refused too, since the check cannot run" "$PUSH_GUARD" "$(bash_main 'git push origin task/a')"
 expect DENY  "no jq: bare git push from a subagent is refused" "$PUSH_GUARD" "$(bash_sub 'git push')"
@@ -1485,6 +1506,7 @@ control "no-tr (push-guard)" "$NOTRP" tr sh cat jq
 RUN_PATH="$NOTRP"
 # FLIP (2026-12-09): fails closed for pushes, as for jq.
 expect DENY  "no tr: git push origin main is refused (FLIP: was ALLOW, no check ran)" "$PUSH_GUARD" "$(bash_main 'git push origin main')"
+expect_prefix "no tr: the fail-closed reason names push-guard" "$PUSH_GUARD" "$(bash_main 'git push origin main')" "push-guard: could not finish its check"
 expect ALLOW "no tr: git status (no push word, exit 0)" "$PUSH_GUARD" "$(bash_main 'git status')"
 expect_raw DENY  "no tr: newline escape before git (echo x, backslash n, git push)" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"echo x\ngit push origin refs/heads/main"}}'
 RUN_PATH=""
@@ -2557,8 +2579,10 @@ RUN_GH_LIB="$GHLIBT/unreadable.awk"
 expect_reason "lib unreadable (a directory): gh pr view" "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1')" "could not be read"
 RUN_GH_LIB="$GHLIBT/broken.awk"
 expect_reason "lib fails to parse: gh pr view"         "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1')" "could not finish its check"
+expect_prefix "lib fails to parse: the fail-closed reason names gh-guard" "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1')" "gh-guard: could not finish its check"
 expect ALLOW  "lib fails to parse: a command with no gh word passes" "$GHGUARD" "$(gh_as junior-developer 'ls -la')"
 RUN_GH_LIB=""
+expect_prefix "gh-guard refusal starts with the guard name (pr merge)" "$GHGUARD" "$(bash_main 'gh pr merge 1')" "gh-guard: "
 expect ALLOW  "control: real lib again, gh pr view allowed" "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1')"
 rm -rf "$GHLIBT"
 
@@ -2575,6 +2599,7 @@ tools_path "$GHNOJQ" sh cat awk tr grep dirname basename
 control "no-jq (gh-guard)" "$GHNOJQ" jq sh cat awk tr grep dirname
 RUN_PATH="$GHNOJQ"
 expect DENY  "no jq: gh pr view refused"               "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1')"
+expect_prefix "no jq: the fixed fallback reason names gh-guard" "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1')" "gh-guard: "
 expect ALLOW "no jq: a command with no gh word passes" "$GHGUARD" "$(gh_as junior-developer 'ls -la')"
 RUN_PATH=""
 GHNOAWK="$(mktemp -d)"
