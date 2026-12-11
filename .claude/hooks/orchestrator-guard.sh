@@ -136,8 +136,21 @@
 #                  Globs: a git or cd word holding an unquoted, unescaped *, ? or [ is refused whatever it matches, because
 #                  the shell would expand it to paths the guard never reads (git -C /tmp/claude-*/-p-one/*/scr*/clone1 log,
 #                  /scratchpa[d]). A quoted glob (git log -- '*.md') reaches git as text and is allowed. The rule is
-#                  word-level: a glob in a word of another command (ls, cat, grep) is unaffected, and a glob that
-#                  an expansion builds ($X, a substitution) is refused by the expansion rules, not this one.
+#                  word-level: a glob in a word of another command (ls, cat, grep) is unaffected.
+#                  Braces: a git or cd command with an unquoted, unescaped brace expansion (a { whose text up to the next
+#                  }, space or tab holds a comma or "..", as in /t{m,m}p or scratchpa{d,d}) is refused as a whole, read
+#                  before the braces are cut into separate commands, so the protection does not depend on that cut. The rule
+#                  is per simple command, not per word. Quoted braces ('{a,b}') and escaped ones reach git as text and
+#                  are allowed. HEAD@{1}, HEAD^{commit} and stash@{0} are not brace expansions, but are still refused today,
+#                  because an unquoted { or } is a command separator in this guard (a known limit, not a decision).
+#                  Expansions: git refuses any word with an expansion ($X, a substitution) through its CHECKED entry,
+#                  quoted or not. cd has its own rule: a word with an expansion ($X, "$X", ${X}, a substitution) is refused,
+#                  and so is a leading ~ other than plain ~ and ~/ (~user, ~+ and ~- are the home folder of another user, the
+#                  current folder and the previous folder), and so is - alone (OLDPWD), because each names a folder the guard
+#                  cannot read. An assignment to CDPATH, OLDPWD or HOME is refused with the other variables that change what a
+#                  command does (see the PATH list), so cd cannot be pointed at a scratchpad folder through a variable.
+#                  The guard reads one command: a CDPATH, OLDPWD or HOME that was already in the shell's environment before it
+#                  is not seen (a relative cd could use it), and the operator's environment is outside this guard.
 #                  Reading the clone is done with the file tools (cat, grep, ls). Re-reading a wiki means a fresh clone
 #                  to a new name; no git pull is allowed in the clone.
 #                  Limits of the clone rule: a symlink a subagent plants in the project or the scratchpad, under an
@@ -580,6 +593,43 @@ function globword(s) {
   return (index(s, "*") > 0 || index(s, "?") > 0 || index(s, "[") > 0)
 }
 
+# braceexp(p): true when the skeleton text p (one piece, before the braces split it) holds a brace expansion the shell
+# would perform: an unquoted, unescaped { whose text, up to the next } or white space, holds a comma or "..".
+# Quoted text sits behind marker characters and an escaped character is reduced to a mark, so what is left is
+# what the shell would read. HEAD@{1} and HEAD^{commit} hold neither and are not expansions. An unterminated
+# {a,b is flagged too, although bash would leave it alone: refusing it costs nothing.
+function braceexp(p,   n, i, j, ch, t) {
+  n = length(p)
+  for (i = 1; i <= n; i++) {
+    if (substr(p, i, 1) != "{") continue
+    t = ""
+    for (j = i + 1; j <= n; j++) {
+      ch = substr(p, j, 1)
+      if (ch == "}" || ch == " " || ch == "\t") break
+      t = t ch
+    }
+    if (index(t, ",") > 0 || index(t, "..") > 0) return 1
+  }
+  return 0
+}
+
+# pathword_check(i): the checks a git or cd word w[i] gets for text the shell may rewrite into a scratchpad path:
+# it must not name the scratchpad and must not hold an unquoted glob. Brace expansion is judged by piece (braceexp),
+# and expansions ($, backticks) by dynword, in the callers.
+function pathword_check(i) {
+  if (w[i] == "") return
+  if (scratch_word(w[i])) found(SCRATCH_MSG)
+  if (globword(w[i])) found(GLOB_MSG)
+}
+
+# cdword_check(i): a cd word must be written out. An expansion, a ~user, ~+ or ~- form, and - (the previous folder,
+# OLDPWD) each name a folder the guard cannot read; plain ~ and ~/... resolve to the home folder.
+function cdword_check(i) {
+  if (w[i] == "") return
+  if (dynword(i) || unq(w[i]) == "-") found(CDDYN_MSG)
+  if (substr(w[i], 1, 1) == "~" && w[i] != "~" && substr(w[i], 1, 2) != "~/") found(CDDYN_MSG)
+}
+
 # cmdword(cw): the command name when cw is a plain word (a bare name, [ or [[, or an absolute
 # path in a system directory), else "" for anything quoted, escaped, expanded or elsewhere.
 function cmdword(cw) {
@@ -687,10 +737,8 @@ function sed_check(from, last,   m, u, hase, expe, scr, pos1, haspos, pos1dyn, d
 function git_check(from, last,   m, u, q, sub_, ok) {
   # A git argument that names the scratchpad is refused whatever the subcommand, so no git runs in a wiki clone
   # (git -C <clone> log included). See the header.
-  for (q = from; q <= last; q++) {
-    if (w[q] != "" && scratch_word(w[q])) found(SCRATCH_MSG)
-    if (w[q] != "" && globword(w[q])) found(GLOB_MSG)
-  }
+  if (curbrace) found(BRACE_MSG)
+  for (q = from; q <= last; q++) pathword_check(q)
   m = from
   while (m <= last) {
     u = unq(w[m])
@@ -777,10 +825,8 @@ function check_reader(v, from, last,   m, u, np, ok) {
   }
   # cd into the scratchpad would leave the shell where a plain git call reads a wiki clone. See SCRATCH_MSG.
   if (v == "cd") {
-    for (m = from; m <= last; m++) {
-      if (w[m] != "" && scratch_word(w[m])) found(SCRATCH_MSG)
-      if (w[m] != "" && globword(w[m])) found(GLOB_MSG)
-    }
+    if (curbrace) found(BRACE_MSG)
+    for (m = from; m <= last; m++) { cdword_check(m); pathword_check(m) }
     return
   }
   if (v == "unzip") { unzip_check(from, last); return }
@@ -878,6 +924,8 @@ function check_reader(v, from, last,   m, u, np, ok) {
 BEGIN {
   UNZIP_MSG = "`unzip` is allowed only with -l, -p, -t, -v or -Z and plain, unquoted archive names"
   GLOB_MSG = "a git or cd word holds an unquoted glob character (*, ? or [); the shell would expand it to paths the guard cannot read, such as a scratchpad folder. Write the path out, or quote the pattern"
+  BRACE_MSG = "a git or cd command has an unquoted, unescaped brace expansion ({ with a , or .. before its }); the shell would build words the guard cannot read, such as a scratchpad path. Write each path out, or quote the braces"
+  CDDYN_MSG = "a cd word holds an expansion ($, a backtick, $( ), a ~user, ~+ or ~- form, or is -); the shell would build a path the guard cannot read, such as a scratchpad folder, or return to the previous folder. Write the path out; ~ and ~/ alone are accepted"
   SCRATCH_MSG = "a git or cd argument names the scratchpad, where a wiki clone is kept; no git command runs in a clone and cd does not enter the scratchpad, because a subagent can plant the .git/config of a clone. Run the command from the project folder, with a path outside the scratchpad"
   SEDDYN = "`sed` script made with an expansion (a double-quoted or unquoted $); write the script in single quotes"
   SYSPATH = "^(/usr/local/bin|/usr/bin|/bin|/usr/sbin|/sbin|/opt/homebrew/bin)/[A-Za-z][A-Za-z0-9_.+-]*$"
@@ -971,10 +1019,22 @@ BEGIN {
   # r already has the harmless redirects (2>&1, >/dev/null) removed, so they are not read as & or > words.
   s = fname_rewrite(r)
   gsub(/&&|\|\|/, "\n", s)
-  gsub(/[;|&(){}]/, "\n", s)
-  nseg = split(s, seg, "\n")
+  gsub(/[;|&()]/, "\n", s)
+  # The braces split a piece into segments after the piece is read for brace expansion, so a word such as
+  # /t{m,m}p is judged whole here and is not left to the separator rule: segbrace[] carries the verdict
+  # to every segment cut from the piece.
+  npiece = split(s, bpiece, "\n")
+  nseg = 0
+  for (pi = 1; pi <= npiece; pi++) {
+    bx = braceexp(bpiece[pi])
+    ptxt = bpiece[pi]
+    gsub(/[{}]/, "\n", ptxt)
+    npart = split(ptxt, bpart, "\n")
+    for (pj = 1; pj <= npart; pj++) { nseg++; seg[nseg] = bpart[pj]; segbrace[nseg] = bx }
+  }
 
   for (si = 1; si <= nseg; si++) {
+    curbrace = segbrace[si]
     nw = split(seg[si], w, /[ \t]+/)
     j = 1
     while (j <= nw && w[j] == "") j++
@@ -983,7 +1043,7 @@ BEGIN {
       if (w[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
         nm = w[j]
         sub(/=.*/, "", nm)
-        if (nm ~ /^(PATH|IFS|ENV|BASH_ENV|SHELLOPTS|PS4|PROMPT_COMMAND|LD_[A-Z_]+|DYLD_[A-Z_]+|GIT_[A-Z_]+|GH_[A-Z_]+|GITHUB_[A-Z_]+)$/) found("an assignment to " nm " can change what runs")
+        if (nm ~ /^(PATH|CDPATH|OLDPWD|HOME|IFS|ENV|BASH_ENV|SHELLOPTS|PS4|PROMPT_COMMAND|LD_[A-Z_]+|DYLD_[A-Z_]+|GIT_[A-Z_]+|GH_[A-Z_]+|GITHUB_[A-Z_]+)$/) found("an assignment to " nm " can change what runs")
         j++; continue
       }
       if (w[j] in KEYW) { j++; continue }
