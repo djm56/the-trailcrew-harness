@@ -75,7 +75,7 @@
 #                  delegates it. The check runs where awk is the command word, including
 #                  find -exec awk.
 #       find       -delete, -fprint*, -fls are refused. -exec/-execdir/-ok/-okdir are allowed
-#                  only when the command is itself a listed reader (not find, cd or [); that
+#                  only when the command is itself a listed reader (not find or [); that
 #                  command is judged by the same rules as anywhere else. Its arguments end at the
 #                  find terminator: a \; word, a quoted ';', or a + directly after the {}
 #                  placeholder. A standalone {} is rewritten to the control character \005. The
@@ -125,36 +125,33 @@
 #                  never instructions. Nothing may run inside the clone, because a subagent shares the scratchpad and
 #                  could plant .git/config entries (core.fsmonitor, core.sshCommand) that would run as the orchestrator.
 #                  So a git argument that names the scratchpad is refused whatever the subcommand (git -C <clone> log
-#                  included), and so is a cd to such a path. "Names the scratchpad" means a word holding a /scratchpad path
+#                  included). "Names the scratchpad" means a word holding a /scratchpad path
 #                  segment (/scratchpad followed by / or the end of the word), or one holding /tmp/claude-<digits> or
 #                  /private/tmp/claude-<digits> that starts the word or follows a character that cannot be part of a
 #                  path (so --git-dir=/tmp/claude-1/x is caught). The match ignores letter case, so /Scratchpad/ and
 #                  /TMP/claude-1/x are refused too (a case-insensitive file system, macOS, would resolve them); on a
 #                  case-sensitive one that over-refuses a folder that merely spells it so. A path such as docs/scratchpad.md
 #                  or scratchpad-notes/x is not refused. A relative path into a scratchpad (scratchpad/x with no leading /)
-#                  is not seen: reaching it needs a cd or -C to a folder above it, and that word is refused.
-#                  Globs: a git or cd word holding an unquoted, unescaped *, ? or [ is refused whatever it matches, because
+#                  is not seen: the shell stays in the folder the session started in (see cd below), so reaching a scratchpad
+#                  from there needs a -C or --git-dir to a folder above it, and that word is refused.
+#                  Globs: a git word holding an unquoted, unescaped *, ? or [ is refused whatever it matches, because
 #                  the shell would expand it to paths the guard never reads (git -C /tmp/claude-*/-p-one/*/scr*/clone1 log,
 #                  /scratchpa[d]). A quoted glob (git log -- '*.md') reaches git as text and is allowed. The rule is
 #                  word-level: a glob in a word of another command (ls, cat, grep) is unaffected.
-#                  Braces: a git or cd command with an unquoted, unescaped brace expansion (a { whose text up to the next
-#                  }, space or tab holds a comma or "..", as in /t{m,m}p or scratchpa{d,d}) is refused as a whole, read
-#                  before the braces are cut into separate commands, so the protection does not depend on that cut. The rule
-#                  is per simple command, not per word. Quoted braces ('{a,b}') and escaped ones reach git as text and
-#                  are allowed. HEAD@{1}, HEAD^{commit} and stash@{0} are not brace expansions, but are still refused today,
+#                  Braces: a git command with an unquoted, unescaped brace expansion (a { whose text up to its matching },
+#                  or up to a space or tab, holds a comma or "..", as in /t{m,m}p or scratchpa{d,d}) is refused as a whole,
+#                  read before the braces are cut into separate commands, so the protection does not depend on that cut.
+#                  The scan counts nested braces, so {a{b}c,d} is refused too, and it looks at the text of the whole group
+#                  (inner braces left out), so it may refuse more than the shell would expand. The rule is per simple
+#                  command, not per word. Quoted braces ('{a,b}') and escaped ones reach git as text and are allowed.
+#                  HEAD@{1}, HEAD^{commit} and stash@{0} are not brace expansions, but are still refused today,
 #                  because an unquoted { or } is a command separator in this guard (a known limit, not a decision).
 #                  Expansions: git refuses any word with an expansion ($X, a substitution) through its CHECKED entry,
-#                  quoted or not. cd has its own rule: a word with an expansion ($X, "$X", ${X}, a substitution) is refused,
-#                  and so is a leading ~ other than plain ~ and ~/ (~user, ~+ and ~- are the home folder of another user, the
-#                  current folder and the previous folder), and so is - alone (OLDPWD), because each names a folder the guard
-#                  cannot read. An assignment to CDPATH, OLDPWD or HOME is refused with the other variables that change what a
-#                  command does (see the PATH list), so cd cannot be pointed at a scratchpad folder through a variable.
-#                  The guard reads one command: a CDPATH, OLDPWD or HOME that was already in the shell's environment before it
-#                  is not seen (a relative cd could use it), and the operator's environment is outside this guard.
+#                  quoted or not.
 #                  Reading the clone is done with the file tools (cat, grep, ls). Re-reading a wiki means a fresh clone
 #                  to a new name; no git pull is allowed in the clone.
 #                  Limits of the clone rule: a symlink a subagent plants in the project or the scratchpad, under an
-#                  ordinary name, can name a scratchpad folder that the git and cd rules do not see (the symlink
+#                  ordinary name, can name a scratchpad folder that the git rules do not see (the symlink
 #                  limitation below). Only the parent of <dest> is checked for a symlink, not each folder above it. The
 #                  clone uses the user's own git configuration, so an insteadOf rule there would redirect it. The
 #                  guard reads one command and not the shell's working directory. A private wiki needs credentials
@@ -164,6 +161,22 @@
 #                  nothing, and the operator approves the wiki clone at the prompt. A subagent's git clone is not judged by
 #                  any hook and also prompts, so it never runs unseen (-c, --config, --template and --recurse-submodules
 #                  can run code).
+#       cd         refused outright, whatever its arguments (operator decision, 2026-12-11). Every way of reaching a folder
+#                  the guard did not read ends in a change of directory: a variable or expansion ($X, "$X", ${X}, a
+#                  substitution), CDPATH, OLDPWD, HOME, ~user, ~+, ~-, a glob, a brace. Checking each one left a gap each
+#                  time, so cd itself is out, and the orchestrator reads with absolute paths and git -C <path>. The shell's
+#                  working directory can change only through cd (find, git -C and the other listed readers leave it alone),
+#                  so it stays where the session started. The guard still reads one command and not that folder, and
+#                  the operator's environment is outside this guard. The same reasoning refuses the other ways a listed
+#                  command can set a variable the guard does not read: an assignment to CDPATH, OLDPWD, HOME, PATH and
+#                  the rest of the list above (also as the variable of a for or select loop) is refused, and so is
+#                  printf -v (see printf below). The remaining builtins that assign or change the shell (export, declare,
+#                  typeset, local, readonly, let, eval, source, ., set, shopt, alias, hash, enable, getopts, read, mapfile,
+#                  readarray, unset, exec, trap, pushd, popd) are not on the list, so each is refused as an unlisted command.
+#       printf     -v, in any spelling (-v NAME, -vNAME, a cluster holding v, a quoted option, an expansion where an option
+#                  could stand) among the leading options is refused: bash's printf -v NAME assigns a shell variable, which
+#                  no assignment check would see. The scan ends at the first word that is not an option, or at --, so words
+#                  after the format are data (printf '%s' -v is allowed).
 #       gh         the gh rules live in .claude/hooks/lib/gh-rules.awk, the one source shared with
 #                  gh-guard.sh (the subagents' guard). This guard loads that file in front of its program
 #                  and runs it with GH_TIER=read (the orchestrator's tier). The forms, in the read
@@ -577,7 +590,7 @@ function longopt(u, full,   n) {
 # scratch_word(s): true when the word s, read unquoted and in lower case, names the session scratchpad: a /scratchpad path
 # segment (followed by / or the end of the word), or a /tmp/claude-<digits> folder (which covers /private/tmp/claude-) that
 # starts the word or follows a character that cannot be part of a path, as in --git-dir=/tmp/claude-1/x. A path like
-# docs/scratchpad.md or x/tmp/claude-1 is not the scratchpad. A git or cd that names one is refused (see SCRATCH_MSG).
+# docs/scratchpad.md or x/tmp/claude-1 is not the scratchpad. A git word that names one is refused (see SCRATCH_MSG).
 # The text is lower-cased first, so /Scratchpad and /TMP/claude-1 are caught on a case-insensitive file system (macOS);
 # on a case-sensitive one that over-refuses a folder that merely spells it so.
 # The patterns are strings, not /regex/ literals, so the slashes need no escape in any awk.
@@ -594,18 +607,23 @@ function globword(s) {
 }
 
 # braceexp(p): true when the skeleton text p (one piece, before the braces split it) holds a brace expansion the shell
-# would perform: an unquoted, unescaped { whose text, up to the next } or white space, holds a comma or "..".
-# Quoted text sits behind marker characters and an escaped character is reduced to a mark, so what is left is
-# what the shell would read. HEAD@{1} and HEAD^{commit} hold neither and are not expansions. An unterminated
-# {a,b is flagged too, although bash would leave it alone: refusing it costs nothing.
-function braceexp(p,   n, i, j, ch, t) {
+# would perform: an unquoted, unescaped { whose group, up to its matching } (nested braces are counted) or up to
+# white space, holds a comma or "..". The text tested is the group with its inner braces left out, so {a{b}c,d} is
+# flagged although its first } comes before the comma. Quoted text sits behind marker characters and an escaped
+# character is reduced to a mark, so what is left is what the shell would read. HEAD@{1} and HEAD^{commit} hold
+# neither and are not expansions. An unterminated {a,b is flagged too, although bash would leave it alone, and
+# so may a group whose comma sits inside an inner group: refusing more than the shell expands costs nothing.
+function braceexp(p,   n, i, j, ch, t, depth) {
   n = length(p)
   for (i = 1; i <= n; i++) {
     if (substr(p, i, 1) != "{") continue
     t = ""
+    depth = 1
     for (j = i + 1; j <= n; j++) {
       ch = substr(p, j, 1)
-      if (ch == "}" || ch == " " || ch == "\t") break
+      if (ch == " " || ch == "\t") break
+      if (ch == "{") { depth++; continue }
+      if (ch == "}") { depth--; if (depth == 0) break; continue }
       t = t ch
     }
     if (index(t, ",") > 0 || index(t, "..") > 0) return 1
@@ -613,7 +631,7 @@ function braceexp(p,   n, i, j, ch, t) {
   return 0
 }
 
-# pathword_check(i): the checks a git or cd word w[i] gets for text the shell may rewrite into a scratchpad path:
+# pathword_check(i): the checks a git word w[i] gets for text the shell may rewrite into a scratchpad path:
 # it must not name the scratchpad and must not hold an unquoted glob. Brace expansion is judged by piece (braceexp),
 # and expansions ($, backticks) by dynword, in the callers.
 function pathword_check(i) {
@@ -622,12 +640,25 @@ function pathword_check(i) {
   if (globword(w[i])) found(GLOB_MSG)
 }
 
-# cdword_check(i): a cd word must be written out. An expansion, a ~user, ~+ or ~- form, and - (the previous folder,
-# OLDPWD) each name a folder the guard cannot read; plain ~ and ~/... resolve to the home folder.
-function cdword_check(i) {
-  if (w[i] == "") return
-  if (dynword(i) || unq(w[i]) == "-") found(CDDYN_MSG)
-  if (substr(w[i], 1, 1) == "~" && w[i] != "~" && substr(w[i], 1, 2) != "~/") found(CDDYN_MSG)
+# badvar(nm): true when nm is a variable that changes what a command does or where it runs (the list the
+# assignment check and the for/select check share). CDPATH, OLDPWD and HOME stay on it although cd is refused:
+# a git word with a ~ reads HOME, and the list is cheap.
+function badvar(nm) {
+  return (nm ~ /^(PATH|CDPATH|OLDPWD|HOME|IFS|ENV|BASH_ENV|SHELLOPTS|PS4|PROMPT_COMMAND|LD_[A-Z_]+|DYLD_[A-Z_]+|GIT_[A-Z_]+|GH_[A-Z_]+|GITHUB_[A-Z_]+)$/)
+}
+
+# printf_check(from, last): bash printf -v NAME assigns a shell variable, which the assignment check never sees.
+# Only the leading options are read: the scan stops at -- or at the first word that is not an option, because
+# every later word is the format or its data. An option that holds v (-v, -vNAME, -xv, a quoted -v) is refused,
+# and so is a word in the option position that holds an expansion, since it could expand to -v.
+function printf_check(from, last,   m, u) {
+  for (m = from; m <= last; m++) {
+    if (w[m] == "") continue
+    u = unq(w[m])
+    if (dynword(m) && (u ~ /^[$\003]/ || u ~ /^-/)) found(PRINTFV_MSG)
+    if (u == "--" || u !~ /^-/) break
+    if (index(u, "v") > 0) found(PRINTFV_MSG)
+  }
 }
 
 # cmdword(cw): the command name when cw is a plain word (a bare name, [ or [[, or an absolute
@@ -823,12 +854,7 @@ function check_reader(v, from, last,   m, u, np, ok) {
       if (dynword(m))
         found("`" v "` has an expansion ($, a backtick or $( ) in an argument, quoted or not; it could be an option the guard cannot read, so write the argument out literally")
   }
-  # cd into the scratchpad would leave the shell where a plain git call reads a wiki clone. See SCRATCH_MSG.
-  if (v == "cd") {
-    if (curbrace) found(BRACE_MSG)
-    for (m = from; m <= last; m++) { cdword_check(m); pathword_check(m) }
-    return
-  }
+  if (v == "printf") { printf_check(from, last); return }
   if (v == "unzip") { unzip_check(from, last); return }
   if (v == "find") { find_check(from, last); return }
   if (v == "sed" || v == "gsed") { sed_check(from, last); return }
@@ -923,18 +949,20 @@ function check_reader(v, from, last,   m, u, np, ok) {
 
 BEGIN {
   UNZIP_MSG = "`unzip` is allowed only with -l, -p, -t, -v or -Z and plain, unquoted archive names"
-  GLOB_MSG = "a git or cd word holds an unquoted glob character (*, ? or [); the shell would expand it to paths the guard cannot read, such as a scratchpad folder. Write the path out, or quote the pattern"
-  BRACE_MSG = "a git or cd command has an unquoted, unescaped brace expansion ({ with a , or .. before its }); the shell would build words the guard cannot read, such as a scratchpad path. Write each path out, or quote the braces"
-  CDDYN_MSG = "a cd word holds an expansion ($, a backtick, $( ), a ~user, ~+ or ~- form, or is -); the shell would build a path the guard cannot read, such as a scratchpad folder, or return to the previous folder. Write the path out; ~ and ~/ alone are accepted"
-  SCRATCH_MSG = "a git or cd argument names the scratchpad, where a wiki clone is kept; no git command runs in a clone and cd does not enter the scratchpad, because a subagent can plant the .git/config of a clone. Run the command from the project folder, with a path outside the scratchpad"
+  GLOB_MSG = "a git word holds an unquoted glob character (*, ? or [); the shell would expand it to paths the guard cannot read, such as a scratchpad folder. Write the path out, or quote the pattern"
+  BRACE_MSG = "a git command has an unquoted, unescaped brace expansion ({ with a , or .. before its }); the shell would build words the guard cannot read, such as a scratchpad path. Write each path out, or quote the braces"
+  CD_MSG = "cd is refused for the orchestrator (operator decision, 2026-12-11): every variable, expansion or search path that could send it to a folder the guard did not read ends in a cd. Read with absolute paths and git -C <path>, from the folder the session started in"
+  PRINTFV_MSG = "printf -v assigns a shell variable (CDPATH, HOME or PATH among them) in a way the assignment check cannot read; the orchestrator does not use printf -v, and a word that could expand to -v in the option position is refused too"
+  SCRATCH_MSG = "a git argument names the scratchpad, where a wiki clone is kept; no git command runs in a clone, because a subagent can plant the .git/config of a clone. Run the command from the project folder, with a path outside the scratchpad"
   SEDDYN = "`sed` script made with an expansion (a double-quoted or unquoted $); write the script in single quotes"
   SYSPATH = "^(/usr/local/bin|/usr/bin|/bin|/usr/sbin|/sbin|/opt/homebrew/bin)/[A-Za-z][A-Za-z0-9_.+-]*$"
 
   # READ: the only commands the orchestrator may run. Everything else is refused.
-  split("ls cat head tail wc grep egrep fgrep rg find diff cmp stat file date pwd which type tree sort uniq cut jq awk gawk mawk nawk sed gsed echo printf test [ sh bash zsh dash ksh git gh unzip curl cd true false basename dirname realpath readlink du tr nl sleep uname whoami id", a, " ")
+  split("ls cat head tail wc grep egrep fgrep rg find diff cmp stat file date pwd which type tree sort uniq cut jq awk gawk mawk nawk sed gsed echo printf test [ sh bash zsh dash ksh git gh unzip curl true false basename dirname realpath readlink du tr nl sleep uname whoami id", a, " ")
   for (k in a) READ[a[k]] = 1
-  # EXECOK: what find -exec may run. READ without find, cd and [.
-  for (k in READ) if (k != "find" && k != "cd" && k != "[") EXECOK[k] = 1
+  # cd is not on the list on purpose (see the header); CD_MSG names the refusal.
+  # EXECOK: what find -exec may run. READ without find and [.
+  for (k in READ) if (k != "find" && k != "[") EXECOK[k] = 1
   # CHECKED: readers whose unquoted expansion arguments are refused (they could be options).
   split("sed gsed sort tree curl git gh uniq date file rg awk gawk mawk nawk sh bash zsh dash ksh", b, " ")
   for (k in b) CHECKED[b[k]] = 1
@@ -1043,14 +1071,18 @@ BEGIN {
       if (w[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
         nm = w[j]
         sub(/=.*/, "", nm)
-        if (nm ~ /^(PATH|CDPATH|OLDPWD|HOME|IFS|ENV|BASH_ENV|SHELLOPTS|PS4|PROMPT_COMMAND|LD_[A-Z_]+|DYLD_[A-Z_]+|GIT_[A-Z_]+|GH_[A-Z_]+|GITHUB_[A-Z_]+)$/) found("an assignment to " nm " can change what runs")
+        if (badvar(nm)) found("an assignment to " nm " can change what runs")
         j++; continue
       }
       if (w[j] in KEYW) { j++; continue }
       break
     }
     if (j > nw) continue
-    if (w[j] in SKIPW) continue
+    if (w[j] in SKIPW) {
+      # The variable of a for or select loop is assigned by the shell: PATH or CDPATH there is an assignment too.
+      if ((w[j] == "for" || w[j] == "select") && badvar(unq(w[j + 1]))) found("a " w[j] " loop that assigns " unq(w[j + 1]) " can change what runs")
+      continue
+    }
     if (w[j] == "command" && (w[j+1] == "-v" || w[j+1] == "-V")) continue
     v = cmdword(w[j])
     if (v == "") {
@@ -1058,6 +1090,7 @@ BEGIN {
       gsub(/[\001-\006]/, "", shown)
       found("`" shown "` is not a plain command word (quoted, escaped, expanded, or a path outside the system directories); the orchestrator runs only listed read-only commands")
     }
+    if (v == "cd") found(CD_MSG)
     if (!(v in READ)) found("`" v "` is not on the orchestrator read-only command list; delegate it")
     check_reader(v, j + 1, nw)
   }

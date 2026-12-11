@@ -293,7 +293,7 @@ for c in \
   'ls | grep foo' '/bin/ls -la' 'X=1 ls' 'echo "x $(date) y"' 'echo ${HOME}' 'cat x 2>&1 | head' \
   'find . -type f ! -name x' 'find . \( -name a -o -name b \) -print' \
   'find . -name x -exec grep -l foo {} \;' "find . -exec grep foo {} ';'" 'find "$D" -name x' 'find . -name "$p"' \
-  'if [ -f a ]; then echo y; else echo n; fi' 'test -d a || echo no' 'echo a | tr a b' 'cd /p && ls' \
+  'if [ -f a ]; then echo y; else echo n; fi' 'test -d a || echo no' 'echo a | tr a b' 'echo cd /p && ls' \
   'wc -l < a.md' 'type ls' 'for f in *.sh; do sh -n a.sh; done' 'sh -n a.sh && echo ok' \
   'git -C /p log -1' 'git grep -n foo' 'git tag -l' 'git log --oneline --decorate' \
   'git diff --output-indicator-new=+' 'sed -n "1,5p" f' \
@@ -313,7 +313,7 @@ for c in \
   'node -e "1"' 'python3 - <<EOF' 'eval "$X"' 'npm install' 'make build' 'docker run x' \
   'git add .' 'git commit -m x' 'git push' 'git checkout -- a' 'git reset --hard' 'git stash' 'git branch new-thing' \
   'git branch -D old' 'ls && rm a' 'echo $(rm a)' 'echo "$(rm a)"' 'echo `touch a`' 'sudo rm a' 'xargs rm < list' \
-  'cd /tmp; /bin/rm a' 'X=1 rm a' "awk '{print > \"out\"}' f" "awk 'BEGIN{system(\"rm a\")}'" 'tar -xzf a.tgz' \
+  'cd /tmp; /bin/rm a' 'cd /p && ls' 'X=1 rm a' "awk '{print > \"out\"}' f" "awk 'BEGIN{system(\"rm a\")}'" 'tar -xzf a.tgz' \
   'dd if=/dev/zero of=f' 'truncate -s 0 f' 'echo a >| f' 'cat a &> out' \
   'unzip -o a.zip' 'unzip a.zip' 'unzip "-o" a.zip' 'unzip -p a.zip -d out' 'unzip -lo a.zip' \
   'OPT=-o; unzip $OPT a.zip' 'unzip -l \-o a.zip' 'xargs -n 1 rm < l' 'find . -exec rm {} \; -print' \
@@ -928,9 +928,11 @@ expect_reason "git pull inside the clone (-C)"               "$GUARD" "$(bash_ma
 expect_reason "git log inside the clone (-C), a read, still refused" "$GUARD" "$(bash_main "git -C $WSP/clone1 log")" "names the scratchpad"
 expect_reason "git --git-dir into the clone"                 "$GUARD" "$(bash_main "git --git-dir=$WSP/clone1/.git log")" "names the scratchpad"
 expect_reason "git -C into any scratchpad folder"            "$GUARD" "$(bash_main "git -C $WSP/real status")" "names the scratchpad"
-expect_reason "cd into the clone, then a plain git call"     "$GUARD" "$(bash_main "cd $WSP/clone1 && git log")" "names the scratchpad"
-expect_reason "cd into the clone, then git pull"             "$GUARD" "$(bash_main "cd $WSP/clone1 && git pull --ff-only")" "names the scratchpad"
-expect_reason "cd into the scratchpad through the /tmp/claude- root" "$GUARD" "$(bash_main "cd /tmp/claude-$$/-p-one && ls")" "names the scratchpad"
+# CHANGED in step 8.7: the three cd cases below were refused for naming the scratchpad; the orchestrator's cd is now refused
+# whole, by operator decision 2026-12-11, so the reason is the cd refusal. Still DENY.
+expect_reason "cd into the clone, then a plain git call"     "$GUARD" "$(bash_main "cd $WSP/clone1 && git log")" "cd is refused"
+expect_reason "cd into the clone, then git pull"             "$GUARD" "$(bash_main "cd $WSP/clone1 && git pull --ff-only")" "cd is refused"
+expect_reason "cd into the scratchpad through the /tmp/claude- root" "$GUARD" "$(bash_main "cd /tmp/claude-$$/-p-one && ls")" "cd is refused"
 expect_reason "git -C a nested folder of the clone, then log"  "$GUARD" "$(bash_main "git -C $WSP/clone1/sub log")" "names the scratchpad"
 expect_reason "git -C the scratchpad itself (word ends at /scratchpad)" "$GUARD" "$(bash_main "git -C $WSP log")" "names the scratchpad"
 expect_reason "git --work-tree=<scratchpad path>"            "$GUARD" "$(bash_main "git --work-tree=$WSP/clone1 status")" "names the scratchpad"
@@ -946,42 +948,57 @@ expect ALLOW "git log of a folder named my_scratchpad/x"                   "$GUA
 expect ALLOW "git show of a ref spelled with scratchpad in a name"         "$GUARD" "$(bash_main "git show HEAD:docs/scratchpad.md")"
 expect ALLOW "git log of a relative tmp/claude-1 folder (not the root /tmp)" "$GUARD" "$(bash_main "git log -- x/tmp/claude-1/f")"
 expect ALLOW "git log of /tmp/claudex (not /tmp/claude-<digits>)"          "$GUARD" "$(bash_main "git log -- /tmp/claudex/f")"
-expect ALLOW "cd into a project folder named scratchpad.d"                 "$GUARD" "$(bash_main "cd docs/scratchpad.d && ls")"
+# CHANGED in step 8.7: ALLOW to DENY, "orchestrator cd refused by operator decision 2026-12-11".
+expect_reason "cd into a project folder named scratchpad.d (was ALLOW; cd refused by operator decision 2026-12-11)" "$GUARD" "$(bash_main "cd docs/scratchpad.d && ls")" "cd is refused"
 expect DENY  "git pull with no path (the subcommand is not a read)" "$GUARD" "$(bash_main "git pull --ff-only")"
 expect ALLOW "control: git -C a project folder is still a read"     "$GUARD" "$(bash_main "git -C /p log --oneline")"
 
 # W3 (step 8.3): a glob or a different letter case can spell a scratchpad path that the segment match does not see.
-# Unquoted glob characters in a git or cd word are refused; the segment match ignores letter case.
+# Unquoted glob characters in a git word are refused; the segment match ignores letter case.
 expect_reason "git -C a globbed scratchpad path (* in every folder)"  "$GUARD" "$(bash_main "git -C /tmp/claude-*/-p-one/*/scr*/clone1 log")" "unquoted glob"
 expect_reason "git -C /scratchpa[d] (bracket class)"                  "$GUARD" "$(bash_main "git -C /tmp/x/scratchpa[d]/clone1 log")" "unquoted glob"
 expect_reason "git -C a ? glob"                                       "$GUARD" "$(bash_main "git -C /tmp/claude-?/x log")" "unquoted glob"
-expect_reason "cd into a globbed scratchpad path"                     "$GUARD" "$(bash_main "cd /tmp/claude-*/-p-one && ls")" "unquoted glob"
+# CHANGED in step 8.7: reason was "unquoted glob"; cd is now refused whole (operator decision 2026-12-11).
+expect_reason "cd into a globbed scratchpad path"                     "$GUARD" "$(bash_main "cd /tmp/claude-*/-p-one && ls")" "cd is refused"
 expect_reason "git log with an unquoted pathspec glob"                "$GUARD" "$(bash_main "git log -- docs/*.md")" "unquoted glob"
 expect_reason "git log, --git-dir with a glob"                        "$GUARD" "$(bash_main "git --git-dir=/tmp/x*/.git log")" "unquoted glob"
 expect_reason "git -C a path named /Scratchpad/ (letter case)"        "$GUARD" "$(bash_main "git -C /x/Scratchpad/clone1 log")" "names the scratchpad"
 expect_reason "git -C a path under /SCRATCHPAD"                       "$GUARD" "$(bash_main "git -C /x/SCRATCHPAD log")" "names the scratchpad"
 expect_reason "git -C /TMP/claude-1/x (letter case)"                  "$GUARD" "$(bash_main "git -C /TMP/claude-1/x log")" "names the scratchpad"
 expect_reason "git -C /Private/Tmp/claude-1/x (letter case)"          "$GUARD" "$(bash_main "git -C /Private/Tmp/claude-1/x log")" "names the scratchpad"
-expect_reason "cd into /Scratchpad/ (letter case)"                    "$GUARD" "$(bash_main "cd /x/Scratchpad/clone1 && ls")" "names the scratchpad"
+# CHANGED in step 8.7: reason was "names the scratchpad"; cd is now refused whole (operator decision 2026-12-11).
+expect_reason "cd into /Scratchpad/ (letter case)"                    "$GUARD" "$(bash_main "cd /x/Scratchpad/clone1 && ls")" "cd is refused"
 expect ALLOW "a quoted glob reaches git as text (pathspec in single quotes)"  "$GUARD" "$(bash_main "git log -- '*.md'")"
 expect ALLOW "a quoted glob reaches git as text (double quotes)"      "$GUARD" "$(bash_main "git diff HEAD~1 -- \"docs/*.md\"")"
 expect ALLOW "an escaped glob character is not expanded"              "$GUARD" "$(bash_main "git log -- docs/a\\*.md")"
-expect ALLOW "a glob in another command's word (ls) is not judged by the git and cd rule" "$GUARD" "$(bash_main "ls docs/*.md")"
+expect ALLOW "a glob in another command's word (ls) is not judged by the git rule" "$GUARD" "$(bash_main "ls docs/*.md")"
 expect ALLOW "docs/Scratchpad.md is still a file name stem under case folding" "$GUARD" "$(bash_main "git log -- docs/Scratchpad.md")"
 
-# Step 8.5: brace expansion in a git or cd command, and expansions in a cd word. The brace rule is read before the
+# Step 8.5: brace expansion in a git command (and, until step 8.7, in a cd command). The brace rule is read before the
 # braces are cut into separate commands, so each DENY pins the brace reason, not the "not a plain command word"
-# reason the cut used to give (that reason is what these cases would have shown before the rule).
+# reason the cut used to give (that reason is what these cases would have shown before the rule). The scan counts
+# nested braces (step 8.7), so the verdict does not depend on where the first } falls.
 expect_reason "git --git-dir with brace-built tmp, claude and scratchpad folders" "$GUARD" "$(bash_main "git --git-dir=/t{m,m}p/cla{u,u}de-1000/s/1/scratchpa{d,d}/clone/.git log")" "brace expansion"
 expect_reason "git -C /scratchpa{d,d} (brace builds the scratchpad name)"        "$GUARD" "$(bash_main "git -C /x/scratchpa{d,d}/clone log")" "brace expansion"
 expect_reason "git -C /t{m,m}p/x (brace builds /tmp)"                             "$GUARD" "$(bash_main "git -C /t{m,m}p/x log")" "brace expansion"
 expect_reason "git log with a sequence brace {a..c}"                              "$GUARD" "$(bash_main "git log x{a..c}")" "brace expansion"
 expect_reason "git log with a brace list in a pathspec"                           "$GUARD" "$(bash_main "git log -- docs/{a,b}.md")" "brace expansion"
 expect_reason "git log HEAD^{/a,b} (a comma inside ^{...})"                       "$GUARD" "$(bash_main "git log HEAD^{/a,b}")" "brace expansion"
-expect_reason "cd /t{m,m}p/x"                                                     "$GUARD" "$(bash_main "cd /t{m,m}p/x")" "brace expansion"
-expect_reason "cd into a brace-built scratchpad folder"                           "$GUARD" "$(bash_main "cd /x/scratchpa{d,d}/clone && ls")" "brace expansion"
-expect_reason "cd {a,b}"                                                          "$GUARD" "$(bash_main "cd {a,b}")" "brace expansion"
+# CHANGED in step 8.7: the three cd brace cases were refused for the brace reason; cd is now refused whole (operator
+# decision 2026-12-11), so the reason is the cd refusal. Still DENY. The brace rule itself is pinned on git above and below.
+expect_reason "cd /t{m,m}p/x"                                                     "$GUARD" "$(bash_main "cd /t{m,m}p/x")" "cd is refused"
+expect_reason "cd into a brace-built scratchpad folder"                           "$GUARD" "$(bash_main "cd /x/scratchpa{d,d}/clone && ls")" "cd is refused"
+expect_reason "cd {a,b}"                                                          "$GUARD" "$(bash_main "cd {a,b}")" "cd is refused"
 expect_reason "brace expansion in a git command after a pipe or && names the brace reason" "$GUARD" "$(bash_main "ls && git log -- x{a,b}")" "brace expansion"
+# Step 8.7 (W1, W2): braceexp counts nested braces, so the verdict does not depend on where the first } falls, and the
+# cases the step 8.5 brief named are pinned.
+expect_reason "git log {,} (an empty list)"                                       "$GUARD" "$(bash_main "git log x{,}")" "brace expansion"
+expect_reason "git log {a..b..2} (a sequence with an increment)"                  "$GUARD" "$(bash_main "git log x{a..b..2}")" "brace expansion"
+expect_reason "git log {a{b}c,d} (a comma after an inner non-expanding brace)"    "$GUARD" "$(bash_main "git log x{a{b}c,d}")" "brace expansion"
+expect_reason "git log {a{b,c}d} (a comma inside an inner group)"                 "$GUARD" "$(bash_main "git log x{a{b,c}d}")" "brace expansion"
+expect_reason "git log {{a},b} (an inner group first)"                            "$GUARD" "$(bash_main "git log x{{a},b}")" "brace expansion"
+expect_reason "git log {a,b (unterminated, refused although bash leaves it alone)" "$GUARD" "$(bash_main "git log x{a,b")" "brace expansion"
+expect_reason "git -C a nested brace that builds /tmp"                            "$GUARD" "$(bash_main "git -C /t{m{}p,x}/y log")" "brace expansion"
 expect ALLOW "a quoted brace list reaches git as text (single quotes)"           "$GUARD" "$(bash_main "git log '{a,b}'")"
 expect ALLOW "a quoted brace list reaches git as text (double quotes)"           "$GUARD" "$(bash_main "git log \"{a,b}\"")"
 expect ALLOW "an escaped brace list reaches git as text"                          "$GUARD" "$(bash_main "git log \\{a,b\\}")"
@@ -996,28 +1013,98 @@ expect_reason "stash@{0} is not a brace expansion; the separator rule still refu
 expect_reason "git diff HEAD@{1}..HEAD@{2}: the .. sits outside the braces"        "$GUARD" "$(bash_main "git diff HEAD@{1}..HEAD@{2}")" "not a plain command word"
 expect ALLOW "a { group with no brace expansion still runs git"                   "$GUARD" "$(bash_main "{ git log --oneline; }")"
 
-# cd words: expansions, ~user forms, - and CDPATH, OLDPWD and HOME assignments.
-expect_reason "a variable that holds a scratchpad path, then cd \"\$X\""   "$GUARD" "$(bash_main "X=/tmp/claude-1/s/1/scratchpad/clone; cd \"\$X\"; git log")" "cd word holds an expansion"
-expect_reason "cd \$X (unquoted)"                                          "$GUARD" "$(bash_main "cd \$X")" "cd word holds an expansion"
-expect_reason "cd \"\$X\" (double quoted)"                                 "$GUARD" "$(bash_main "cd \"\$X\"")" "cd word holds an expansion"
-expect_reason "cd \${X}"                                                   "$GUARD" "$(bash_main "cd \${X}")" "cd word holds an expansion"
-expect_reason "cd \$(pwd) (substitution)"                                  "$GUARD" "$(bash_main "cd \$(pwd)")" "cd word holds an expansion"
-expect_reason "cd with a backtick substitution"                            "$GUARD" "$(bash_main "cd \`pwd\`")" "cd word holds an expansion"
-expect_reason "cd ~root/x (another user's home)"                           "$GUARD" "$(bash_main "cd ~root/x")" "cd word holds an expansion"
-expect_reason "cd ~+ (the current folder)"                                 "$GUARD" "$(bash_main "cd ~+")" "cd word holds an expansion"
-expect_reason "cd ~- (the previous folder)"                                "$GUARD" "$(bash_main "cd ~-")" "cd word holds an expansion"
-expect_reason "cd - (the previous folder)"                                 "$GUARD" "$(bash_main "cd docs; cd -")" "cd word holds an expansion"
-expect_reason "cd -- - (the previous folder, after an end of options)"     "$GUARD" "$(bash_main "cd -- -")" "cd word holds an expansion"
-expect_reason "cd \"-\" (quoted, still the previous folder)"               "$GUARD" "$(bash_main "cd \"-\"")" "cd word holds an expansion"
+# cd words. CHANGED in step 8.7: each of the twelve cases below was refused as "cd word holds an expansion"; cd is now
+# refused whole (operator decision 2026-12-11), so the reason is the cd refusal. Still DENY.
+expect_reason "a variable that holds a scratchpad path, then cd \"\$X\""   "$GUARD" "$(bash_main "X=/tmp/claude-1/s/1/scratchpad/clone; cd \"\$X\"; git log")" "cd is refused"
+expect_reason "cd \$X (unquoted)"                                          "$GUARD" "$(bash_main "cd \$X")" "cd is refused"
+expect_reason "cd \"\$X\" (double quoted)"                                 "$GUARD" "$(bash_main "cd \"\$X\"")" "cd is refused"
+expect_reason "cd \${X}"                                                   "$GUARD" "$(bash_main "cd \${X}")" "cd is refused"
+expect_reason "cd \$(pwd) (substitution)"                                  "$GUARD" "$(bash_main "cd \$(pwd)")" "cd is refused"
+expect_reason "cd with a backtick substitution"                            "$GUARD" "$(bash_main "cd \`pwd\`")" "cd is refused"
+expect_reason "cd ~root/x (another user's home)"                           "$GUARD" "$(bash_main "cd ~root/x")" "cd is refused"
+expect_reason "cd ~+ (the current folder)"                                 "$GUARD" "$(bash_main "cd ~+")" "cd is refused"
+expect_reason "cd ~- (the previous folder)"                                "$GUARD" "$(bash_main "cd ~-")" "cd is refused"
+expect_reason "cd - (the previous folder)"                                 "$GUARD" "$(bash_main "cd docs; cd -")" "cd is refused"
+expect_reason "cd -- - (the previous folder, after an end of options)"     "$GUARD" "$(bash_main "cd -- -")" "cd is refused"
+expect_reason "cd \"-\" (quoted, still the previous folder)"               "$GUARD" "$(bash_main "cd \"-\"")" "cd is refused"
 expect_reason "CDPATH assigned to the scratchpad, then a relative cd"      "$GUARD" "$(bash_main "CDPATH=/tmp/claude-1/s/1/scratchpad; cd clone; git log")" "assignment to CDPATH"
 expect_reason "CDPATH as a prefix to cd"                                   "$GUARD" "$(bash_main "CDPATH=/tmp/claude-1/s/1/scratchpad cd clone")" "assignment to CDPATH"
 expect_reason "OLDPWD assigned, then cd -"                                 "$GUARD" "$(bash_main "OLDPWD=/tmp/claude-1/s/1/scratchpad; cd -")" "assignment to OLDPWD"
 expect_reason "HOME assigned to the scratchpad, then cd ~"                 "$GUARD" "$(bash_main "HOME=/tmp/claude-1/s/1/scratchpad; cd ~")" "assignment to HOME"
-expect ALLOW "cd ~ (the home folder)"                                      "$GUARD" "$(bash_main "cd ~ && ls")"
-expect ALLOW "cd ~/docs (under the home folder)"                           "$GUARD" "$(bash_main "cd ~/docs && ls")"
-expect ALLOW "cd -P to a written-out project path"                         "$GUARD" "$(bash_main "cd -P docs && git log --oneline")"
+# CHANGED in step 8.7: ALLOW to DENY, "orchestrator cd refused by operator decision 2026-12-11" (each of the three).
+expect_reason "cd ~ (the home folder; was ALLOW)"                          "$GUARD" "$(bash_main "cd ~ && ls")" "cd is refused"
+expect_reason "cd ~/docs (under the home folder; was ALLOW)"               "$GUARD" "$(bash_main "cd ~/docs && ls")" "cd is refused"
+expect_reason "cd -P to a written-out project path (was ALLOW)"            "$GUARD" "$(bash_main "cd -P docs && git log --oneline")" "cd is refused"
 expect ALLOW "a variable that is not CDPATH, OLDPWD or HOME is still assignable" "$GUARD" "$(bash_main "X=1; ls")"
 expect ALLOW "\$X in another command's word (ls) is not judged by the cd rule" "$GUARD" "$(bash_main "X=docs; ls \"\$X\"")"
+
+# Step 8.7: cd is refused whatever it is given, in every position a command word can take.
+expect_reason "cd docs"                                   "$GUARD" "$(bash_main "cd docs")" "cd is refused"
+expect_reason "cd with no argument"                       "$GUARD" "$(bash_main "cd")" "cd is refused"
+expect_reason "cd ~"                                      "$GUARD" "$(bash_main "cd ~")" "cd is refused"
+expect_reason "cd /tmp"                                   "$GUARD" "$(bash_main "cd /tmp")" "cd is refused"
+expect_reason "cd -P \$X"                                 "$GUARD" "$(bash_main "cd -P \$X")" "cd is refused"
+expect_reason "cd -- \$X"                                 "$GUARD" "$(bash_main "cd -- \$X")" "cd is refused"
+expect_reason "cd with an empty quoted argument"          "$GUARD" "$(bash_main "cd \"\"")" "cd is refused"
+expect_reason "cd after a pipe or &&"                     "$GUARD" "$(bash_main "ls && cd docs")" "cd is refused"
+expect_reason "cd after a keyword (if)"                   "$GUARD" "$(bash_main "if cd docs; then ls; fi")" "cd is refused"
+expect_reason "cd in a subshell"                          "$GUARD" "$(bash_main "(cd docs && ls)")" "cd is refused"
+expect_reason "cd in a brace group"                       "$GUARD" "$(bash_main "{ cd docs; ls; }")" "cd is refused"
+expect_reason "cd in a substitution"                      "$GUARD" "$(bash_main "echo \$(cd docs && pwd)")" "cd is refused"
+expect_reason "cd with a leading assignment"              "$GUARD" "$(bash_main "X=1 cd docs")" "cd is refused"
+expect_reason "/usr/bin/cd (absolute path)"               "$GUARD" "$(bash_main "/usr/bin/cd docs")" "cd is refused"
+expect_reason "a quoted cd is not a plain command word"   "$GUARD" "$(bash_main "'cd' docs")" "not a plain command word"
+expect_reason "command cd is not a listed command"        "$GUARD" "$(bash_main "command cd docs")" "not on the orchestrator read-only command list"
+expect_reason "builtin cd is not a listed command"        "$GUARD" "$(bash_main "builtin cd docs")" "not on the orchestrator read-only command list"
+expect_reason "pushd is not a listed command"             "$GUARD" "$(bash_main "pushd docs")" "not on the orchestrator read-only command list"
+expect_reason "find -exec cd is not a listed command"     "$GUARD" "$(bash_main "find . -exec cd {} \\;")" "not on the read-only list"
+expect ALLOW "control: git -C a written-out path replaces cd" "$GUARD" "$(bash_main "git -C /p log --oneline")"
+expect ALLOW "control: the word cd as an argument is data"    "$GUARD" "$(bash_main "echo cd docs")"
+expect ALLOW "control: a file named cd.md"                    "$GUARD" "$(bash_main "ls cd.md")"
+
+# Step 8.7 (C1): printf -v assigns a shell variable, so it is refused in every spelling among the leading options.
+expect_reason "printf -v X y"                             "$GUARD" "$(bash_main "printf -v X y")" "printf -v"
+expect_reason "printf -vX y (attached name)"              "$GUARD" "$(bash_main "printf -vX y")" "printf -v"
+expect_reason "printf -v CDPATH <scratchpad>, then git"   "$GUARD" "$(bash_main "printf -v CDPATH /tmp/claude-1/s/1/scratchpad; git log")" "printf -v"
+expect_reason "printf -v HOME <scratchpad>, then git"     "$GUARD" "$(bash_main "printf -v HOME /tmp/claude-1/s/1/scratchpad; git log")" "printf -v"
+expect_reason "printf -v PATH <scratchpad>/bin; ls"       "$GUARD" "$(bash_main "printf -v PATH /tmp/claude-1/s/1/scratchpad/bin; ls")" "printf -v"
+expect_reason "printf -xv (v in an option cluster)"       "$GUARD" "$(bash_main "printf -xv X y")" "printf -v"
+expect_reason "printf -vv"                                "$GUARD" "$(bash_main "printf -vv X y")" "printf -v"
+expect_reason "printf with a quoted -v"                   "$GUARD" "$(bash_main "printf '-v' X y")" "printf -v"
+expect_reason "printf with a double-quoted -vX"           "$GUARD" "$(bash_main "printf \"-vX\" y")" "printf -v"
+expect_reason "printf with an escaped -v"                 "$GUARD" "$(bash_main "printf \\-v X y")" "printf -v"
+expect_reason "printf \$O X y (an expansion in the option position)"        "$GUARD" "$(bash_main "O=-v; printf \$O X y")" "printf -v"
+expect_reason "printf \"\$O\" X y (a quoted expansion in the option position)" "$GUARD" "$(bash_main "O=-v; printf \"\$O\" X y")" "printf -v"
+expect_reason "printf -\$O X y (an expansion after a dash)"                 "$GUARD" "$(bash_main "O=v; printf -\$O X y")" "printf -v"
+expect_reason "printf \$(echo -v) X y"                    "$GUARD" "$(bash_main "printf \$(echo -v) X y")" "printf -v"
+expect_reason "printf -v after an if keyword"             "$GUARD" "$(bash_main "if printf -v X y; then ls; fi")" "printf -v"
+expect_reason "printf -v after !"                         "$GUARD" "$(bash_main "! printf -v X y")" "printf -v"
+expect_reason "printf -v reached through find -exec"      "$GUARD" "$(bash_main "find . -exec printf -v X y {} \\;")" "printf -v"
+expect_reason "printf -v in a substitution"               "$GUARD" "$(bash_main "echo \$(printf -v X y)")" "printf -v"
+expect ALLOW "control: printf with a format"              "$GUARD" "$(bash_main "printf '%s\\n' hello")"
+expect ALLOW "control: printf -- ends the options, so -v is data" "$GUARD" "$(bash_main "printf -- -v")"
+expect ALLOW "control: a -v after the format is data"     "$GUARD" "$(bash_main "printf '%s\\n' -v X")"
+expect ALLOW "control: an expansion after the format is data" "$GUARD" "$(bash_main "printf '%s\\n' \"\$X\"")"
+expect ALLOW "control: an expansion inside the format text"  "$GUARD" "$(bash_main "printf \"a\$X\\\\n\"")"
+expect ALLOW "control: printf with no arguments"          "$GUARD" "$(bash_main "printf")"
+expect ALLOW "control: a word that merely starts with printf-v" "$GUARD" "$(bash_main "ls printf-v")"
+
+# Step 8.7: no other listed command, keyword or builtin assigns a variable. Each is refused as an unlisted command word
+# (the builtin cases), or by the assignment list (the arithmetic and for/select cases).
+for c in 'export CDPATH=/x' 'declare CDPATH=/x' 'typeset CDPATH=/x' 'local CDPATH=/x' 'readonly CDPATH=/x' 'let CDPATH=1' \
+  'eval CDPATH=/x' 'source /x/f' '. /x/f' 'set -- a' 'shopt -s cdspell' 'alias ls=rm' 'hash -p /x/bin/ls ls' 'enable -n test' \
+  'getopts a X' 'read X' 'mapfile X' 'readarray X' 'unset PATH' 'exec ls' 'trap ls EXIT' 'popd' 'dirs' 'umask 0' 'wait' 'coproc ls' \
+  'builtin printf -v X y' 'command printf -v X y' 'env CDPATH=/x ls' 'time ls' 'nohup ls' 'xargs ls'
+do
+  expect DENY "no variable-setting builtin: $c" "$GUARD" "$(bash_main "$c")"
+done
+expect_reason "for with PATH as the loop variable"        "$GUARD" "$(bash_main "for PATH in /tmp/claude-1/s/1/scratchpad/bin; do ls; done")" "loop that assigns PATH"
+expect_reason "for with CDPATH as the loop variable"      "$GUARD" "$(bash_main "for CDPATH in /x; do ls; done")" "loop that assigns CDPATH"
+expect_reason "select with HOME as the loop variable"     "$GUARD" "$(bash_main "select HOME in /x; do ls; done")" "loop that assigns HOME"
+expect_reason "for with a GIT_ loop variable"             "$GUARD" "$(bash_main "for GIT_DIR in /x; do git log; done")" "loop that assigns GIT_DIR"
+expect_reason "arithmetic assignment to PATH"             "$GUARD" "$(bash_main "echo \$((PATH=1))")" "assignment to PATH"
+expect_reason "\${PATH:=/x} default-assignment expansion" "$GUARD" "$(bash_main "echo \${PATH:=/x}")" "not a plain command word"
+expect ALLOW "control: for with an ordinary loop variable" "$GUARD" "$(bash_main "for f in a b; do ls \"\$f\"; done")"
 
 rm -rf "/tmp/claude-$$"
 
