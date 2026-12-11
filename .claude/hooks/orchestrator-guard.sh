@@ -245,7 +245,12 @@
 #                  -H values named above are checked; other headers are not read. The output flags are
 #                  judged by gh-rules (gh_output_flags) on every gh call, not only gh api. Refused: a --jq
 #                  or -q program that names env, input, import, include, module, $ or __loc__; and --template,
-#                  -T, and -t where gh reads it as a template. Any other output reaches the caller as gh
+#                  -T, and -t where gh reads it as a template. No word is skipped: when a call holds any
+#                  possible jq flag (--jq, --jq=, or a single-dash word with a q), every word of it is
+#                  judged, so a title, search, label, repo or endpoint holding one of those words is refused
+#                  in that call (over-refusal). Any single-dash word holding T is refused, and so is one
+#                  holding t on read forms; on the create and edit forms only a standalone -t (--title) is
+#                  allowed, so -bTEST and -ttitle are refused (over-refusal). Any other output reaches the caller as gh
 #                  prints it, so this is not a guarantee that no secret leaves through an allowed read. --cache writes into gh's own cache
 #                  directory. --paginate can run long. The -w cluster check over-refuses any
 #                  short-option cluster holding a w. settings.json allows Bash(gh api:*) and denies

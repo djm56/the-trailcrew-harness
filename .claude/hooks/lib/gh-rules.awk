@@ -29,9 +29,14 @@
 #          (gh_jq_refused), because gh runs its built-in jq and those words can print the environment (GH_TOKEN and
 #          any other variable) or a file. Any $ is refused, as is a word that merely contains one of them, such as
 #          environment. Other programs reach the caller as gh prints them.
+#          No word is skipped or read as another flag's value: when the call holds any possible jq flag (--jq, --jq=,
+#          or a single-dash word with a q in it), every word of the call must pass gh_jq_refused. Over-refusal: a title,
+#          search, label, repo or endpoint holding env, input, import, include, module or $ is refused in such a call.
 #   --template. It formats output with a Go template program, which the guard does not read. Refused on every call.
 #   -T and -t. -T is --template where gh has it (pr create, issue create), and -t is --template on every read form and
-#          on gh api. On pr create, pr edit, issue create and issue edit, -t is --title, so it is allowed there.
+#          on gh api. Any single-dash word holding T is refused, and on read forms and gh api any holding t, except a
+#          word starting with -R or -X. On pr create, pr edit, issue create and issue edit, -t is --title, allowed only as a
+#          standalone word. Over-refusal: attached values such as -bTEST or -ttitle are refused.
 # What is not refused. gh api GET can read anything the token can read, private repositories and org data included.
 # The output of an allowed form reaches the caller in full. The output flags narrow the ways the token can be printed;
 # they do not guarantee that the token, or any secret, cannot leave through an allowed read.
@@ -395,55 +400,40 @@ function gh_version_form(from, last,   u) {
 }
 
 # gh_output_flags(from, last, top, sec): the output flags of one gh call, judged for every subcommand and for gh api,
-# before any subcommand rule. sec is "" for gh api. The words from the top word on are read, options or not, so a
-# value that looks like a flag is judged as one too (over-refusal, by design).
-# --jq and -q take the next word as their program, which is judged by gh_jq_refused. --jq=VALUE, -q=VALUE and -qVALUE
-# are judged the same way, and so is a short cluster holding q: the text after the q is the program, or the next word
-# when nothing follows it. gh_jq_refused refuses env, input, import, include, module, $ and __loc__.
-# --template is refused in every spelling it takes. A short cluster holding T is refused, since -T is --template where
-# gh has it (pr create and issue create). A short cluster holding t is refused unless the form reads -t as --title
-# (pr create, pr edit, issue create, issue edit); on every read form and on gh api, -t is --template. A short cluster
-# is walked the way pflag reads it, so a letter of a value is not a flag: the walk stops at a letter that takes a value
-# and at =. Over-refusal is still the design where an attached value holds a T or t before any such letter.
-function gh_output_flags(from, last, top, sec,   q, u, rest, tmpl_t, cl, k, c) {
+# before any subcommand rule. sec is "" for gh api. Every word from the top word on is read, options or not, and no
+# word is ever skipped or taken as the value of another, so the guard never has to know how pflag splits a cluster or
+# which flag takes a value. A word that is only a value is therefore judged like any other word (over-refusal, by design).
+# jq. A word is a possible jq flag when it is --jq, starts with --jq=, or is a single-dash word with a q anywhere in it
+# (-q, -qX, -sq, -Rq...). When the call holds any such word, EVERY word of the call must pass gh_jq_refused: the
+# program may be in the next word, in an attached value, or in a word a misread flag made look like a value, and the
+# guard does not try to tell which. gh_jq_refused refuses env, input, import, include, module, $ and __loc__.
+# Cost: in a call that also holds a possible jq flag, a title, search, label, repo name or endpoint that contains one
+# of those substrings (environment, input, include, $) is refused.
+# Templates. --template and --template=... are refused in every spelling. Where -t is --template (every read form and
+# gh api), any single-dash word holding t or T is refused, except a word that starts with -R (a repo) or -X
+# (a method, as in -XGET), whose rest is that flag's value.
+# Where -t is --title (pr create, pr edit, issue create, issue edit), -t is allowed only as a standalone word, and any
+# single-dash word holding T is refused (-T is --template on pr create and issue create). A cluster or attached value
+# that holds a t, such as -ttitle or -bt, or a T, such as -bTEST, is refused: over-refusal, accepted so that no cluster
+# has to be walked.
+function gh_output_flags(from, last, top, sec,   q, u, tmpl_t, jqmode) {
   tmpl_t = !((top == "pr" || top == "issue") && sec ~ /^(create|edit)$/)
+  jqmode = 0
   for (q = from; q <= last; q++) {
     if (w[q] == "") continue
     u = unq(w[q])
-    if (u == "--jq" || u == "-q") {
-      # The next word is the program, whatever it holds, so it is judged here and skipped.
-      if (q + 1 <= last) {
-        q++
-        if (gh_jq_refused(unq(w[q]))) found("`gh` --jq or -q program names the environment, a file or a module (env, input, import, include, module, $ or __loc__); gh output is filtered with plain jq only")
-      }
-      continue
-    }
-    if (u ~ /^--jq=/) {
-      # "--jq=" is five characters, so the program starts at position six.
-      if (gh_jq_refused(substr(u, 6))) found("`gh` --jq or -q program names the environment, a file or a module (env, input, import, include, module, $ or __loc__); gh output is filtered with plain jq only")
-      continue
-    }
+    if (u == "--jq" || u ~ /^--jq=/ || (u ~ /^-[^-]/ && index(u, "q") > 0)) jqmode = 1
     if (u ~ /^--template(=|$)/)
       found("`gh` --template formats output with a Go template program, which the guard does not read; output is read as plain text")
-    if (u ~ /^-/ && u !~ /^--/) {
-      # Read the cluster the way pflag does: a letter that takes a value ends the walk, and so does = (the rest is
-      # the value). So -XGET or -aCOPILOT is one flag with a value, not a -T or -t inside it. The value letters are
-      # X F f H p R a, the ones gh reads with a value on the forms the harness allows; q is the jq flag (below).
-      cl = substr(u, 2)
-      for (k = 1; k <= length(cl); k++) {
-        c = substr(cl, k, 1)
-        if (c == "q") {
-          rest = substr(cl, k + 1)
-          if (substr(rest, 1, 1) == "=") rest = substr(rest, 2)
-          if (rest == "" && q + 1 <= last) { q++; rest = unq(w[q]) }
-          if (gh_jq_refused(rest)) found("`gh` --jq or -q program names the environment, a file or a module (env, input, import, include, module, $ or __loc__); gh output is filtered with plain jq only")
-          break
-        }
-        if (c == "T") found("`gh` -T is --template (pr create, issue create), which formats output or sets a body from a Go template the guard does not read")
-        if (c == "t" && tmpl_t) found("`gh` -t is --template on this form, which formats output with a Go template the guard does not read; output is read as plain text")
-        if (c == "=" || index("XFfHpRa", c) > 0) break
-      }
+    if (u ~ /^-[^-]/ && u !~ /^-[RX]/) {
+      if (index(u, "T") > 0) found("`gh` -T is --template (pr create, issue create), which formats output or sets a body from a Go template the guard does not read")
+      if (index(u, "t") > 0 && (tmpl_t || u != "-t")) found("`gh` -t is --template on this form, which formats output with a Go template the guard does not read; output is read as plain text")
     }
+  }
+  if (!jqmode) return
+  for (q = from; q <= last; q++) {
+    if (w[q] == "") continue
+    if (gh_jq_refused(unq(w[q]))) found("`gh` --jq or -q program names the environment, a file or a module (env, input, import, include, module, $ or __loc__); gh output is filtered with plain jq only")
   }
 }
 
