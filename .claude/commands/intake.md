@@ -23,7 +23,7 @@ Use what is there. With no argument, read every open item in the repository of t
 
 ## 2. Read GitHub, Read-Only
 
-Every call is a read form the orchestrator guard allows. Work from the session's own working directory: do not use `cd`, and pass `-R OWNER/REPO` to the `gh` subcommands instead. `gh api` takes no `-R`, so when a repository is given, write it into the path as `repos/OWNER/REPO/...`. With no repository given, the `{owner}/{repo}` placeholders are filled from the session's git remote. Put any argument that holds braces, `*`, `?` or `[` in single quotes, because an unquoted one is refused.
+Every call is a read form the orchestrator guard allows. Work from the session's own working directory: do not use `cd`, and pass `-R OWNER/REPO` to the `gh` subcommands instead. `gh api` takes no `-R`, so when a repository is given, write it into the path as `repos/OWNER/REPO/...`. With no repository given, gh fills the `{owner}/{repo}` placeholders from `GH_REPO`, then from the git remotes of the working directory, or from `gh repo set-default`. Put any argument that holds braces, `*`, `?` or `[` in single quotes, because an unquoted one is refused.
 
 **Open issues, with labels and milestones:**
 
@@ -39,9 +39,13 @@ Add `--label LABEL` or `--milestone TITLE` to narrow the list. `gh issue list` d
 gh api 'repos/OWNER/REPO/issues?state=open&per_page=100' --paginate --jq '.[] | {number: .number, title: .title, user: .user.login, author_association: .author_association, is_pull_request: (.pull_request != null), labels: [.labels[].name], milestone: .milestone.title, html_url: .html_url} | tojson'
 ```
 
-Every pull request is also an issue in this endpoint, so one list covers both. `--paginate` fetches every page, and the `--jq` filter runs on each page and prints one compact JSON object per line, one line per item. Each line carries `author_association`, which step 3 reads. `--jq` is read-only and works on gh releases that lack `--slurp`. Without a repository given, use `repos/{owner}/{repo}/issues?...` in the same quoted form.
+Every pull request is also an issue in this endpoint, so one list covers both. `--paginate` fetches every page, and the `--jq` filter runs on each page and prints one compact JSON object per line, one line per item. Each line carries `author_association`, which step 3 reads. `--jq` is read-only, and this form needs no `--slurp`: the `--slurp` form fails on gh 2.45.0 with an unknown flag. Without a repository given, use `repos/{owner}/{repo}/issues?...` in the same quoted form.
 
-The guard refuses a `--jq` call when any word of it, the endpoint or a `-R` repository included, holds `env`, `input`, `import`, `include`, `module`, `$` or `__loc__`. A repository such as `acme/dotenv` is therefore refused. For such a repository, run `/intake` from a clone of it and use the `repos/{owner}/{repo}/...` form (gh fills the placeholders in after the guard has judged the words), or read plain `gh issue list` / `gh pr list` output without `--jq` and ask the operator about author association.
+The guard refuses a `--jq` call when any word of it, the endpoint or a `-R` repository included, holds `env`, `input`, `import`, `include`, `module`, `$` or `__loc__`, or a word that contains one of them, such as `environment`. A repository such as `acme/dotenv` is therefore refused in a `--jq` call. No `--jq` workaround is supported for such a repository. Two things do not work around it:
+- the `{owner}/{repo}` placeholder form: gh resolves it against the working directory, which is the harness root when the session starts there, so it reads the harness repository unless the operator set `GH_REPO` before starting;
+- a clone of the repository: a plain clone has no harness `.claude/` folder, so `/intake` and the guards are not there.
+
+What remains: read the same REST endpoint without `--jq`, which prints each page's full JSON, and take `author_association` from that output. If that is not possible, read plain `gh issue list` or `gh pr list` output, which has no author association, so step 3 flags those items for the operator.
 
 **Milestones (a GET to the REST API):**
 
