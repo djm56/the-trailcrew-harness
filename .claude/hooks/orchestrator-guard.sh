@@ -242,10 +242,11 @@
 #                  over-refused; the merge names (mergePullRequest and the rest) are matched the
 #                  same way, but only in the arguments of a `gh api graphql` call; gh's own config and aliases are not read; a `gh api` GET can still
 #                  read anything the token can read, including private repos and org data. Only the
-#                  -H values named above are checked; other headers are not read. --template programs
-#                  are not read. The --jq and -q programs of gh api are judged by gh-rules (gh_jq_refused):
-#                  env, input, import, include, module, $ and __loc__ are refused, so the token cannot be
-#                  printed through them. --cache writes into gh's own cache
+#                  -H values named above are checked; other headers are not read. The output flags are
+#                  judged by gh-rules (gh_output_flags) on every gh call, not only gh api. Refused: a --jq
+#                  or -q program that names env, input, import, include, module, $ or __loc__; and --template,
+#                  -T, and -t where gh reads it as a template. Any other output reaches the caller as gh
+#                  prints it, so this is not a guarantee that no secret leaves through an allowed read. --cache writes into gh's own cache
 #                  directory. --paginate can run long. The -w cluster check over-refuses any
 #                  short-option cluster holding a w. settings.json allows Bash(gh api:*) and denies
 #                  no gh api form, so a plain gh api call reaches this guard, and gh-rules decides it:

@@ -17,11 +17,24 @@
 #
 # Tiers.
 #   read   gh_read_form: the listed read forms, and gh api as GET or query-only graphql (see gh_api). gh_version_form:
-#          `gh version` and `gh --version` with no other word, in every tier. gh api --jq and -q programs are judged
-#          by gh_jq_refused (env, input, import, include, module, $ and __loc__ are refused).
+#          `gh version` and `gh --version` with no other word, in every tier. The output flags of every call are
+#          judged by gh_output_flags, in every tier (see below).
 #   write  everything read accepts, plus gh_write_form: pr create, edit, comment, ready (with --undo);
 #          issue create, comment, edit; run rerun. A --body-file that names a secret-looking path is refused
 #          (gh_body_file), and --delete-last is refused. Nothing else is accepted in this tier.
+#
+# Output flags. gh_output_flags judges them once in gh_check, for every subcommand and for gh api, before any
+# subcommand rule runs. What it refuses:
+#   --jq and -q programs. A program that names env, input, import, include, module, $ or __loc__ is refused
+#          (gh_jq_refused), because gh runs its built-in jq and those words can print the environment (GH_TOKEN and
+#          any other variable) or a file. Any $ is refused, as is a word that merely contains one of them, such as
+#          environment. Other programs reach the caller as gh prints them.
+#   --template. It formats output with a Go template program, which the guard does not read. Refused on every call.
+#   -T and -t. -T is --template where gh has it (pr create, issue create), and -t is --template on every read form and
+#          on gh api. On pr create, pr edit, issue create and issue edit, -t is --title, so it is allowed there.
+# What is not refused. gh api GET can read anything the token can read, private repositories and org data included.
+# The output of an allowed form reaches the caller in full. The output flags narrow the ways the token can be printed;
+# they do not guarantee that the token, or any secret, cannot leave through an allowed read.
 #
 # The Never list. gh_never, the merge names in gh_api (graphql arguments only) and the merge endpoints in
 # gh_merge_path are refused in every tier. gh_check runs them before it asks any tier for a form, so no tier
@@ -144,14 +157,14 @@ function gh_jq_refused(v,   s) {
 # no field and no --input, since those make it a request body. A graphql call may POST, but only with
 # query=... text and plain name=value variables, never a file (a value starting with @), never --input,
 # and never the word mutation. Option values are read as the shell passes them, quotes removed.
-# The shorthand value flags are -X -F -f -H -q -t -p, and the long ones take the same values.
-# GAF holds the -f, -F, --field and --raw-field values, in order. JQV holds the --jq and -q programs, in order;
-# each is judged by gh_jq_refused after the loop, whatever the method, so --jq never makes a write pass.
+# The shorthand value flags are -X -F -f -H -q -t -p, and the long ones take the same values. The values of --jq
+# and -q are read here only to skip them; their programs and the --template and -t flags are judged by gh_output_flags
+# in gh_check, for every subcommand, before this function is called.
+# GAF holds the -f, -F, --field and --raw-field values, in order.
 # A merge endpoint is refused whatever the method, so the merge path check runs before the method check.
-function gh_api(from, last,   m, u, nm, val, hasval, cl, k, c, rest, path, haspath, meth, hasmeth, nin, nf, nj, j, fv, fval, gql, mu, i, endopts) {
-  path = ""; haspath = 0; meth = ""; hasmeth = 0; nin = 0; nf = 0; nj = 0; endopts = 0
+function gh_api(from, last,   m, u, nm, val, hasval, cl, k, c, rest, path, haspath, meth, hasmeth, nin, nf, fv, fval, gql, mu, i, endopts) {
+  path = ""; haspath = 0; meth = ""; hasmeth = 0; nin = 0; nf = 0; endopts = 0
   split("", GAF)
-  split("", JQV)
   m = from
   while (m <= last) {
     if (w[m] == "") { m++; continue }
@@ -174,7 +187,6 @@ function gh_api(from, last,   m, u, nm, val, hasval, cl, k, c, rest, path, haspa
         if (nm == "header" && hdr_refused(val)) found("`gh api` sets a -H or --header value the guard refuses (override, authorization or x-http)")
         if (nm == "method") { hasmeth = 1; meth = val }
         else if (nm == "field" || nm == "raw-field") { nf++; GAF[nf] = val }
-        if (nm == "jq") { nj++; JQV[nj] = val }
       }
       else if (nm == "input") {
         # --input takes a file name, which is read as its value, so the name is not a second word.
@@ -198,7 +210,6 @@ function gh_api(from, last,   m, u, nm, val, hasval, cl, k, c, rest, path, haspa
         if (c == "X") { hasmeth = 1; meth = rest }
         else if (c == "F" || c == "f") { nf++; GAF[nf] = rest }
         else if (c == "H" && hdr_refused(rest)) found("`gh api` sets a -H or --header value the guard refuses (override, authorization or x-http)")
-        else if (c == "q") { nj++; JQV[nj] = rest }
         break
       }
       if (c == "i" || c == "h") continue
@@ -206,8 +217,6 @@ function gh_api(from, last,   m, u, nm, val, hasval, cl, k, c, rest, path, haspa
     }
     m++
   }
-  for (j = 1; j <= nj; j++)
-    if (gh_jq_refused(JQV[j])) found("`gh api --jq` or -q program names the environment, a file or a module (env, input, import, include, module, $ or __loc__); the orchestrator filters output with plain jq only")
   if (!haspath) found("`gh api` has no endpoint")
   if (path ~ /:\/\// || substr(path, 1, 2) == "//") found("`gh api` endpoint contains :// or starts with //; only a path under the API is read")
   if (gh_merge_path(path)) found("`gh api` path names a merge endpoint (/merges or /pulls/<n>/merge); merging stays with the operator in every tier")
@@ -385,9 +394,63 @@ function gh_version_form(from, last,   u) {
   return (u == "version" || u == "--version")
 }
 
+# gh_output_flags(from, last, top, sec): the output flags of one gh call, judged for every subcommand and for gh api,
+# before any subcommand rule. sec is "" for gh api. The words from the top word on are read, options or not, so a
+# value that looks like a flag is judged as one too (over-refusal, by design).
+# --jq and -q take the next word as their program, which is judged by gh_jq_refused. --jq=VALUE, -q=VALUE and -qVALUE
+# are judged the same way, and so is a short cluster holding q: the text after the q is the program, or the next word
+# when nothing follows it. gh_jq_refused refuses env, input, import, include, module, $ and __loc__.
+# --template is refused in every spelling it takes. A short cluster holding T is refused, since -T is --template where
+# gh has it (pr create and issue create). A short cluster holding t is refused unless the form reads -t as --title
+# (pr create, pr edit, issue create, issue edit); on every read form and on gh api, -t is --template. A short cluster
+# is walked the way pflag reads it, so a letter of a value is not a flag: the walk stops at a letter that takes a value
+# and at =. Over-refusal is still the design where an attached value holds a T or t before any such letter.
+function gh_output_flags(from, last, top, sec,   q, u, rest, tmpl_t, cl, k, c) {
+  tmpl_t = !((top == "pr" || top == "issue") && sec ~ /^(create|edit)$/)
+  for (q = from; q <= last; q++) {
+    if (w[q] == "") continue
+    u = unq(w[q])
+    if (u == "--jq" || u == "-q") {
+      # The next word is the program, whatever it holds, so it is judged here and skipped.
+      if (q + 1 <= last) {
+        q++
+        if (gh_jq_refused(unq(w[q]))) found("`gh` --jq or -q program names the environment, a file or a module (env, input, import, include, module, $ or __loc__); gh output is filtered with plain jq only")
+      }
+      continue
+    }
+    if (u ~ /^--jq=/) {
+      # "--jq=" is five characters, so the program starts at position six.
+      if (gh_jq_refused(substr(u, 6))) found("`gh` --jq or -q program names the environment, a file or a module (env, input, import, include, module, $ or __loc__); gh output is filtered with plain jq only")
+      continue
+    }
+    if (u ~ /^--template(=|$)/)
+      found("`gh` --template formats output with a Go template program, which the guard does not read; output is read as plain text")
+    if (u ~ /^-/ && u !~ /^--/) {
+      # Read the cluster the way pflag does: a letter that takes a value ends the walk, and so does = (the rest is
+      # the value). So -XGET or -aCOPILOT is one flag with a value, not a -T or -t inside it. The value letters are
+      # X F f H p R a, the ones gh reads with a value on the forms the harness allows; q is the jq flag (below).
+      cl = substr(u, 2)
+      for (k = 1; k <= length(cl); k++) {
+        c = substr(cl, k, 1)
+        if (c == "q") {
+          rest = substr(cl, k + 1)
+          if (substr(rest, 1, 1) == "=") rest = substr(rest, 2)
+          if (rest == "" && q + 1 <= last) { q++; rest = unq(w[q]) }
+          if (gh_jq_refused(rest)) found("`gh` --jq or -q program names the environment, a file or a module (env, input, import, include, module, $ or __loc__); gh output is filtered with plain jq only")
+          break
+        }
+        if (c == "T") found("`gh` -T is --template (pr create, issue create), which formats output or sets a body from a Go template the guard does not read")
+        if (c == "t" && tmpl_t) found("`gh` -t is --template on this form, which formats output with a Go template the guard does not read; output is read as plain text")
+        if (c == "=" || index("XFfHpRa", c) > 0) break
+      }
+    }
+  }
+}
+
 # gh_check(from, last): the arguments of gh. Global -R or --repo, with a value of at most one /, is a
-# read target and is allowed. Then the Never list is checked, then the tier's forms. Every other word is
-# refused, and so is any unknown subcommand, because aliases and extensions can run anything. See the header.
+# read target and is allowed. Then the output flags are judged (gh_output_flags), then the Never list, then the
+# tier's forms. Every other word is refused, and so is any unknown subcommand, because aliases and extensions can
+# run anything. See the header.
 function gh_check(from, last,   m, u, top, sec, ok, q, s) {
   if (GH_TIER != "read" && GH_TIER != "write") found("the guard was given an unknown gh tier, so gh is refused")
   for (m = from; m <= last; m++) if (gh_escaped(m)) found("`gh` word with a backslash escape; the orchestrator reads gh commands with no escapes")
@@ -407,7 +470,7 @@ function gh_check(from, last,   m, u, top, sec, ok, q, s) {
   top = unq(w[m])
   gh_web(m, last)
   gh_text_flags()
-  if (top == "api") { gh_api(m + 1, last); return }
+  if (top == "api") { gh_output_flags(m, last, top, ""); gh_api(m + 1, last); return }
   # The subcommand is the first word after the top word that is not -R or --repo or the value of either, so
   # `gh pr -R o/r merge 1` reads merge. The only flag gh reads before the subcommand is -R or --repo, so any
   # other flag in that place is refused. Default-deny is the backstop: an unread sec fails the lists below.
@@ -422,6 +485,7 @@ function gh_check(from, last,   m, u, top, sec, ok, q, s) {
   sec = (s <= last) ? unq(w[s]) : ""
   if (sec ~ /^-/) found("`gh " top "` has a flag before its subcommand; only -R or --repo may sit there")
   gh_never(m, last, top, sec)
+  gh_output_flags(m, last, top, sec)
   ok = gh_read_form(top, sec)
   if (!ok && GH_TIER == "write") ok = gh_write_form(top, sec, m, last)
   # pr checks --watch and -i/--interval poll until the checks finish, so the command may not return.
