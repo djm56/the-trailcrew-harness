@@ -41,6 +41,8 @@ gh api 'repos/OWNER/REPO/issues?state=open&per_page=100' --paginate --jq '.[] | 
 
 Every pull request is also an issue in this endpoint, so one list covers both. `--paginate` fetches every page, and the `--jq` filter runs on each page and prints one compact JSON object per line, one line per item. Each line carries `author_association`, which step 3 reads. `--jq` is read-only and works on gh releases that lack `--slurp`. Without a repository given, use `repos/{owner}/{repo}/issues?...` in the same quoted form.
 
+The guard refuses a `--jq` call when any word of it, the endpoint or a `-R` repository included, holds `env`, `input`, `import`, `include`, `module`, `$` or `__loc__`. A repository such as `acme/dotenv` is therefore refused. For such a repository, run `/intake` from a clone of it and use the `repos/{owner}/{repo}/...` form (gh fills the placeholders in after the guard has judged the words), or read plain `gh issue list` / `gh pr list` output without `--jq` and ask the operator about author association.
+
 **Milestones (a GET to the REST API):**
 
 ```

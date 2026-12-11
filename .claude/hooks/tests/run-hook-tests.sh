@@ -866,6 +866,12 @@ expect_reason "pr create -T (read tier, output flags first)" "$GUARD" "$(bash_ma
 expect_reason "pr list -T"                              "$GUARD" "$(bash_main 'gh pr list -T x')" "-T is --template"
 expect_reason "pr view -ct (a bool letter before t)"    "$GUARD" "$(bash_main "gh pr view 1 -ct '{{.}}'")" "-t is --template on this form"
 expect ALLOW  "api -XGET: the letters of a value are not flags" "$GUARD" "$(bash_main 'gh api -XGET repos/o/r')"
+expect ALLOW  "pr view -Rt: -R takes a repo value, its t is not -t (template exemption)" "$GUARD" "$(bash_main 'gh pr view 1 -Rt')"
+expect DENY   "api -Xt: refused by the method check, not a GET (template exemption)" "$GUARD" "$(bash_main 'gh api repos/o/r -Xt')"
+expect_reason "intake api issues, endpoint holds env (acme/dotenv, over-refusal)" "$GUARD" "$(bash_main "gh api 'repos/acme/dotenv/issues?state=open&per_page=100' --paginate --jq '.[] | .number'")" "names the environment, a file or a module"
+expect_reason "intake api milestones, endpoint holds env (acme/dotenv, over-refusal)" "$GUARD" "$(bash_main "gh api 'repos/acme/dotenv/milestones?state=open&per_page=100' --paginate --jq '.[] | .number'")" "names the environment, a file or a module"
+expect ALLOW  "intake api issues, {owner}/{repo} placeholder form" "$GUARD" "$(bash_main "gh api 'repos/{owner}/{repo}/issues?state=open&per_page=100' --paginate --jq '.[] | .number'")"
+expect ALLOW  "intake api milestones, {owner}/{repo} placeholder form" "$GUARD" "$(bash_main "gh api 'repos/{owner}/{repo}/milestones?state=open&per_page=100' --paginate --jq '.[] | .number'")"
 
 echo "== orchestrator-guard.sh: a possible jq flag makes every word of the call judged (nothing hidden as a flag value)"
 expect_reason "review trace 1: -Sq swallows --jq as a value"  "$GUARD" "$(bash_main 'gh pr list --json number -Sq --jq env')" "names the environment, a file or a module"
@@ -1795,7 +1801,9 @@ expect_reason "junior-developer: --label -q --jq input"         "$GHGUARD" "$(gh
 expect_reason "junior-developer: -q -q env"                     "$GHGUARD" "$(gh_as junior-developer 'gh pr list --json number -q -q env')" "names the environment, a file or a module"
 expect_reason "junior-developer: pr create --title with env and a -q word" "$GHGUARD" "$(gh_as junior-developer 'gh pr create --title env -q x')" "names the environment, a file or a module"
 expect_reason "junior-developer: pr list --template (read form)" "$GHGUARD" "$(gh_as junior-developer "gh pr list --template '{{.}}'")" "--template formats output"
-expect ALLOW  "junior-developer: pr edit -t is --title"         "$GHGUARD" "$(gh_as junior-developer 'gh pr edit 1 -t x')"
+expect ALLOW  "junior-developer: pr view -Rt (-R takes a repo value, template exemption)" "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1 -Rt')"
+expect DENY   "junior-developer: api -Xt (refused by the method check)" "$GHGUARD" "$(gh_as junior-developer 'gh api repos/o/r -Xt')"
+expect ALLOW  "junior-developer: pr edit -t is --title"       "$GHGUARD" "$(gh_as junior-developer 'gh pr edit 1 -t x')"
 expect ALLOW  "junior-developer: issue edit -t is --title"      "$GHGUARD" "$(gh_as junior-developer 'gh issue edit 1 -t x')"
 
 echo "== gh-guard.sh: write forms (ALLOW for the three developer roles, DENY for read-tier callers)"

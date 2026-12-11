@@ -35,7 +35,9 @@
 #   --template. It formats output with a Go template program, which the guard does not read. Refused on every call.
 #   -T and -t. -T is --template where gh has it (pr create, issue create), and -t is --template on every read form and
 #          on gh api. Any single-dash word holding T is refused, and on read forms and gh api any holding t, except a
-#          word starting with -R or -X. On pr create, pr edit, issue create and issue edit, -t is --title, allowed only as a
+#          word starting with -R or -X (-R takes a repo value and -X a method, so a t after them is part of the value;
+#          -Rt is allowed as a repo value, and -Xt is refused by the method check). That exemption assumes no gh form
+#          defines -R or -X as a boolean flag; checked against the gh 2.45.0 help text. On pr create, pr edit, issue create and issue edit, -t is --title, allowed only as a
 #          standalone word. Over-refusal: attached values such as -bTEST or -ttitle are refused.
 # What is not refused. gh api GET can read anything the token can read, private repositories and org data included.
 # The output of an allowed form reaches the caller in full. The output flags narrow the ways the token can be printed;

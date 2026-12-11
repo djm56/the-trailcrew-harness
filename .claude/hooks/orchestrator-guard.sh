@@ -249,7 +249,9 @@
 #                  possible jq flag (--jq, --jq=, or a single-dash word with a q), every word of it is
 #                  judged, so a title, search, label, repo or endpoint holding one of those words is refused
 #                  in that call (over-refusal). Any single-dash word holding T is refused, and so is one
-#                  holding t on read forms; on the create and edit forms only a standalone -t (--title) is
+#                  holding t on read forms, except a word starting with -R or -X (a repo value or a
+#                  method, so its t is part of the value; this assumes no gh form defines -R or -X
+#                  as a boolean, checked against the gh 2.45.0 help text); on the create and edit forms only a standalone -t (--title) is
 #                  allowed, so -bTEST and -ttitle are refused (over-refusal). Any other output reaches the caller as gh
 #                  prints it, so this is not a guarantee that no secret leaves through an allowed read. --cache writes into gh's own cache
 #                  directory. --paginate can run long. The -w cluster check over-refuses any
