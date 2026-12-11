@@ -41,9 +41,18 @@
 #       Every form above, bare, HEAD and explicit, is refused when push.followTags is true in the repository's
 #       effective config, because it would send annotated tags along and tags stay with the operator. A value
 #       that is not a spelling of false counts as true, and so does an empty one.
+#   - One extra shape, for a project opened with --add-dir (Claude starts in the harness folder, so a push in the
+#     project needs a directory, and cd stays refused): git -C <dir> push ..., with every form above allowed after
+#     push exactly as without -C. -C may appear once, directly after git, and push must follow <dir>. <dir> must be
+#     an absolute path made of the allowed word characters, with no .. segment and no //, an existing directory,
+#     with no symlink at any component, and inside a git work tree; otherwise the call is refused. Every
+#     decision then reads that directory: the git calls are gitc (git -C "<dir>"): rev-parse (work tree test,
+#     git dir), symbolic-ref (current branch), config reads (cfg, cfg_true, config --get-all remote.origin.push),
+#     and show-ref (tag and ref lookup). None reads the hook's own working directory. --git-dir, --work-tree,
+#     --namespace, git -c, a second -C and a relative -C stay refused.
 #   - Everything else that is a push is refused with a reason: any option other than -u or --set-upstream,
-#     a + refspec, a second refspec, a destination other than the source, a remote other than origin, git -C and
-#     git -c, any shell operator, quote or expansion, a newline, force, mirror, all, tags, delete and prune. A
+#     a + refspec, a second refspec, a destination other than the source, a remote other than origin, git -c and
+#     any git option other than one -C <dir>, any shell operator, quote or expansion, a newline, force, mirror, all, tags, delete and prune. A
 #     call outside scope, such as git stash push or git commit -m push, is not judged by this hook.
 #     Over-refusal is the design inside scope.
 #
@@ -88,7 +97,9 @@
 #   - Git settings and environment are read only as listed above. pushInsteadOf, remote.origin.pushurl,
 #     GIT_CONFIG_* environment variables and other settings that move where origin points are not checked; they
 #     change the repository pushed to, not the branch name that is checked.
-#   - The checks run in the .cwd of the hook input. Claude Code documents that field as following Claude's working
+#   - The symlink test covers the components of <dir> as written; a symlink inside the repository, or a git
+#     directory redirected by a .git file or by environment, is not examined.
+#   - The checks run in the .cwd of the hook input, or in <dir> for git -C <dir> push. Claude Code documents that field as following Claude's working
 #     directory, including after a cd in an earlier call, so it should be the directory the push runs in. That is
 #     the documented behaviour, not something tested against a live session. If the two ever differed, a HEAD
 #     push or a bare push would be judged against the wrong repository's branch and config; an explicit
@@ -97,7 +108,7 @@
 #   - --set-upstream is not pre-allowed by settings.json and reaches the operator's permission prompt.
 
 # ALLOWED: the forms every refusal points back to.
-ALLOWED="Allowed: git push [-u|--set-upstream] origin <branch> for a branch that is not protected; git push origin HEAD while HEAD is on a branch that is not protected; a bare git push on a branch that tracks origin under its own name. Protected branches (main, master, staging, development, develop) are never pushed. Merges and other pushes stay with the operator."
+ALLOWED="Allowed: git push [-u|--set-upstream] origin <branch> for a branch that is not protected; git push origin HEAD while HEAD is on a branch that is not protected; a bare git push on a branch that tracks origin under its own name. Any of these may start with git -C <absolute path of a git work tree>, used once, for a project opened with --add-dir. Protected branches (main, master, staging, development, develop) are never pushed. Merges and other pushes stay with the operator."
 
 # refuse <reason>: refuse the call. The reason goes out as a permissionDecision "deny" object on stdout and to
 # stderr, and the hook exits 2. jq builds the object; without jq a fixed reason is printed instead.
@@ -171,6 +182,40 @@ protected_name() {
 # gitc <args>: git run in the call's working directory. Only read commands are run through it.
 gitc() {
   git -C "$CWD" "$@"
+}
+
+# use_dir <dir>: the directory of a git -C <dir> push. It must be an absolute path with no .. segment and no //,
+# an existing directory, with no symlink at any component, and inside a git work tree. On success CWD becomes
+# <dir>, so every later read (gitc, need_repo, cfg, cfg_true) runs against it and never against the hook's own
+# working directory. Refuses otherwise. A symlinked component is refused because it would let the checked path
+# and the pushed repository differ; a project reached through a symlink must be named by its real path.
+use_dir() {
+  d="$1"
+  case "$d" in
+    /*) ;;
+    *) deny "the git -C directory must be an absolute path" ;;
+  esac
+  case "$d" in
+    *//*) deny "the git -C directory may not hold //" ;;
+  esac
+  case "$d/" in
+    */../*) deny "the git -C directory may not hold a .. segment" ;;
+  esac
+  [ -d "$d" ] || deny "the git -C directory does not exist or is not a directory"
+  # Walk the components from the root, so a symlink anywhere on the path is seen. set -f is on, so the
+  # unquoted split does not glob; set -- here changes only this function's own parameters.
+  oldifs="$IFS"
+  IFS=/
+  set -- $d
+  IFS="$oldifs"
+  p=""
+  for seg do
+    [ -n "$seg" ] || continue
+    p="$p/$seg"
+    [ ! -L "$p" ] || deny "the git -C directory has a symlink in its path ($p), so it is refused"
+  done
+  CWD="$d"
+  [ "$(gitc rev-parse --is-inside-work-tree 2>/dev/null)" = true ] || deny "the git -C directory is not inside a git work tree"
 }
 
 # need_repo: the checks read the repository, so a call whose working directory holds none is refused. The
@@ -332,7 +377,20 @@ done
 # remote and no refspec, the push is bare.
 [ "$1" = git ] || deny "the command must start with git push"
 case "$2" in
-  -C | -c) deny "git -C and git -c are not allowed on a push" ;;
+  -c) deny "git -c is not allowed on a push" ;;
+  -C)
+    # The one extra shape: git -C <absolute directory> push. -C may appear once and nothing may sit between
+    # the directory and push. use_dir validates the directory and points every later git read at it.
+    [ -n "${3-}" ] || deny "git -C needs an absolute directory"
+    case "${4-}" in
+      -C | -c) deny "git -C may appear only once, and git -c is not allowed on a push" ;;
+      push) ;;
+      *) deny "the command must be git -C <absolute directory> push, with no word between the directory and push" ;;
+    esac
+    use_dir "$3"
+    shift 3
+    set -- git "$@"
+    ;;
 esac
 [ "$2" = push ] || deny "the command must be git push, with no word between git and push"
 shift 2

@@ -1414,13 +1414,13 @@ expect_reason "semicolon compound command" "$PUSH_GUARD" "$(bash_main 'git push 
 expect_reason "&& compound command" "$PUSH_GUARD" "$(bash_main 'cd /p && git push origin task/a')" "compound"
 expect_reason "quoted refspec" "$PUSH_GUARD" "$(bash_main 'git push origin "task/a"')" "compound"
 expect_reason "remote other than origin" "$PUSH_GUARD" "$(bash_main 'git push upstream task/a')" "remote must be origin"
-expect_reason "git -C" "$PUSH_GUARD" "$(bash_main 'git -C /p push origin task/a')" "git -C and git -c"
+expect_reason "git -C of a directory that does not exist" "$PUSH_GUARD" "$(bash_main 'git -C /p push origin task/a')" "does not exist"
 
 # Global options that take a separate value word. The scope loop skips that word, so each push is in
 # scope and the shape check refuses it: -c and -C by name, every other option by "no word between git and
 # push". A value holding = is refused earlier, by the per-word character check, so those cases pin "compound".
 echo "== push-guard.sh: value-taking global options before push (refused, reason pinned)"
-expect_reason "git -c x (no =)" "$PUSH_GUARD" "$(bash_main 'git -c x push origin task/a')" "git -C and git -c"
+expect_reason "git -c x (no =)" "$PUSH_GUARD" "$(bash_main 'git -c x push origin task/a')" "git -c is not allowed"
 expect_reason "git -c k=v" "$PUSH_GUARD" "$(bash_main 'git -c k=v push origin task/a')" "compound"
 expect_reason "git --git-dir x" "$PUSH_GUARD" "$(bash_main 'git --git-dir x push origin task/a')" "no word between git and push"
 expect_reason "git --work-tree x" "$PUSH_GUARD" "$(bash_main 'git --work-tree x push origin task/a')" "no word between git and push"
@@ -1723,6 +1723,90 @@ expect_reason "source is heads/ prefixed (a branch name, read as refs/heads/)" "
 expect_reason "source is heads/main (a protected spelling)" "$PUSH_GUARD" "$(push_at "$R_TASK" 'git push origin heads/main')" "protected branch"
 expect_reason "source starts with -" "$PUSH_GUARD" "$(push_at "$R_TASK" 'git push origin -x')" "may not start with -"
 expect_reason "name holds //" "$PUSH_GUARD" "$(push_at "$R_TASK" 'git push origin task//a')" "or hold //"
+
+# NEW (2026-12-11): git -C <absolute directory> push, for a project opened with --add-dir. The rest of the command
+# is judged as without -C, and every git read runs in <dir>. The hook's working directory is deliberately a
+# different repository from <dir> in these cases: a guard that read the wrong one would flip the verdict. R_MAIN
+# (cwd of most cases) is on main; R_TASK is on task/a tracking origin task/a; on-main is on main, tracking origin main.
+echo "== push-guard.sh: git -C <absolute directory> push (allowed forms)"
+R_ONMAIN="$PUSH_TMP/on-main"
+for c in "git -C $R_TASK push origin task/x" "git -C $R_TASK push -u origin task/x" \
+  "git -C $R_TASK push --set-upstream origin task/x" "git -C $R_TASK push origin task/x:task/x" \
+  "git -C $R_TASK push origin HEAD" "git -C $R_TASK push" "git -C $R_TASK push -u origin" "git -C $R_TASK/ push origin task/x"
+do
+  expect ALLOW "cwd on main, -C a task repo: $c" "$PUSH_GUARD" "$(push_at "$R_MAIN" "$c")"
+done
+expect ALLOW "cwd is not a repository at all, -C a task repo: bare push" "$PUSH_GUARD" "$(push_at "$PUSH_TMP/plain" "git -C $R_TASK push")"
+mkdir -p "$R_TASK/sub"
+expect ALLOW "-C a subdirectory of the work tree" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $R_TASK/sub push origin task/x")"
+
+echo "== push-guard.sh: git -C <absolute directory> push on a protected branch or name (refused)"
+# The hook's cwd is the task repo (a plain push there is allowed), <dir> is on main: the verdict follows <dir>.
+for c in "git -C $R_ONMAIN push" "git -C $R_ONMAIN push origin HEAD" "git -C $R_ONMAIN push -u origin" "git -C $R_ONMAIN push origin"; do
+  expect_reason "cwd on a task branch, -C on main: $c" "$PUSH_GUARD" "$(push_at "$R_TASK" "$c")" "protected branch main"
+done
+expect ALLOW "control: the same cwd, plain git push, is allowed" "$PUSH_GUARD" "$(push_at "$R_TASK" 'git push')"
+for n in main master staging development develop; do
+  up="$(printf '%s' "$n" | tr a-z A-Z)"
+  for v in "$n" "$up"; do
+    for c in "git -C $R_TASK push origin $v" "git -C $R_TASK push -u origin $v" "git -C $R_TASK push origin task/a:$v" \
+      "git -C $R_TASK push origin HEAD:$v" "git -C $R_TASK push origin refs/heads/$v" "git -C $R_TASK push origin +x:$v"
+    do
+      expect DENY "$c" "$PUSH_GUARD" "$(push_at "$R_TASK" "$c")"
+    done
+  done
+done
+for n in master staging development develop; do
+  expect_reason "cwd on a task branch, -C on $n: bare push" "$PUSH_GUARD" "$(push_at "$R_TASK" "git -C $PUSH_TMP/on-$n push")" "protected branch $n"
+done
+expect_reason "-C: push.followTags is read in <dir>, not in the cwd" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $PUSH_TMP/followtags-true push origin task/a")" "push.followTags"
+expect_reason "-C: push.default is read in <dir>" "$PUSH_GUARD" "$(push_at "$R_TASK" "git -C $PUSH_TMP/pd-matching push")" "push.default"
+expect_reason "-C: a tag with the branch's name is looked up in <dir>" "$PUSH_GUARD" "$(push_at "$R_TASK" "git -C $PUSH_TMP/tagged push origin task/a")" "tag"
+expect_reason "-C: the upstream is read in <dir>" "$PUSH_GUARD" "$(push_at "$R_TASK" "git -C $R_MISMATCH push")" "not the branch of the same name"
+
+echo "== push-guard.sh: git -C <absolute directory> push, other refused forms"
+for c in "git -C $R_TASK push --force origin task/x" "git -C $R_TASK push -f origin task/x" "git -C $R_TASK push origin task/x --force" \
+  "git -C $R_TASK push --force-with-lease origin task/x" "git -C $R_TASK push origin +task/x" \
+  "git -C $R_TASK push origin --delete task/x" "git -C $R_TASK push origin :task/x" \
+  "git -C $R_TASK push --tags origin" "git -C $R_TASK push --mirror origin" "git -C $R_TASK push --all origin" \
+  "git -C $R_TASK push upstream task/x" "git -C $R_TASK push origin task/x task/y"
+do
+  expect DENY "$c" "$PUSH_GUARD" "$(push_at "$R_TASK" "$c")"
+done
+expect_reason "-C: force" "$PUSH_GUARD" "$(push_at "$R_TASK" "git -C $R_TASK push --force origin task/x")" "force"
+expect_reason "-C: tags" "$PUSH_GUARD" "$(push_at "$R_TASK" "git -C $R_TASK push --tags origin")" "force, mirror, all, tags"
+expect_reason "-C: delete" "$PUSH_GUARD" "$(push_at "$R_TASK" "git -C $R_TASK push origin --delete task/x")" "delete"
+expect_reason "-C: remote other than origin" "$PUSH_GUARD" "$(push_at "$R_TASK" "git -C $R_TASK push upstream task/x")" "remote must be origin"
+
+echo "== push-guard.sh: git -C directory rules and other git options (refused, reason pinned)"
+ln -s "$R_TASK" "$PUSH_TMP/lnk"
+mkdir -p "$PUSH_TMP/notrepo"
+expect_reason "-C relative directory" "$PUSH_GUARD" "$(push_at "$R_MAIN" 'git -C task push origin task/x')" "absolute"
+expect_reason "-C ./relative directory" "$PUSH_GUARD" "$(push_at "$R_MAIN" 'git -C ./task push origin task/x')" "absolute"
+expect_reason "-C directory with .." "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $R_TASK/../task push origin task/x")" ".. segment"
+expect_reason "-C directory ending in .." "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $R_TASK/.. push origin task/x")" ".. segment"
+expect_reason "-C directory with //" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $PUSH_TMP//task push origin task/x")" "//"
+expect_reason "-C path that is not a directory" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $R_TASK/.git/HEAD push origin task/x")" "does not exist or is not a directory"
+expect_reason "-C path that does not exist" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $PUSH_TMP/nowhere push origin task/x")" "does not exist"
+expect_reason "-C directory that is a symlink" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $PUSH_TMP/lnk push origin task/x")" "symlink"
+expect_reason "-C directory below a symlink" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $PUSH_TMP/lnk/sub push origin task/x")" "symlink"
+expect_reason "-C directory that is not a repository" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $PUSH_TMP/notrepo push origin task/x")" "not inside a git work tree"
+expect_reason "-C the .git directory (no work tree)" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $R_TASK/.git push origin task/x")" "not inside a git work tree"
+expect_reason "-C twice" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $R_TASK -C $R_TASK push origin task/x")" "only once"
+expect_reason "-C then -c" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $R_TASK -c x push origin task/x")" "only once"
+expect_reason "-c then -C" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -c x -C $R_TASK push origin task/x")" "git -c is not allowed"
+expect_reason "-C then --git-dir" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $R_TASK --git-dir x push origin task/x")" "no word between the directory and push"
+expect_reason "-C then --work-tree" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $R_TASK --work-tree x push origin task/x")" "no word between the directory and push"
+expect_reason "-C then --namespace" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $R_TASK --namespace x push origin task/x")" "no word between the directory and push"
+expect_reason "--git-dir before -C" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git --git-dir x -C $R_TASK push origin task/x")" "no word between git and push"
+expect_reason "-C then --no-pager" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $R_TASK --no-pager push origin task/x")" "no word between the directory and push"
+expect_reason "-C directory with a quote" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C '$R_TASK' push origin task/x")" "quote"
+expect_reason "-C directory with a variable" "$PUSH_GUARD" "$(push_at "$R_MAIN" 'git -C $D push origin task/x')" "expansion"
+expect_reason "cd <dir> && git push" "$PUSH_GUARD" "$(push_at "$R_MAIN" "cd $R_TASK && git push origin task/x")" "compound"
+expect_reason "-C then a second command" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $R_TASK push origin task/x; ls")" "compound"
+expect DENY "-C: a push to a protected name from a subagent" "$PUSH_GUARD" "$(bash_sub "git -C $R_TASK push origin main")"
+expect ALLOW "-C: a task push from a subagent" "$PUSH_GUARD" "$(bash_sub "git -C $R_TASK push origin task/x")"
+rm -f "$PUSH_TMP/lnk"
 
 unset GIT_CEILING_DIRECTORIES
 unset GIT_CONFIG_NOSYSTEM
