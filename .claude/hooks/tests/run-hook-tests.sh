@@ -2,7 +2,7 @@
 #
 # run-hook-tests.sh
 #
-# Feeds sample hook JSON to orchestrator-guard.sh, qa-guard.sh and push-guard.sh and checks each
+# Feeds sample hook JSON to orchestrator-guard.sh, qa-guard.sh, push-guard.sh and gh-guard.sh and checks each
 # result: ALLOW (exit 0, nothing on stdout) or DENY (exit 2, a permissionDecision "deny" on stdout).
 #
 # Run from anywhere:   sh .claude/hooks/tests/run-hook-tests.sh
@@ -17,6 +17,9 @@
 # ORCH_GUARD=<path> runs the orchestrator cases against that file instead of the real guard. It is
 # how a mutated copy of the guard is tested: the cases that refuse the deleted rule must flip.
 # PUSH_GUARD=<path> does the same for the push-guard cases.
+# TRAILCREW_GH_RULES_LIB=<path> is read by orchestrator-guard.sh as the shared gh rules file (lib/gh-rules.awk).
+# The suite sets it only for the gh-rules-missing cases, through RUN_GH_LIB, and passes an empty value everywhere
+# else so the real lib is used. Nothing outside this suite should set it.
 #
 # Orchestrator Bash cases come in pairs: DENY cases for a refusal rule, and ALLOW cases for the same
 # parse shapes with a listed reader, so a parser bug cannot hide behind a blanket refusal.
@@ -29,6 +32,7 @@
 HOOKS="$(cd "$(dirname "$0")/.." && pwd)"
 GUARD="${ORCH_GUARD:-$HOOKS/orchestrator-guard.sh}"
 PUSH_GUARD="${PUSH_GUARD:-$HOOKS/push-guard.sh}"
+GHGUARD="${GH_GUARD:-$HOOKS/gh-guard.sh}"
 QAGUARD="$HOOKS/qa-guard.sh"
 SH="$(command -v sh)"
 
@@ -40,10 +44,13 @@ FAIL=0
 RUN_PATH=""
 # RUN_HOME: when set (even to empty), the hook under test runs with this HOME. Unset means the real HOME.
 # It is unset outside the empty-HOME cases.
+# RUN_GH_LIB: the gh rules file the orchestrator guard loads (TRAILCREW_GH_RULES_LIB). Empty means the real
+# lib next to the guard. Always passed, so an ambient value in the caller's environment cannot leak in.
+RUN_GH_LIB=""
 
 # run <hook> <json> -> sets OUT, RC and RESULT (ALLOW | DENY | ERROR)
 run() {
-  OUT="$(printf '%s' "$2" | HOME="${RUN_HOME-$HOME}" PATH="${RUN_PATH:-$PATH}" "$SH" "$1" 2>/dev/null)"
+  OUT="$(printf '%s' "$2" | HOME="${RUN_HOME-$HOME}" PATH="${RUN_PATH:-$PATH}" TRAILCREW_GH_RULES_LIB="$RUN_GH_LIB" "$SH" "$1" 2>/dev/null)"
   RC=$?
   if [ -z "$OUT" ] && [ "$RC" -eq 0 ]; then
     RESULT=ALLOW
@@ -160,6 +167,25 @@ expect_reason() {
   fi
 }
 
+# expect_prefix <label> <hook> <json> <prefix>: a DENY with exit 2 whose reason STARTS with <prefix>, so the
+# operator can tell which guard refused. Counts as one check. The prefix is matched literally.
+expect_prefix() {
+  run "$2" "$3"
+  REASON_TEXT="$(printf '%s' "$OUT" | jq -r '.hookSpecificOutput.permissionDecisionReason' 2>/dev/null)"
+  case "$REASON_TEXT" in
+    "$4"*) STARTS=1 ;;
+    *) STARTS=0 ;;
+  esac
+  if [ "$RESULT" = DENY ] && [ "$RC" -eq 2 ] && [ "$STARTS" = 1 ]; then
+    PASS=$((PASS + 1))
+    printf 'ok    DENY  %s (reason starts with "%s")\n' "$1" "$4"
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL  want DENY with reason starting "%s": %s (got %s rc=%s)\n' "$4" "$1" "$RESULT" "$RC"
+    [ -n "$OUT" ] && printf '      %s\n' "$OUT"
+  fi
+}
+
 echo "== orchestrator-guard.sh: file tools"
 expect DENY  "main session Edit"                       "$GUARD" "$(tool_main Edit /p/src/app.js)"
 expect DENY  "main session Write"                      "$GUARD" "$(tool_main Write /p/README.md)"
@@ -254,16 +280,48 @@ RUN_HOME=""
 expect DENY  "empty HOME: the same memory file is refused" "$GUARD" "$EHMEM"
 unset RUN_HOME
 
-# The guard does not call id, so a scratchpad write passes with id absent from PATH. The control first
+# The guard calls id only for the current scratchpad layout (/tmp/claude-<uid>/s/<digits>/), so an old-layout
+# scratchpad write passes with id absent from PATH, and a current-layout one is refused. The control first
 # shows that id is absent from the stripped PATH.
 echo "== orchestrator-guard.sh: scratchpad with id absent from PATH"
 NOID="$(mktemp -d)"
 tools_path "$NOID" sh cat jq awk
 control "no-id" "$NOID" id sh cat jq awk
 RUN_PATH="$NOID"
-expect ALLOW "no id on PATH: scratchpad write allowed" "$GUARD" "$(sess_tool Write "/private/tmp/claude-$UIDN/-p-one/$S1/scratchpad/x" "$S1" "$TPJ")"
+expect ALLOW "no id on PATH: old-layout scratchpad write allowed" "$GUARD" "$(sess_tool Write "/private/tmp/claude-$UIDN/-p-one/$S1/scratchpad/x" "$S1" "$TPJ")"
+expect DENY  "no id on PATH: current-layout scratchpad write refused (uid unknown)" "$GUARD" "$(sess_tool Write "/tmp/claude-$UIDN/s/273370002910/scratchpad/x" "$S1" "$TPJ")"
 RUN_PATH=""
 rm -rf "$NOID"
+
+# Current scratchpad layout: /tmp/claude-<uid>/s/<digits>/scratchpad, with <uid> the running uid (id -u). The guard
+# reads id -u, so these cases use this machine's uid, not UIDN. OTHERUID is the next uid, which the guard must refuse.
+# The folder name is not tied to the session, so another session's folder in this layout is allowed too (the loosening).
+echo "== orchestrator-guard.sh: current scratchpad layout (allowed)"
+REALUID="$(id -u)"
+OTHERUID=$((REALUID + 1))
+NSD="273370002910"
+NSP="/tmp/claude-$REALUID/s/$NSD/scratchpad"
+expect ALLOW "Write to the current-layout scratchpad (session fields present)"  "$GUARD" "$(sess_tool Write "$NSP/notes.md" "$S1" "$TPJ")"
+expect ALLOW "Edit to the current-layout scratchpad"                            "$GUARD" "$(sess_tool Edit "$NSP/notes.md" "$S1" "$TPJ")"
+expect ALLOW "Write to the current-layout scratchpad under /private/tmp"        "$GUARD" "$(sess_tool Write "/private/tmp/claude-$REALUID/s/$NSD/scratchpad/notes.md" "$S1" "$TPJ")"
+expect ALLOW "Write deeper in the current-layout scratchpad"                    "$GUARD" "$(sess_tool Write "$NSP/a/b/c.md" "$S1" "$TPJ")"
+expect ALLOW "Write to another folder name in the current layout (not tied to session_id)" "$GUARD" "$(sess_tool Write "/tmp/claude-$REALUID/s/999999999999/scratchpad/x" "$S1" "$TPJ")"
+expect DENY  "current layout: missing session_id"                                "$GUARD" "$(sess_tool Write "$NSP/notes.md" "" "$TPJ")"
+expect DENY  "current layout: missing transcript_path"                           "$GUARD" "$(sess_tool Write "$NSP/notes.md" "$S1" "")"
+expect DENY  "current layout: transcript_path outside the projects folder"       "$GUARD" "$(sess_tool Write "$NSP/notes.md" "$S1" "/elsewhere/$S1.jsonl")"
+expect DENY  "current layout: session_id holding *"                              "$GUARD" "$(sess_tool Write "$NSP/notes.md" "sess*" "$TPJ")"
+
+echo "== orchestrator-guard.sh: current scratchpad layout (refused)"
+expect DENY  "current layout: the scratchpad folder itself, no file name"        "$GUARD" "$(sess_tool Write "$NSP" "$S1" "$TPJ")"
+expect DENY  "current layout: scratchpadx (name is a prefix of scratchpad)"      "$GUARD" "$(sess_tool Write "/tmp/claude-$REALUID/s/$NSD/scratchpadx/x" "$S1" "$TPJ")"
+expect DENY  "current layout: folder name with a letter (12a)"                  "$GUARD" "$(sess_tool Write "/tmp/claude-$REALUID/s/12a/scratchpad/x" "$S1" "$TPJ")"
+expect DENY  "current layout: empty folder name (s//)"                           "$GUARD" "$(sess_tool Write "/tmp/claude-$REALUID/s//scratchpad/x" "$S1" "$TPJ")"
+expect DENY  "current layout: a folder between the name and scratchpad"        "$GUARD" "$(sess_tool Write "/tmp/claude-$REALUID/s/$NSD/x/scratchpad/y" "$S1" "$TPJ")"
+expect DENY  "current layout: another uid (claude-$OTHERUID)"                   "$GUARD" "$(sess_tool Write "/tmp/claude-$OTHERUID/s/$NSD/scratchpad/x" "$S1" "$TPJ")"
+expect DENY  "current layout: .. inside the path"                               "$GUARD" "$(sess_tool Write "$NSP/../x" "$S1" "$TPJ")"
+expect DENY  "current layout: trailing slash, no file name"                     "$GUARD" "$(sess_tool Write "$NSP/" "$S1" "$TPJ")"
+expect DENY  "current layout: relative path"                                    "$GUARD" "$(sess_tool Write "tmp/claude-$REALUID/s/$NSD/scratchpad/x" "$S1" "$TPJ")"
+expect DENY  "current layout: /tmp/claude- with no uid folder (s only)"         "$GUARD" "$(sess_tool Write "/tmp/claude-/s/$NSD/scratchpad/x" "$S1" "$TPJ")"
 
 echo "== orchestrator-guard.sh: Bash, read-only (allowed)"
 for c in \
@@ -286,7 +344,7 @@ for c in \
   'ls | grep foo' '/bin/ls -la' 'X=1 ls' 'echo "x $(date) y"' 'echo ${HOME}' 'cat x 2>&1 | head' \
   'find . -type f ! -name x' 'find . \( -name a -o -name b \) -print' \
   'find . -name x -exec grep -l foo {} \;' "find . -exec grep foo {} ';'" 'find "$D" -name x' 'find . -name "$p"' \
-  'if [ -f a ]; then echo y; else echo n; fi' 'test -d a || echo no' 'echo a | tr a b' 'cd /p && ls' \
+  'if [ -f a ]; then echo y; else echo n; fi' 'test -d a || echo no' 'echo a | tr a b' 'echo cd /p && ls' \
   'wc -l < a.md' 'type ls' 'for f in *.sh; do sh -n a.sh; done' 'sh -n a.sh && echo ok' \
   'git -C /p log -1' 'git grep -n foo' 'git tag -l' 'git log --oneline --decorate' \
   'git diff --output-indicator-new=+' 'sed -n "1,5p" f' \
@@ -306,7 +364,7 @@ for c in \
   'node -e "1"' 'python3 - <<EOF' 'eval "$X"' 'npm install' 'make build' 'docker run x' \
   'git add .' 'git commit -m x' 'git push' 'git checkout -- a' 'git reset --hard' 'git stash' 'git branch new-thing' \
   'git branch -D old' 'ls && rm a' 'echo $(rm a)' 'echo "$(rm a)"' 'echo `touch a`' 'sudo rm a' 'xargs rm < list' \
-  'cd /tmp; /bin/rm a' 'X=1 rm a' "awk '{print > \"out\"}' f" "awk 'BEGIN{system(\"rm a\")}'" 'tar -xzf a.tgz' \
+  'cd /tmp; /bin/rm a' 'cd /p && ls' 'X=1 rm a' "awk '{print > \"out\"}' f" "awk 'BEGIN{system(\"rm a\")}'" 'tar -xzf a.tgz' \
   'dd if=/dev/zero of=f' 'truncate -s 0 f' 'echo a >| f' 'cat a &> out' \
   'unzip -o a.zip' 'unzip a.zip' 'unzip "-o" a.zip' 'unzip -p a.zip -d out' 'unzip -lo a.zip' \
   'OPT=-o; unzip $OPT a.zip' 'unzip -l \-o a.zip' 'xargs -n 1 rm < l' 'find . -exec rm {} \; -print' \
@@ -629,7 +687,19 @@ for c in \
   "gh api -H 'Accept: application/vnd.github+json' repos/o/r" \
   "gh api --header 'Accept: application/vnd.github+json' repos/o/r" \
   'gh pr checks 12 --json name,state' \
-  "gh pr view 1 --json state --jq '.a\.b'"
+  "gh pr view 1 --json state --jq '.a\.b'" \
+  'gh issue list' 'gh label list' 'gh issue list --state open --label bug' 'gh issue view 12' \
+  'gh issue view 12 --comments' 'gh pr view 12 --comments' 'gh issue status' 'gh -R o/r issue list' \
+  'gh repo view' 'gh repo view o/r --json name' \
+  'gh release list' 'gh release view v1.0' \
+  'gh workflow list' 'gh workflow view ci.yml' \
+  'gh project list --owner o' 'gh project view 1 --owner o' 'gh project item-list 1 --owner o' \
+  'gh project field-list 1 --owner o' \
+  'gh search issues fix --repo o/r' 'gh search code func' 'gh search commits fix' \
+  'gh search repos tool' 'gh search prs --author @me' \
+  'gh auth status' 'gh auth status --active' 'gh auth status --hostname github.com' \
+  'gh api repos/o/r/issues' 'gh api repos/o/r/issues/1/comments' 'gh api repos/o/r/labels' \
+  "gh api graphql -f query='{ repository(owner: \"o\", name: \"r\") { name } }'"
 do
   expect ALLOW "$c" "$GUARD" "$(bash_main "$c")"
 done
@@ -637,10 +707,10 @@ done
 echo "== orchestrator-guard.sh: gh write forms and unlisted subcommands (refused)"
 for c in \
   'gh pr merge 1' 'gh pr comment 1 -b x' 'gh pr checkout 1' 'gh pr review 1 -a' 'gh pr close 1' \
-  'gh pr create' 'gh pr edit 1 --title x' 'gh issue list' 'gh repo delete x' 'gh release create v1' \
+  'gh pr create' 'gh pr edit 1 --title x' 'gh issue create -t x' 'gh repo delete x' 'gh release create v1' \
   'gh workflow run ci' 'gh run rerun 123' 'gh run cancel 123' 'gh run delete 123' 'gh run download 123' \
   'gh run watch 123' 'gh secret list' 'gh variable list' 'gh auth token' 'gh config get x' \
-  'gh gist create f' 'gh label list' 'gh cache list' 'gh browse' 'gh codespace list' 'gh ssh-key list' \
+  'gh gist create f' 'gh label create x' 'gh cache list' 'gh browse' 'gh codespace list' 'gh ssh-key list' \
   'gh pr view 1 --web' 'gh pr view 1 -w' 'gh run list -w ci' \
   'gh api -X POST repos/o/r/issues' 'gh api --method=DELETE x' 'gh api -XPUT repos/x' 'gh api -X=PATCH repos/x' \
   'gh api repos/o/r/issues -f title=x' 'gh api repos/o/r/issues -fk=v' 'gh api repos/o/r/issues --field=k=v' \
@@ -656,6 +726,50 @@ do
 done
 # A bare gh is also refused by the subcommand list, so only its reason pins the no-subcommand rule.
 expect_reason "gh with no subcommand" "$GUARD" "$(bash_main 'gh')" "with no subcommand"
+
+# The Never list (lib/gh-rules.awk, gh_never, gh_merge_path, gh_text_flags). Each case is refused in every
+# tier, and each one pins its reason, so the rule that refuses it is the one that has to fire.
+echo "== orchestrator-guard.sh: gh Never list (refused in every tier, reason pinned)"
+expect_reason "pr merge with --auto"                   "$GUARD" "$(bash_main 'gh pr merge 1 --auto')" "merging stays with the operator"
+expect_reason "pr merge with --admin --squash"         "$GUARD" "$(bash_main 'gh pr merge 1 --admin --squash')" "merging stays with the operator"
+expect_reason "pr review --approve"                    "$GUARD" "$(bash_main 'gh pr review 1 --approve')" "approving stays with the operator"
+expect_reason "pr review -a with a body"               "$GUARD" "$(bash_main 'gh pr review 1 -a -b ok')" "approving stays with the operator"
+expect_reason "api REST merges path"                   "$GUARD" "$(bash_main 'gh api repos/o/r/merges')" "merge endpoint"
+expect_reason "api merges path as POST"                "$GUARD" "$(bash_main 'gh api repos/o/r/merges -X POST')" "merge endpoint"
+expect_reason "api pulls/N/merge path"                 "$GUARD" "$(bash_main 'gh api repos/o/r/pulls/12/merge')" "merge endpoint"
+expect_reason "api pulls/N/merge with leading slash and query" "$GUARD" "$(bash_main 'gh api /repos/o/r/pulls/12/merge?x=1')" "merge endpoint"
+expect_reason "api merge path in upper case"           "$GUARD" "$(bash_main 'gh api REPOS/O/R/PULLS/12/MERGE')" "merge endpoint"
+expect_reason "graphql mergePullRequest text"          "$GUARD" "$(bash_main 'gh api graphql -f query=mergePullRequest')" "names a merge mutation"
+expect_reason "graphql enablePullRequestAutoMerge text" "$GUARD" "$(bash_main 'gh api graphql -F query=enablePullRequestAutoMerge')" "names a merge mutation"
+expect_reason "graphql mergeBranch text in upper case" "$GUARD" "$(bash_main 'gh api graphql -f query=MERGEBRANCH')" "names a merge mutation"
+expect_reason "repo edit"                              "$GUARD" "$(bash_main 'gh repo edit o/r --visibility public')" "repository settings stay with the operator"
+expect_reason "repo archive"                           "$GUARD" "$(bash_main 'gh repo archive o/r')" "repository settings stay with the operator"
+expect_reason "repo rename"                            "$GUARD" "$(bash_main 'gh repo rename new')" "repository settings stay with the operator"
+expect_reason "repo unarchive"                         "$GUARD" "$(bash_main 'gh repo unarchive o/r')" "repository settings stay with the operator"
+expect_reason "ruleset list"                           "$GUARD" "$(bash_main 'gh ruleset list')" "rulesets and branch protection"
+expect_reason "ruleset view"                           "$GUARD" "$(bash_main 'gh ruleset view 1')" "rulesets and branch protection"
+expect_reason "secret set"                             "$GUARD" "$(bash_main 'gh secret set X')" "secrets stay with the operator"
+expect_reason "variable set"                           "$GUARD" "$(bash_main 'gh variable set X -b v')" "variables stay with the operator"
+expect_reason "auth login"                             "$GUARD" "$(bash_main 'gh auth login')" "credentials stay with the operator"
+expect_reason "auth logout"                            "$GUARD" "$(bash_main 'gh auth logout')" "credentials stay with the operator"
+expect_reason "auth refresh"                           "$GUARD" "$(bash_main 'gh auth refresh')" "credentials stay with the operator"
+expect_reason "auth setup-git"                         "$GUARD" "$(bash_main 'gh auth setup-git')" "credentials stay with the operator"
+expect_reason "auth switch"                            "$GUARD" "$(bash_main 'gh auth switch')" "credentials stay with the operator"
+expect_reason "auth status -t prints the token"        "$GUARD" "$(bash_main 'gh auth status -t')" "prints the token"
+expect_reason "auth status --show-token"               "$GUARD" "$(bash_main 'gh auth status --show-token')" "prints the token"
+expect_reason "alias list"                             "$GUARD" "$(bash_main 'gh alias list')" "aliases can run any command"
+expect_reason "extension list"                         "$GUARD" "$(bash_main 'gh extension list')" "extensions can run any program"
+expect_reason "config set"                             "$GUARD" "$(bash_main 'gh config set editor vim')" "gh config set"
+expect_reason "release delete"                         "$GUARD" "$(bash_main 'gh release delete v1')" "releases stay with the operator"
+expect_reason "release edit"                           "$GUARD" "$(bash_main 'gh release edit v1')" "releases stay with the operator"
+expect_reason "release upload"                         "$GUARD" "$(bash_main 'gh release upload v1 f')" "releases stay with the operator"
+expect_reason "workflow enable"                        "$GUARD" "$(bash_main 'gh workflow enable ci')" "running or switching workflows"
+expect_reason "workflow disable"                       "$GUARD" "$(bash_main 'gh workflow disable ci')" "running or switching workflows"
+expect_reason "issue edit --add-assignee copilot"      "$GUARD" "$(bash_main 'gh issue edit 1 --add-assignee copilot')" "assigning an issue or PR to Copilot"
+expect_reason "issue edit --add-assignee @copilot"     "$GUARD" "$(bash_main 'gh issue edit 1 --add-assignee @copilot')" "assigning an issue or PR to Copilot"
+expect_reason "pr edit --add-assignee Copilot (case)"  "$GUARD" "$(bash_main 'gh pr edit 1 --add-assignee Copilot')" "assigning an issue or PR to Copilot"
+expect_reason "pr edit --add-assignee=alice,@COPILOT"  "$GUARD" "$(bash_main 'gh pr edit 1 --add-assignee=alice,@COPILOT')" "assigning an issue or PR to Copilot"
+expect_reason "pr create --assignee copilot (inherits the rule)" "$GUARD" "$(bash_main 'gh pr create --assignee copilot')" "assigning an issue or PR to Copilot"
 
 echo "== orchestrator-guard.sh: gh commands refused by the generic redirect and expansion checks (not gh_check)"
 for c in \
@@ -694,8 +808,151 @@ expect_reason "gh api unknown short option" "$GUARD" "$(bash_main 'gh api repos/
 expect_reason "gh api with no endpoint" "$GUARD" "$(bash_main 'gh api --paginate')" "has no endpoint"
 expect_reason "gh api graphql field without =" "$GUARD" "$(bash_main 'gh api graphql -f query=x -f bare')" "is not query=..."
 
+# gh api --jq and -q: the two /intake commands as intake.md writes them, the value forms, the write forms that --jq
+# must not carry through, and the jq words that read the environment or a file. Each refusal of a jq word is pinned
+# to its reason, so the case cannot pass on a different rule.
+echo "== orchestrator-guard.sh: gh api --jq and -q (intake commands and value forms allowed)"
+while IFS= read -r c; do
+  expect ALLOW "intake and jq forms: $c" "$GUARD" "$(bash_main "$c")"
+done <<'JQALLOW'
+gh api 'repos/OWNER/REPO/issues?state=open&per_page=100' --paginate --jq '.[] | {number: .number, title: .title, user: .user.login, author_association: .author_association, is_pull_request: (.pull_request != null), labels: [.labels[].name], milestone: .milestone.title, html_url: .html_url} | tojson'
+gh api 'repos/OWNER/REPO/milestones?state=open&per_page=100' --paginate --jq '.[] | {number: .number, title: .title, due_on: .due_on, open_issues: .open_issues, html_url: .html_url} | tojson'
+gh api 'repos/{owner}/{repo}/issues?state=open&per_page=100' --paginate --jq '.[] | {number: .number, title: .title, user: .user.login, author_association: .author_association, is_pull_request: (.pull_request != null), labels: [.labels[].name], milestone: .milestone.title, html_url: .html_url} | tojson'
+gh api 'repos/{owner}/{repo}/milestones?state=open&per_page=100' --paginate --jq '.[] | {number: .number, title: .title, due_on: .due_on, open_issues: .open_issues, html_url: .html_url} | tojson'
+gh api repos/o/r/pulls --paginate --jq=.[].number
+gh api repos/o/r/pulls -q .[].number
+gh api repos/o/r/pulls -q.[].number
+gh api repos/o/r/pulls -iq .[].number
+gh api -X GET repos/o/r/pulls --jq '.[].number'
+JQALLOW
+
+echo "== orchestrator-guard.sh: gh api --jq and -q never make a write pass (refused)"
+while IFS= read -r c; do
+  expect DENY "jq does not carry a write: $c" "$GUARD" "$(bash_main "$c")"
+done <<'JQWRITE'
+gh api repos/o/r/issues --jq '.[]' -X POST
+gh api repos/o/r/issues --jq '.[]' -f a=b
+gh api repos/o/r/issues --jq '.[]' --input x
+gh api -q '.[]' -X DELETE repos/o/r/issues/1
+gh api --jq=.x -X PATCH repos/o/r/issues/1
+gh api repos/o/r/pulls/1/merge --jq '.[]' -X PUT
+gh api repos/o/r/merges --jq '.[]' -X POST
+gh api repos/o/r/pulls/1/merge --jq '.[]'
+JQWRITE
+
+echo "== orchestrator-guard.sh: gh api jq programs that read the environment, a file or a module (refused)"
+expect_reason "jq word env"                          "$GUARD" "$(bash_main 'gh api repos/o/r --jq env')" "names the environment, a file or a module"
+expect_reason "jq env.GH_TOKEN"                      "$GUARD" "$(bash_main "gh api repos/o/r --jq 'env.GH_TOKEN'")" "names the environment, a file or a module"
+expect_reason "jq word input"                        "$GUARD" "$(bash_main "gh api repos/o/r --jq 'input'")" "names the environment, a file or a module"
+expect_reason "jq word inputs in an array"           "$GUARD" "$(bash_main "gh api repos/o/r --jq '[inputs]'")" "names the environment, a file or a module"
+expect_reason "jq word input_filename"               "$GUARD" "$(bash_main "gh api repos/o/r --jq 'input_filename'")" "names the environment, a file or a module"
+expect_reason "jq word import"                       "$GUARD" "$(bash_main "gh api repos/o/r --jq 'import \"x\" as x; .'")" "names the environment, a file or a module"
+expect_reason "jq word include"                      "$GUARD" "$(bash_main "gh api repos/o/r --jq 'include \"x\"; .'")" "names the environment, a file or a module"
+expect_reason "jq word modulemeta through -q"        "$GUARD" "$(bash_main "gh api repos/o/r -q 'modulemeta(\"x\")'")" "names the environment, a file or a module"
+expect_reason "jq word env through the cluster -qenv" "$GUARD" "$(bash_main 'gh api repos/o/r -qenv')" "names the environment, a file or a module"
+expect_reason "jq word env inside a longer identifier" "$GUARD" "$(bash_main "gh api repos/o/r --jq '.[] | .environment'")" "names the environment, a file or a module"
+expect DENY "jq \$ENV.GH_TOKEN" "$GUARD" "$(bash_main "gh api repos/o/r --jq '\$ENV.GH_TOKEN'")"
+expect DENY "jq \$__loc__" "$GUARD" "$(bash_main "gh api repos/o/r --jq '\$__loc__'")"
+expect DENY "jq with a \$ variable (gh gives no --arg)" "$GUARD" "$(bash_main "gh api repos/o/r --jq '.[] | select(.x == \$y)'")"
+
+# The output flags are judged for every subcommand, not only gh api (the review's C1). Each non-api form below
+# names its reason, so the case cannot pass on a different rule.
+echo "== orchestrator-guard.sh: --jq and -q on non-api forms (refused)"
+expect_reason "pr list --jq env (no api)"               "$GUARD" "$(bash_main 'gh pr list --json number --jq env')" "names the environment, a file or a module"
+expect_reason "pr list --jq=env"                        "$GUARD" "$(bash_main 'gh pr list --json number --jq=env')" "names the environment, a file or a module"
+expect_reason "pr list -q env (separate word)"          "$GUARD" "$(bash_main 'gh pr list --json number -q env')" "names the environment, a file or a module"
+expect_reason "pr list -qenv (cluster)"                 "$GUARD" "$(bash_main 'gh pr list --json number -qenv')" "names the environment, a file or a module"
+expect_reason "pr view -q=env"                          "$GUARD" "$(bash_main 'gh pr view 1 --json number -q=env')" "names the environment, a file or a module"
+expect_reason "issue view -q \$ENV.GH_TOKEN"            "$GUARD" "$(bash_main "gh issue view 1 --json body -q '\$ENV.GH_TOKEN'")" "names the environment, a file or a module"
+expect_reason "search issues --jq input"               "$GUARD" "$(bash_main 'gh search issues x --json url --jq input')" "names the environment, a file or a module"
+expect_reason "run view --jq env through a cluster"     "$GUARD" "$(bash_main 'gh run view 1 --json jobs -qenv')" "names the environment, a file or a module"
+expect_reason "release view --jq modulemeta"            "$GUARD" "$(bash_main "gh release view v1 --json name --jq 'modulemeta'")" "names the environment, a file or a module"
+expect_reason "pr list --jq with a \$ variable"         "$GUARD" "$(bash_main "gh pr list --json number --jq '.[] | select(.x == \$y)'")" "names the environment, a file or a module"
+expect_reason "pr list --jq after a --json value (order does not matter)" "$GUARD" "$(bash_main 'gh pr list --jq env --json number')" "names the environment, a file or a module"
+expect ALLOW "pr list --jq harmless program (quoted)"   "$GUARD" "$(bash_main "gh pr list --json number --jq '.[].number'")"
+expect ALLOW "pr list -q harmless program, attached"    "$GUARD" "$(bash_main 'gh pr list --json number -q.[].number')"
+expect ALLOW "issue list --jq harmless program"         "$GUARD" "$(bash_main "gh issue list --json number --jq '.[].number'")"
+
+echo "== orchestrator-guard.sh: --template, -T and -t where gh reads them as a template (refused)"
+expect_reason "pr list --template"                      "$GUARD" "$(bash_main "gh pr list --json number --template '{{.}}'")" "--template formats output"
+expect_reason "pr list --template=x"                    "$GUARD" "$(bash_main "gh pr list --template='{{.}}'")" "--template formats output"
+expect_reason "gh api --template"                       "$GUARD" "$(bash_main "gh api repos/o/r --template '{{.}}'")" "--template formats output"
+expect_reason "pr list -t (a template on a read form)"  "$GUARD" "$(bash_main "gh pr list -t '{{.}}'")" "-t is --template on this form"
+expect_reason "pr view -t"                              "$GUARD" "$(bash_main "gh pr view 1 -t '{{.}}'")" "-t is --template on this form"
+expect_reason "issue list -t"                           "$GUARD" "$(bash_main "gh issue list -t '{{.}}'")" "-t is --template on this form"
+expect_reason "gh api -t"                               "$GUARD" "$(bash_main "gh api repos/o/r -t '{{.}}'")" "-t is --template on this form"
+expect_reason "pr create -T (read tier, output flags first)" "$GUARD" "$(bash_main 'gh pr create -T notes.md')" "-T is --template"
+expect_reason "pr list -T"                              "$GUARD" "$(bash_main 'gh pr list -T x')" "-T is --template"
+expect_reason "pr view -ct (a bool letter before t)"    "$GUARD" "$(bash_main "gh pr view 1 -ct '{{.}}'")" "-t is --template on this form"
+expect ALLOW  "api -XGET: the letters of a value are not flags" "$GUARD" "$(bash_main 'gh api -XGET repos/o/r')"
+expect ALLOW  "pr view -Rt: -R takes a repo value, its t is not -t (template exemption)" "$GUARD" "$(bash_main 'gh pr view 1 -Rt')"
+expect DENY   "api -Xt: refused by the method check, not a GET (template exemption)" "$GUARD" "$(bash_main 'gh api repos/o/r -Xt')"
+expect_reason "intake api issues, endpoint holds env (acme/dotenv, over-refusal)" "$GUARD" "$(bash_main "gh api 'repos/acme/dotenv/issues?state=open&per_page=100' --paginate --jq '.[] | .number'")" "names the environment, a file or a module"
+expect_reason "intake api milestones, endpoint holds env (acme/dotenv, over-refusal)" "$GUARD" "$(bash_main "gh api 'repos/acme/dotenv/milestones?state=open&per_page=100' --paginate --jq '.[] | .number'")" "names the environment, a file or a module"
+expect ALLOW  "intake api issues, {owner}/{repo} placeholder form" "$GUARD" "$(bash_main "gh api 'repos/{owner}/{repo}/issues?state=open&per_page=100' --paginate --jq '.[] | .number'")"
+expect ALLOW  "intake api milestones, {owner}/{repo} placeholder form" "$GUARD" "$(bash_main "gh api 'repos/{owner}/{repo}/milestones?state=open&per_page=100' --paginate --jq '.[] | .number'")"
+
+echo "== orchestrator-guard.sh: a possible jq flag makes every word of the call judged (nothing hidden as a flag value)"
+expect_reason "review trace 1: -Sq swallows --jq as a value"  "$GUARD" "$(bash_main 'gh pr list --json number -Sq --jq env')" "names the environment, a file or a module"
+expect_reason "review trace 2: --search -q then --jq"         "$GUARD" "$(bash_main 'gh pr list --json number --search -q --jq env')" "names the environment, a file or a module"
+expect_reason "-sq --jq env"                                  "$GUARD" "$(bash_main 'gh pr list --json number -sq --jq env')" "names the environment, a file or a module"
+expect_reason "-lq --jq \$ENV.X"                              "$GUARD" "$(bash_main "gh pr list --json number -lq --jq '\$ENV.X'")" "names the environment, a file or a module"
+expect_reason "--label -q --jq input"                         "$GUARD" "$(bash_main 'gh issue list --json number --label -q --jq input')" "names the environment, a file or a module"
+expect_reason "-q -q env chain"                               "$GUARD" "$(bash_main 'gh pr list --json number -q -q env')" "names the environment, a file or a module"
+expect_reason "-q . -q env (second program)"                  "$GUARD" "$(bash_main 'gh pr list --json number -q . -q env')" "names the environment, a file or a module"
+expect_reason "--jq . --jq=env"                               "$GUARD" "$(bash_main 'gh pr list --json number --jq . --jq=env')" "names the environment, a file or a module"
+expect_reason "-q with env in a word before it"               "$GUARD" "$(bash_main 'gh pr list --json number env -q .')" "names the environment, a file or a module"
+expect ALLOW  "pr list --jq harmless program still allowed"   "$GUARD" "$(bash_main "gh pr list --json number --jq '.[].number'")"
+expect ALLOW  "pr list --search x -q harmless"                "$GUARD" "$(bash_main "gh pr list --json number --search x -q '.[].number'")"
+expect_reason "pr view -tq (template letter in a cluster)"    "$GUARD" "$(bash_main "gh pr view 1 -tq '.'")" "-t is --template on this form"
+
+echo "== orchestrator-guard.sh: gh version and gh --version, read in every tier (exact words only)"
+expect ALLOW "gh version"                            "$GUARD" "$(bash_main 'gh version')"
+expect ALLOW "gh --version"                          "$GUARD" "$(bash_main 'gh --version')"
+expect_reason "gh version x (a word after version)"  "$GUARD" "$(bash_main 'gh version x')" "version and --version with no other word"
+expect_reason "gh --version x (a word after --version)" "$GUARD" "$(bash_main 'gh --version x')" "global option the guard does not read"
+expect_reason "gh version -R o/r (a flag after version)" "$GUARD" "$(bash_main 'gh version -R o/r')" "version and --version with no other word"
+expect DENY "gh version --json x"                    "$GUARD" "$(bash_main 'gh version --json x')"
+
 echo "== orchestrator-guard.sh: GITHUB_ assignment on a non-gh command (refused)"
 expect DENY "GITHUB_X=1 ls" "$GUARD" "$(bash_main 'GITHUB_X=1 ls')"
+
+# The shared gh rules file is missing, empty, unreadable (a directory here: cat cannot read it) or broken (awk
+# cannot parse it). gh must be refused in each case, with the stub's reason. Other commands keep their verdicts.
+# The tests point TRAILCREW_GH_RULES_LIB at these files through RUN_GH_LIB. A control case first shows the
+# real lib is what the default path finds, so the cases cannot pass by pointing at nothing.
+echo "== orchestrator-guard.sh: gh rules file missing, empty, unreadable or broken (gh refused, others unchanged)"
+GHLIBT="$(mktemp -d)"
+: > "$GHLIBT/empty.awk"
+printf 'function gh_check(from, last) { if ( }\n' > "$GHLIBT/broken.awk"
+mkdir "$GHLIBT/unreadable.awk"
+if [ -r "$HOOKS/lib/gh-rules.awk" ]; then
+  PASS=$((PASS + 1)); echo "ok    control gh-rules lib present at the default path"
+else
+  FAIL=$((FAIL + 1)); echo "FAIL  control gh-rules lib missing at the default path"
+fi
+
+RUN_GH_LIB="$GHLIBT/no-such-file.awk"
+expect_reason "lib missing: gh pr view"                "$GUARD" "$(bash_main 'gh pr view 1')" "missing, unreadable or broken"
+expect_reason "lib missing: gh issue list (a read form)" "$GUARD" "$(bash_main 'gh issue list')" "missing, unreadable or broken"
+expect_reason "lib missing: bare gh"                   "$GUARD" "$(bash_main 'gh')" "missing, unreadable or broken"
+expect_reason "lib missing: gh by absolute path"       "$GUARD" "$(bash_main '/usr/bin/gh pr view 1')" "missing, unreadable or broken"
+expect_reason "lib missing: gh inside find -exec"      "$GUARD" "$(bash_main 'find . -name x -exec gh pr list \;')" "missing, unreadable or broken"
+expect ALLOW  "lib missing: gh as an argument of echo, not a command" "$GUARD" "$(bash_main 'echo gh pr view')"
+expect ALLOW  "lib missing: ls is judged as before"    "$GUARD" "$(bash_main 'ls -la')"
+expect DENY   "lib missing: rm is still refused"       "$GUARD" "$(bash_main 'rm -rf build')"
+expect ALLOW  "lib missing: subagent gh is not the guard's business" "$GUARD" "$(bash_sub 'gh pr view 1')"
+RUN_GH_LIB="$GHLIBT/empty.awk"
+expect_reason "lib empty: gh pr view"                  "$GUARD" "$(bash_main 'gh pr view 1')" "missing, unreadable or broken"
+RUN_GH_LIB="$GHLIBT/unreadable.awk"
+expect_reason "lib unreadable (a directory): gh pr view" "$GUARD" "$(bash_main 'gh pr view 1')" "missing, unreadable or broken"
+RUN_GH_LIB="$GHLIBT/broken.awk"
+expect_reason "lib fails to parse: gh pr view"         "$GUARD" "$(bash_main 'gh pr view 1')" "missing, unreadable or broken"
+expect ALLOW  "lib fails to parse: ls is judged as before" "$GUARD" "$(bash_main 'ls -la')"
+expect DENY   "lib fails to parse: rm is still refused" "$GUARD" "$(bash_main 'rm -rf build')"
+RUN_GH_LIB=""
+expect ALLOW  "control: real lib again, gh pr view allowed" "$GUARD" "$(bash_main 'gh pr view 1')"
+rm -rf "$GHLIBT"
 
 echo "== orchestrator-guard.sh: Bash from a subagent (allowed)"
 expect ALLOW "junior-developer: echo > file"  "$GUARD" "$(bash_sub 'echo hi > a.txt')"
@@ -744,9 +1001,370 @@ RUN_PATH="$FAILAWK"
 expect ALLOW "awk exits non-zero: Bash rm -rf build (check incomplete, documented fail-open)" "$GUARD" "$(bash_main 'rm -rf build')"
 RUN_PATH=""
 
+# git clone of a GitHub wiki (clone_wiki in orchestrator-guard.sh). The one shape goes to a new folder directly under
+# the session's scratchpad. The guard checks the path text and the parent folder on disk, so the scratchpad here is real:
+# /tmp/claude-$$/-p-one/<S1>/scratchpad, with a symlinked parent and a symlinked name beside it. $$ is digits, which is
+# the uid shape the guard accepts. The folder tree is removed at the end of this section. Nothing is cloned: the hook
+# only reads the command.
+echo "== orchestrator-guard.sh: git clone of a wiki into the scratchpad (allowed and refused)"
+WSP="/tmp/claude-$$/-p-one/$S1/scratchpad"
+mkdir -p "$WSP/real" "$WSP/elsewhere" "$WSP/exists"
+ln -s "$WSP/real" "$WSP/linkp"
+ln -s "$WSP/elsewhere" "$WSP/linkdest"
+WIKI="https://github.com/o/r.wiki.git"
+# wclone <command>: a Bash call from the orchestrator (no agent_id) that carries this session's session_id and
+# transcript_path, so the scratchpad can be established.
+wclone() { jq -n -c --arg c "$1" --arg s "$S1" --arg tp "$TPJ" '{hook_event_name:"PreToolUse", tool_name:"Bash", tool_input:{command:$c}, session_id:$s, transcript_path:$tp}'; }
+
+expect ALLOW "wiki clone: the one shape into a new folder under the scratchpad" "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/clone1")"
+expect ALLOW "wiki clone: owner with dots and underscores, repo with dashes"    "$GUARD" "$(wclone "git clone --depth 1 https://github.com/my.org_x/repo-1.wiki.git $WSP/clone-2")"
+expect ALLOW "control: reading a file in the scratchpad with cat is still allowed" "$GUARD" "$(wclone "cat $WSP/real/x")"
+expect ALLOW "control: listing the scratchpad is still allowed"               "$GUARD" "$(wclone "ls $WSP")"
+
+# The same clone without the session fields cannot be placed in the scratchpad, so it is refused.
+expect DENY  "wiki clone with no session_id or transcript_path"  "$GUARD" "$(bash_main "git clone --depth 1 $WIKI $WSP/clone3")"
+expect_reason "wiki clone into the project, not the scratchpad" "$GUARD" "$(wclone "git clone --depth 1 $WIKI $PWD/wiki-clone")" "must be under this session's scratchpad"
+expect_reason "wiki clone into the memory folder (the scratchpad only)" "$GUARD" "$(wclone "git clone --depth 1 $WIKI $HOME/.claude/projects/-p-one/memory/wiki")" "must be under this session's scratchpad"
+expect_reason "wiki clone to a path outside the scratchpad" "$GUARD" "$(wclone "git clone --depth 1 $WIKI /p/wiki")" "must be under this session's scratchpad"
+expect DENY  "wiki clone with .. in the destination"             "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/../escape")"
+expect DENY  "wiki clone with a destination name starting with ." "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/.hidden")"
+expect_reason "wiki clone onto an existing folder" "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/exists")" "already exists"
+expect_reason "wiki clone onto a symlink (name is a link to elsewhere)" "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/linkdest")" "already exists"
+# Directly under the scratchpad (W4): the text before the last / must end in /scratchpad.
+expect_reason "wiki clone nested one folder below the scratchpad"      "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/real/new")" "directly under the scratchpad"
+expect_reason "wiki clone nested through a symlinked folder"           "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/linkp/new")" "directly under the scratchpad"
+expect_reason "wiki clone nested under a folder that does not exist"   "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/nodir/new")" "directly under the scratchpad"
+expect_reason "wiki clone nested two folders deep"                     "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/real/a/b")" "directly under the scratchpad"
+expect_reason "wiki clone with // before the name"                     "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP//new")" "directly under the scratchpad"
+expect_reason "wiki clone with // above the scratchpad (not this session's path)" "$GUARD" "$(wclone "git clone --depth 1 $WIKI /tmp/claude-$$/-p-one//$S1/scratchpad/new")" "must be under this session's scratchpad"
+expect_reason "wiki clone with /./ before the name"                    "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/./new")" "directly under the scratchpad"
+expect_reason "wiki clone with /./ then a nested folder"               "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/real/./new")" "directly under the scratchpad"
+expect_reason "wiki clone with a trailing slash"                       "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/new/")" "plain final name"
+expect_reason "wiki clone onto the scratchpad itself"                  "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP")" "must be under this session's scratchpad"
+expect ALLOW "control: the same name directly under the scratchpad is allowed"  "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/new")"
+# The scratchpad folder itself must exist and must not be a symlink (the parent test of clone_wiki). Two more sessions
+# of the same project: one whose scratchpad is a symlink, one whose scratchpad does not exist.
+SYMS="sess-link"; NOS="sess-none"
+mkdir -p "/tmp/claude-$$/-p-one/$SYMS" "/tmp/claude-$$/-p-one/$NOS"
+ln -s "$WSP/real" "/tmp/claude-$$/-p-one/$SYMS/scratchpad"
+# wclone_s <session id> <command>: as wclone, for another session of the project.
+wclone_s() { jq -n -c --arg c "$2" --arg s "$1" --arg tp "$TPJ" '{hook_event_name:"PreToolUse", tool_name:"Bash", tool_input:{command:$c}, session_id:$s, transcript_path:$tp}'; }
+expect_reason "wiki clone whose scratchpad folder is a symlink" "$GUARD" "$(wclone_s "$SYMS" "git clone --depth 1 $WIKI /tmp/claude-$$/-p-one/$SYMS/scratchpad/new")" "must not be a symlink"
+expect_reason "wiki clone whose scratchpad folder does not exist" "$GUARD" "$(wclone_s "$NOS" "git clone --depth 1 $WIKI /tmp/claude-$$/-p-one/$NOS/scratchpad/new")" "must already exist"
+
+# The same clone rules in the current layout, /tmp/claude-<uid>/s/<$$>/scratchpad (a real folder, removed below).
+# $$ is digits, so it stands for <digits>; the uid is this machine's (REALUID). Nothing is cloned.
+echo "== orchestrator-guard.sh: git clone of a wiki into the current-layout scratchpad (allowed and refused)"
+NWSP="/tmp/claude-$REALUID/s/$$/scratchpad"
+mkdir -p "$NWSP/real"
+ln -s "$NWSP/real" "$NWSP/linkp"
+expect ALLOW "wiki clone: a new folder directly under the current-layout scratchpad" "$GUARD" "$(wclone "git clone --depth 1 $WIKI $NWSP/w1")"
+expect ALLOW "control: reading a file in the current-layout scratchpad with cat"    "$GUARD" "$(wclone "cat $NWSP/real/x")"
+expect_reason "wiki clone nested under the current-layout scratchpad"               "$GUARD" "$(wclone "git clone --depth 1 $WIKI $NWSP/real/w2")" "directly under the scratchpad"
+expect_reason "wiki clone nested through a symlinked folder (current layout)"       "$GUARD" "$(wclone "git clone --depth 1 $WIKI $NWSP/linkp/w2")" "directly under the scratchpad"
+expect_reason "wiki clone onto an existing folder (current layout)"                 "$GUARD" "$(wclone "git clone --depth 1 $WIKI $NWSP/real")" "already exists"
+expect_reason "wiki clone into a scratchpadx folder (current layout)"               "$GUARD" "$(wclone "git clone --depth 1 $WIKI /tmp/claude-$REALUID/s/$$/scratchpadx/w1")" "must be under this session's scratchpad"
+expect_reason "wiki clone into another uid's current-layout scratchpad"             "$GUARD" "$(wclone "git clone --depth 1 $WIKI /tmp/claude-$OTHERUID/s/$$/scratchpad/w1")" "must be under this session's scratchpad"
+expect_reason "wiki clone with a letter in the folder name (current layout)"        "$GUARD" "$(wclone "git clone --depth 1 $WIKI /tmp/claude-$REALUID/s/$$x/scratchpad/w1")" "must be under this session's scratchpad"
+expect_reason "git -C a current-layout scratchpad folder (names the scratchpad)"    "$GUARD" "$(bash_main "git -C $NWSP/w1 log")" "names the scratchpad"
+expect_reason "git --git-dir into the current layout, /tmp root"                    "$GUARD" "$(bash_main "git --git-dir=/tmp/claude-$REALUID/s/$$/x log")" "names the scratchpad"
+expect_reason "git --work-tree into the current layout, /private/tmp root"          "$GUARD" "$(bash_main "git --work-tree=/private/tmp/claude-$REALUID/s/$$/scratchpad/w1 status")" "names the scratchpad"
+rm -rf "/tmp/claude-$REALUID/s/$$"
+
+# The URL: one host, one shape, no .. and no leading dot or dash in owner or repo.
+expect DENY  "wiki clone of a non-wiki repository (.git, not .wiki.git)" "$GUARD" "$(wclone "git clone --depth 1 https://github.com/o/r.git $WSP/c4")"
+expect DENY  "wiki clone over http://"                                   "$GUARD" "$(wclone "git clone --depth 1 http://github.com/o/r.wiki.git $WSP/c4")"
+expect DENY  "wiki clone from another host"                              "$GUARD" "$(wclone "git clone --depth 1 https://gitlab.com/o/r.wiki.git $WSP/c4")"
+expect_reason "wiki clone with .. in the owner"                          "$GUARD" "$(wclone "git clone --depth 1 https://github.com/o..x/r.wiki.git $WSP/c4")" "git clone is allowed only as"
+expect_reason "wiki clone with .. in the repository"                     "$GUARD" "$(wclone "git clone --depth 1 https://github.com/o/r..x.wiki.git $WSP/c4")" "git clone is allowed only as"
+expect DENY  "wiki clone with a leading dot in the owner"                "$GUARD" "$(wclone "git clone --depth 1 https://github.com/.o/r.wiki.git $WSP/c4")"
+expect DENY  "wiki clone with a leading dash in the owner"               "$GUARD" "$(wclone "git clone --depth 1 https://github.com/-o/r.wiki.git $WSP/c4")"
+
+# Options: none beyond --depth 1 are accepted, and --depth 1 is required.
+expect DENY  "wiki clone with -c"                     "$GUARD" "$(wclone "git clone -c x=y --depth 1 $WIKI $WSP/c5")"
+expect DENY  "wiki clone with --template"             "$GUARD" "$(wclone "git clone --depth 1 --template=/x $WIKI $WSP/c5")"
+expect DENY  "wiki clone with --recurse-submodules"   "$GUARD" "$(wclone "git clone --depth 1 --recurse-submodules $WIKI $WSP/c5")"
+expect DENY  "wiki clone with --upload-pack"          "$GUARD" "$(wclone "git clone --depth 1 --upload-pack=x $WIKI $WSP/c5")"
+expect DENY  "wiki clone with --config"               "$GUARD" "$(wclone "git clone --depth 1 --config x=y $WIKI $WSP/c5")"
+expect DENY  "wiki clone with -u"                     "$GUARD" "$(wclone "git clone --depth 1 -u x $WIKI $WSP/c5")"
+expect DENY  "wiki clone without --depth 1"           "$GUARD" "$(wclone "git clone $WIKI $WSP/c5")"
+expect DENY  "wiki clone with --depth 2"              "$GUARD" "$(wclone "git clone --depth 2 $WIKI $WSP/c5")"
+
+# Whole-command shape: no env prefix, second command, operator, quote, expansion, redirect or newline.
+expect DENY  "wiki clone with a GIT_ env prefix"          "$GUARD" "$(wclone "GIT_TEMPLATE_DIR=/x git clone --depth 1 $WIKI $WSP/c6")"
+expect DENY  "wiki clone followed by ; rm"                "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/c7; rm -rf x")"
+expect DENY  "wiki clone followed by &&"                  "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/c8 && ls")"
+expect DENY  "wiki clone with a quoted URL"               "$GUARD" "$(wclone "git clone --depth 1 'https://github.com/o/r.wiki.git' $WSP/c9")"
+expect DENY  "wiki clone with a substitution in the destination" "$GUARD" "$(wclone "git clone --depth 1 $WIKI \$(echo $WSP/c9)")"
+expect DENY  "wiki clone with a redirect"                 "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/c10 > log")"
+expect DENY  "wiki clone with a newline and a second command" "$GUARD" "$(wclone "git clone --depth 1 $WIKI $WSP/c11${NL}ls")"
+
+# Nothing runs inside the clone: a git argument or a cd that names the scratchpad is refused, whatever the subcommand.
+expect_reason "git pull inside the clone (-C)"               "$GUARD" "$(bash_main "git -C $WSP/clone1 pull --ff-only")" "names the scratchpad"
+expect_reason "git log inside the clone (-C), a read, still refused" "$GUARD" "$(bash_main "git -C $WSP/clone1 log")" "names the scratchpad"
+expect_reason "git --git-dir into the clone"                 "$GUARD" "$(bash_main "git --git-dir=$WSP/clone1/.git log")" "names the scratchpad"
+expect_reason "git -C into any scratchpad folder"            "$GUARD" "$(bash_main "git -C $WSP/real status")" "names the scratchpad"
+# CHANGED in step 8.7: the three cd cases below were refused for naming the scratchpad; the orchestrator's cd is now refused
+# whole, by operator decision 2026-12-11, so the reason is the cd refusal. Still DENY.
+expect_reason "cd into the clone, then a plain git call"     "$GUARD" "$(bash_main "cd $WSP/clone1 && git log")" "cd is refused"
+expect_reason "cd into the clone, then git pull"             "$GUARD" "$(bash_main "cd $WSP/clone1 && git pull --ff-only")" "cd is refused"
+expect_reason "cd into the scratchpad through the /tmp/claude- root" "$GUARD" "$(bash_main "cd /tmp/claude-$$/-p-one && ls")" "cd is refused"
+expect_reason "git -C a nested folder of the clone, then log"  "$GUARD" "$(bash_main "git -C $WSP/clone1/sub log")" "names the scratchpad"
+expect_reason "git -C the scratchpad itself (word ends at /scratchpad)" "$GUARD" "$(bash_main "git -C $WSP log")" "names the scratchpad"
+expect_reason "git --work-tree=<scratchpad path>"            "$GUARD" "$(bash_main "git --work-tree=$WSP/clone1 status")" "names the scratchpad"
+expect_reason "git --git-dir=<root> with no scratchpad segment" "$GUARD" "$(bash_main "git --git-dir=/tmp/claude-$$/x log")" "names the scratchpad"
+expect_reason "git with a /private/tmp/claude- path"         "$GUARD" "$(bash_main "git -C /private/tmp/claude-501/seg/s/y log")" "names the scratchpad"
+expect_reason "git -C a quoted scratchpad path"              "$GUARD" "$(bash_main "git -C '$WSP/clone1' log")" "names the scratchpad"
+expect_reason "git log of a path in some other /scratchpad folder" "$GUARD" "$(bash_main "git log -- /home/u/scratchpad/x.txt")" "names the scratchpad"
+# W3: the match is a path segment, not a substring. A tracked file or folder that merely contains the word is read.
+expect ALLOW "git log of docs/scratchpad.md (word is a file name stem)"    "$GUARD" "$(bash_main "git log -- docs/scratchpad.md")"
+expect ALLOW "git log of docs/scratchpad-notes/x (word is a name prefix)"  "$GUARD" "$(bash_main "git log -- docs/scratchpad-notes/x.md")"
+expect ALLOW "git log of notes.scratchpad (word ends a name)"              "$GUARD" "$(bash_main "git log -- notes.scratchpad")"
+expect ALLOW "git log of a folder named my_scratchpad/x"                   "$GUARD" "$(bash_main "git log -- my_scratchpad/x")"
+expect ALLOW "git show of a ref spelled with scratchpad in a name"         "$GUARD" "$(bash_main "git show HEAD:docs/scratchpad.md")"
+expect ALLOW "git log of a relative tmp/claude-1 folder (not the root /tmp)" "$GUARD" "$(bash_main "git log -- x/tmp/claude-1/f")"
+expect ALLOW "git log of /tmp/claudex (not /tmp/claude-<digits>)"          "$GUARD" "$(bash_main "git log -- /tmp/claudex/f")"
+# CHANGED in step 8.7: ALLOW to DENY, "orchestrator cd refused by operator decision 2026-12-11".
+expect_reason "cd into a project folder named scratchpad.d (was ALLOW; cd refused by operator decision 2026-12-11)" "$GUARD" "$(bash_main "cd docs/scratchpad.d && ls")" "cd is refused"
+expect DENY  "git pull with no path (the subcommand is not a read)" "$GUARD" "$(bash_main "git pull --ff-only")"
+expect ALLOW "control: git -C a project folder is still a read"     "$GUARD" "$(bash_main "git -C /p log --oneline")"
+
+# W3 (step 8.3): a glob or a different letter case can spell a scratchpad path that the segment match does not see.
+# Unquoted glob characters in a git word are refused; the segment match ignores letter case.
+expect_reason "git -C a globbed scratchpad path (* in every folder)"  "$GUARD" "$(bash_main "git -C /tmp/claude-*/-p-one/*/scr*/clone1 log")" "unquoted glob"
+expect_reason "git -C /scratchpa[d] (bracket class)"                  "$GUARD" "$(bash_main "git -C /tmp/x/scratchpa[d]/clone1 log")" "unquoted glob"
+expect_reason "git -C a ? glob"                                       "$GUARD" "$(bash_main "git -C /tmp/claude-?/x log")" "unquoted glob"
+# CHANGED in step 8.7: reason was "unquoted glob"; cd is now refused whole (operator decision 2026-12-11).
+expect_reason "cd into a globbed scratchpad path"                     "$GUARD" "$(bash_main "cd /tmp/claude-*/-p-one && ls")" "cd is refused"
+expect_reason "git log with an unquoted pathspec glob"                "$GUARD" "$(bash_main "git log -- docs/*.md")" "unquoted glob"
+expect_reason "git log, --git-dir with a glob"                        "$GUARD" "$(bash_main "git --git-dir=/tmp/x*/.git log")" "unquoted glob"
+expect_reason "git -C a path named /Scratchpad/ (letter case)"        "$GUARD" "$(bash_main "git -C /x/Scratchpad/clone1 log")" "names the scratchpad"
+expect_reason "git -C a path under /SCRATCHPAD"                       "$GUARD" "$(bash_main "git -C /x/SCRATCHPAD log")" "names the scratchpad"
+expect_reason "git -C /TMP/claude-1/x (letter case)"                  "$GUARD" "$(bash_main "git -C /TMP/claude-1/x log")" "names the scratchpad"
+expect_reason "git -C /Private/Tmp/claude-1/x (letter case)"          "$GUARD" "$(bash_main "git -C /Private/Tmp/claude-1/x log")" "names the scratchpad"
+# CHANGED in step 8.7: reason was "names the scratchpad"; cd is now refused whole (operator decision 2026-12-11).
+expect_reason "cd into /Scratchpad/ (letter case)"                    "$GUARD" "$(bash_main "cd /x/Scratchpad/clone1 && ls")" "cd is refused"
+expect ALLOW "a quoted glob reaches git as text (pathspec in single quotes)"  "$GUARD" "$(bash_main "git log -- '*.md'")"
+expect ALLOW "a quoted glob reaches git as text (double quotes)"      "$GUARD" "$(bash_main "git diff HEAD~1 -- \"docs/*.md\"")"
+expect ALLOW "an escaped glob character is not expanded"              "$GUARD" "$(bash_main "git log -- docs/a\\*.md")"
+expect ALLOW "a glob in another command's word (ls) is not judged by the git rule" "$GUARD" "$(bash_main "ls docs/*.md")"
+expect ALLOW "docs/Scratchpad.md is still a file name stem under case folding" "$GUARD" "$(bash_main "git log -- docs/Scratchpad.md")"
+
+# Step 8.5: brace expansion in a git command (and, until step 8.7, in a cd command). The brace rule is read before the
+# braces are cut into separate commands, so each DENY pins the brace reason, not the "not a plain command word"
+# reason the cut used to give (that reason is what these cases would have shown before the rule). The scan counts
+# nested braces (step 8.7), so the verdict does not depend on where the first } falls.
+expect_reason "git --git-dir with brace-built tmp, claude and scratchpad folders" "$GUARD" "$(bash_main "git --git-dir=/t{m,m}p/cla{u,u}de-1000/s/1/scratchpa{d,d}/clone/.git log")" "brace expansion"
+expect_reason "git -C /scratchpa{d,d} (brace builds the scratchpad name)"        "$GUARD" "$(bash_main "git -C /x/scratchpa{d,d}/clone log")" "brace expansion"
+expect_reason "git -C /t{m,m}p/x (brace builds /tmp)"                             "$GUARD" "$(bash_main "git -C /t{m,m}p/x log")" "brace expansion"
+expect_reason "git log with a sequence brace {a..c}"                              "$GUARD" "$(bash_main "git log x{a..c}")" "brace expansion"
+expect_reason "git log with a brace list in a pathspec"                           "$GUARD" "$(bash_main "git log -- docs/{a,b}.md")" "brace expansion"
+expect_reason "git log HEAD^{/a,b} (a comma inside ^{...})"                       "$GUARD" "$(bash_main "git log HEAD^{/a,b}")" "brace expansion"
+# CHANGED in step 8.7: the three cd brace cases were refused for the brace reason; cd is now refused whole (operator
+# decision 2026-12-11), so the reason is the cd refusal. Still DENY. The brace rule itself is pinned on git above and below.
+expect_reason "cd /t{m,m}p/x"                                                     "$GUARD" "$(bash_main "cd /t{m,m}p/x")" "cd is refused"
+expect_reason "cd into a brace-built scratchpad folder"                           "$GUARD" "$(bash_main "cd /x/scratchpa{d,d}/clone && ls")" "cd is refused"
+expect_reason "cd {a,b}"                                                          "$GUARD" "$(bash_main "cd {a,b}")" "cd is refused"
+expect_reason "brace expansion in a git command after a pipe or && names the brace reason" "$GUARD" "$(bash_main "ls && git log -- x{a,b}")" "brace expansion"
+# Step 8.7 (W1, W2): braceexp counts nested braces, so the verdict does not depend on where the first } falls, and the
+# cases the step 8.5 brief named are pinned.
+expect_reason "git log {,} (an empty list)"                                       "$GUARD" "$(bash_main "git log x{,}")" "brace expansion"
+expect_reason "git log {a..b..2} (a sequence with an increment)"                  "$GUARD" "$(bash_main "git log x{a..b..2}")" "brace expansion"
+expect_reason "git log {a{b}c,d} (a comma after an inner non-expanding brace)"    "$GUARD" "$(bash_main "git log x{a{b}c,d}")" "brace expansion"
+expect_reason "git log {a{b,c}d} (a comma inside an inner group)"                 "$GUARD" "$(bash_main "git log x{a{b,c}d}")" "brace expansion"
+expect_reason "git log {{a},b} (an inner group first)"                            "$GUARD" "$(bash_main "git log x{{a},b}")" "brace expansion"
+expect_reason "git log {a,b (unterminated, refused although bash leaves it alone)" "$GUARD" "$(bash_main "git log x{a,b")" "brace expansion"
+expect_reason "git -C a nested brace that builds /tmp"                            "$GUARD" "$(bash_main "git -C /t{m{}p,x}/y log")" "brace expansion"
+expect ALLOW "a quoted brace list reaches git as text (single quotes)"           "$GUARD" "$(bash_main "git log '{a,b}'")"
+expect ALLOW "a quoted brace list reaches git as text (double quotes)"           "$GUARD" "$(bash_main "git log \"{a,b}\"")"
+expect ALLOW "an escaped brace list reaches git as text"                          "$GUARD" "$(bash_main "git log \\{a,b\\}")"
+expect ALLOW "a quoted brace in a pathspec"                                       "$GUARD" "$(bash_main "git log -- 'docs/{a,b}.md'")"
+expect ALLOW "a quoted brace list in ls does not flag the git command after it" "$GUARD" "$(bash_main "ls '{a,b}'; git log --oneline")"
+expect_reason "a brace list in ls is still refused as a command split, not by the git rule" "$GUARD" "$(bash_main "ls {a,b}")" "not a plain command word"
+# HEAD@{1}, HEAD^{commit} and stash@{0} hold no comma or "..": the brace rule does not refuse them. They are still
+# refused today by the separator rule (an unquoted { or } splits the command), which is the behaviour before step 8.5.
+expect_reason "HEAD@{1} is not a brace expansion; the separator rule still refuses it" "$GUARD" "$(bash_main "git log HEAD@{1}")" "not a plain command word"
+expect_reason "HEAD^{commit} is not a brace expansion; the separator rule still refuses it" "$GUARD" "$(bash_main "git rev-parse HEAD^{commit}")" "not on the orchestrator read-only command list"
+expect_reason "stash@{0} is not a brace expansion; the separator rule still refuses it" "$GUARD" "$(bash_main "git show stash@{0}")" "not a plain command word"
+expect_reason "git diff HEAD@{1}..HEAD@{2}: the .. sits outside the braces"        "$GUARD" "$(bash_main "git diff HEAD@{1}..HEAD@{2}")" "not a plain command word"
+expect ALLOW "a { group with no brace expansion still runs git"                   "$GUARD" "$(bash_main "{ git log --oneline; }")"
+
+# cd words. CHANGED in step 8.7: each of the twelve cases below was refused as "cd word holds an expansion"; cd is now
+# refused whole (operator decision 2026-12-11), so the reason is the cd refusal. Still DENY.
+expect_reason "a variable that holds a scratchpad path, then cd \"\$X\""   "$GUARD" "$(bash_main "X=/tmp/claude-1/s/1/scratchpad/clone; cd \"\$X\"; git log")" "cd is refused"
+expect_reason "cd \$X (unquoted)"                                          "$GUARD" "$(bash_main "cd \$X")" "cd is refused"
+expect_reason "cd \"\$X\" (double quoted)"                                 "$GUARD" "$(bash_main "cd \"\$X\"")" "cd is refused"
+expect_reason "cd \${X}"                                                   "$GUARD" "$(bash_main "cd \${X}")" "cd is refused"
+expect_reason "cd \$(pwd) (substitution)"                                  "$GUARD" "$(bash_main "cd \$(pwd)")" "cd is refused"
+expect_reason "cd with a backtick substitution"                            "$GUARD" "$(bash_main "cd \`pwd\`")" "cd is refused"
+expect_reason "cd ~root/x (another user's home)"                           "$GUARD" "$(bash_main "cd ~root/x")" "cd is refused"
+expect_reason "cd ~+ (the current folder)"                                 "$GUARD" "$(bash_main "cd ~+")" "cd is refused"
+expect_reason "cd ~- (the previous folder)"                                "$GUARD" "$(bash_main "cd ~-")" "cd is refused"
+expect_reason "cd - (the previous folder)"                                 "$GUARD" "$(bash_main "cd docs; cd -")" "cd is refused"
+expect_reason "cd -- - (the previous folder, after an end of options)"     "$GUARD" "$(bash_main "cd -- -")" "cd is refused"
+expect_reason "cd \"-\" (quoted, still the previous folder)"               "$GUARD" "$(bash_main "cd \"-\"")" "cd is refused"
+expect_reason "CDPATH assigned to the scratchpad, then a relative cd"      "$GUARD" "$(bash_main "CDPATH=/tmp/claude-1/s/1/scratchpad; cd clone; git log")" "assignment to CDPATH"
+expect_reason "CDPATH as a prefix to cd"                                   "$GUARD" "$(bash_main "CDPATH=/tmp/claude-1/s/1/scratchpad cd clone")" "assignment to CDPATH"
+expect_reason "OLDPWD assigned, then cd -"                                 "$GUARD" "$(bash_main "OLDPWD=/tmp/claude-1/s/1/scratchpad; cd -")" "assignment to OLDPWD"
+expect_reason "HOME assigned to the scratchpad, then cd ~"                 "$GUARD" "$(bash_main "HOME=/tmp/claude-1/s/1/scratchpad; cd ~")" "assignment to HOME"
+# CHANGED in step 8.7: ALLOW to DENY, "orchestrator cd refused by operator decision 2026-12-11" (each of the three).
+expect_reason "cd ~ (the home folder; was ALLOW)"                          "$GUARD" "$(bash_main "cd ~ && ls")" "cd is refused"
+expect_reason "cd ~/docs (under the home folder; was ALLOW)"               "$GUARD" "$(bash_main "cd ~/docs && ls")" "cd is refused"
+expect_reason "cd -P to a written-out project path (was ALLOW)"            "$GUARD" "$(bash_main "cd -P docs && git log --oneline")" "cd is refused"
+expect ALLOW "a variable that is not CDPATH, OLDPWD or HOME is still assignable" "$GUARD" "$(bash_main "X=1; ls")"
+expect ALLOW "\$X in another command's word (ls) is not judged by the cd rule" "$GUARD" "$(bash_main "X=docs; ls \"\$X\"")"
+
+# Step 8.7: cd is refused whatever it is given, in every position a command word can take.
+expect_reason "cd docs"                                   "$GUARD" "$(bash_main "cd docs")" "cd is refused"
+expect_reason "cd with no argument"                       "$GUARD" "$(bash_main "cd")" "cd is refused"
+expect_reason "cd ~"                                      "$GUARD" "$(bash_main "cd ~")" "cd is refused"
+expect_reason "cd /tmp"                                   "$GUARD" "$(bash_main "cd /tmp")" "cd is refused"
+expect_reason "cd -P \$X"                                 "$GUARD" "$(bash_main "cd -P \$X")" "cd is refused"
+expect_reason "cd -- \$X"                                 "$GUARD" "$(bash_main "cd -- \$X")" "cd is refused"
+expect_reason "cd with an empty quoted argument"          "$GUARD" "$(bash_main "cd \"\"")" "cd is refused"
+expect_reason "cd after a pipe or &&"                     "$GUARD" "$(bash_main "ls && cd docs")" "cd is refused"
+expect_reason "cd after a keyword (if)"                   "$GUARD" "$(bash_main "if cd docs; then ls; fi")" "cd is refused"
+expect_reason "cd in a subshell"                          "$GUARD" "$(bash_main "(cd docs && ls)")" "cd is refused"
+expect_reason "cd in a brace group"                       "$GUARD" "$(bash_main "{ cd docs; ls; }")" "cd is refused"
+expect_reason "cd in a substitution"                      "$GUARD" "$(bash_main "echo \$(cd docs && pwd)")" "cd is refused"
+expect_reason "cd with a leading assignment"              "$GUARD" "$(bash_main "X=1 cd docs")" "cd is refused"
+expect_reason "/usr/bin/cd (absolute path)"               "$GUARD" "$(bash_main "/usr/bin/cd docs")" "cd is refused"
+expect_reason "a quoted cd is not a plain command word"   "$GUARD" "$(bash_main "'cd' docs")" "not a plain command word"
+expect_reason "command cd is not a listed command"        "$GUARD" "$(bash_main "command cd docs")" "not on the orchestrator read-only command list"
+expect_reason "builtin cd is not a listed command"        "$GUARD" "$(bash_main "builtin cd docs")" "not on the orchestrator read-only command list"
+expect_reason "pushd is not a listed command"             "$GUARD" "$(bash_main "pushd docs")" "not on the orchestrator read-only command list"
+expect_reason "find -exec cd is not a listed command"     "$GUARD" "$(bash_main "find . -exec cd {} \\;")" "not on the read-only list"
+expect ALLOW "control: git -C a written-out path replaces cd" "$GUARD" "$(bash_main "git -C /p log --oneline")"
+expect ALLOW "control: the word cd as an argument is data"    "$GUARD" "$(bash_main "echo cd docs")"
+expect ALLOW "control: a file named cd.md"                    "$GUARD" "$(bash_main "ls cd.md")"
+
+# Step 8.7 (C1): printf -v assigns a shell variable, so it is refused in every spelling among the leading options.
+expect_reason "printf -v X y"                             "$GUARD" "$(bash_main "printf -v X y")" "printf -v"
+expect_reason "printf -vX y (attached name)"              "$GUARD" "$(bash_main "printf -vX y")" "printf -v"
+expect_reason "printf -v CDPATH <scratchpad>, then git"   "$GUARD" "$(bash_main "printf -v CDPATH /tmp/claude-1/s/1/scratchpad; git log")" "printf -v"
+expect_reason "printf -v HOME <scratchpad>, then git"     "$GUARD" "$(bash_main "printf -v HOME /tmp/claude-1/s/1/scratchpad; git log")" "printf -v"
+expect_reason "printf -v PATH <scratchpad>/bin; ls"       "$GUARD" "$(bash_main "printf -v PATH /tmp/claude-1/s/1/scratchpad/bin; ls")" "printf -v"
+expect_reason "printf -xv (v in an option cluster)"       "$GUARD" "$(bash_main "printf -xv X y")" "printf -v"
+expect_reason "printf -vv"                                "$GUARD" "$(bash_main "printf -vv X y")" "printf -v"
+expect_reason "printf with a quoted -v"                   "$GUARD" "$(bash_main "printf '-v' X y")" "printf -v"
+expect_reason "printf with a double-quoted -vX"           "$GUARD" "$(bash_main "printf \"-vX\" y")" "printf -v"
+expect_reason "printf with an escaped -v"                 "$GUARD" "$(bash_main "printf \\-v X y")" "printf -v"
+expect_reason "printf \$O X y (an expansion in the option position)"        "$GUARD" "$(bash_main "O=-v; printf \$O X y")" "printf -v"
+expect_reason "printf \"\$O\" X y (a quoted expansion in the option position)" "$GUARD" "$(bash_main "O=-v; printf \"\$O\" X y")" "printf -v"
+expect_reason "printf -\$O X y (an expansion after a dash)"                 "$GUARD" "$(bash_main "O=v; printf -\$O X y")" "printf -v"
+expect_reason "printf \$(echo -v) X y"                    "$GUARD" "$(bash_main "printf \$(echo -v) X y")" "printf -v"
+expect_reason "printf -v after an if keyword"             "$GUARD" "$(bash_main "if printf -v X y; then ls; fi")" "printf -v"
+expect_reason "printf -v after !"                         "$GUARD" "$(bash_main "! printf -v X y")" "printf -v"
+expect_reason "printf -v reached through find -exec"      "$GUARD" "$(bash_main "find . -exec printf -v X y {} \\;")" "printf -v"
+expect_reason "printf -v in a substitution"               "$GUARD" "$(bash_main "echo \$(printf -v X y)")" "printf -v"
+expect ALLOW "control: printf with a format"              "$GUARD" "$(bash_main "printf '%s\\n' hello")"
+expect ALLOW "control: printf -- ends the options, so -v is data" "$GUARD" "$(bash_main "printf -- -v")"
+expect ALLOW "control: a -v after the format is data"     "$GUARD" "$(bash_main "printf '%s\\n' -v X")"
+expect ALLOW "control: an expansion after the format is data" "$GUARD" "$(bash_main "printf '%s\\n' \"\$X\"")"
+expect ALLOW "control: an expansion inside the format text"  "$GUARD" "$(bash_main "printf \"a\$X\\\\n\"")"
+expect ALLOW "control: printf with no arguments"          "$GUARD" "$(bash_main "printf")"
+expect ALLOW "control: a word that merely starts with printf-v" "$GUARD" "$(bash_main "ls printf-v")"
+
+# Step 8.7: no other listed command, keyword or builtin assigns a variable. Each is refused as an unlisted command word
+# (the builtin cases), or by the assignment list (the arithmetic and for/select cases).
+for c in 'export CDPATH=/x' 'declare CDPATH=/x' 'typeset CDPATH=/x' 'local CDPATH=/x' 'readonly CDPATH=/x' 'let CDPATH=1' \
+  'eval CDPATH=/x' 'source /x/f' '. /x/f' 'set -- a' 'shopt -s cdspell' 'alias ls=rm' 'hash -p /x/bin/ls ls' 'enable -n test' \
+  'getopts a X' 'read X' 'mapfile X' 'readarray X' 'unset PATH' 'exec ls' 'trap ls EXIT' 'popd' 'dirs' 'umask 0' 'wait' 'coproc ls' \
+  'builtin printf -v X y' 'command printf -v X y' 'env CDPATH=/x ls' 'time ls' 'nohup ls' 'xargs ls'
+do
+  expect DENY "no variable-setting builtin: $c" "$GUARD" "$(bash_main "$c")"
+done
+expect_reason "for with PATH as the loop variable"        "$GUARD" "$(bash_main "for PATH in /tmp/claude-1/s/1/scratchpad/bin; do ls; done")" "loop that assigns PATH"
+expect_reason "for with CDPATH as the loop variable"      "$GUARD" "$(bash_main "for CDPATH in /x; do ls; done")" "loop that assigns CDPATH"
+expect_reason "select with HOME as the loop variable"     "$GUARD" "$(bash_main "select HOME in /x; do ls; done")" "loop that assigns HOME"
+expect_reason "for with a GIT_ loop variable"             "$GUARD" "$(bash_main "for GIT_DIR in /x; do git log; done")" "loop that assigns GIT_DIR"
+expect_reason "arithmetic assignment to PATH"             "$GUARD" "$(bash_main "echo \$((PATH=1))")" "assignment to PATH"
+expect_reason "\${PATH:=/x} default-assignment expansion" "$GUARD" "$(bash_main "echo \${PATH:=/x}")" "not a plain command word"
+expect ALLOW "control: for with an ordinary loop variable" "$GUARD" "$(bash_main "for f in a b; do ls \"\$f\"; done")"
+expect_reason "for with HOME as the loop variable"        "$GUARD" "$(bash_main "for HOME in /x; do git log; done")" "loop that assigns HOME"
+expect_reason "select with PATH as the loop variable"     "$GUARD" "$(bash_main "select PATH in /x; do ls; done")" "loop that assigns PATH"
+expect ALLOW "printf -- -v X (after --, data)"            "$GUARD" "$(bash_main "printf -- -v X")"
+expect ALLOW "printf '%s' -v (after the format, data)"    "$GUARD" "$(bash_main "printf '%s' -v")"
+
+# Step 8.9 (W-A): a function definition can redefine a listed reader, so a word followed by ( ) is refused.
+expect_reason "function ls redefined to find, then ls -delete" "$GUARD" "$(bash_main "ls() { find \"\$@\"; }; ls . -delete")" "function definition"
+expect_reason "git redefined with a space before the parens"   "$GUARD" "$(bash_main "git () { cat; }; git log")" "function definition"
+expect_reason "cat redefined with a space inside the parens"   "$GUARD" "$(bash_main "cat ( ) { ls; }; cat x")" "function definition"
+expect_reason "function definition with a tab between"         "$GUARD" "$(bash_main "ls	() { find; }")" "function definition"
+expect_reason "function name with a dash and a dot"            "$GUARD" "$(bash_main "a-b.c() { ls; }")" "function definition"
+expect_reason "function definition after &&"                   "$GUARD" "$(bash_main "ls && cat() { ls; }")" "function definition"
+expect_reason "function definition inside a substitution"      "$GUARD" "$(bash_main "echo \$(ls() { find; })")" "function definition"
+expect ALLOW "control: quoted f() in echo"                     "$GUARD" "$(bash_main "echo 'f()'")"
+expect ALLOW "control: grep -E 'a()' x"                        "$GUARD" "$(bash_main "grep -E 'a()' x")"
+expect ALLOW "control: double-quoted f ( )"                    "$GUARD" "$(bash_main "echo \"f ( )\"")"
+expect ALLOW "control: a command substitution"                 "$GUARD" "$(bash_main "echo \$(ls)")"
+expect ALLOW "control: a subshell group"                       "$GUARD" "$(bash_main "(ls) && (cat x)")"
+
+# Step 8.9 (W-B): variables that move a config folder or name a program, and any assignment that names the scratchpad.
+expect_reason "XDG_CONFIG_HOME prefix on git"            "$GUARD" "$(bash_main "XDG_CONFIG_HOME=/tmp/claude-1/s/1/scratchpad git status")" "assignment to XDG_CONFIG_HOME"
+expect_reason "XDG_CONFIG_HOME to a project path"        "$GUARD" "$(bash_main "XDG_CONFIG_HOME=docs git status")" "assignment to XDG_CONFIG_HOME"
+expect_reason "PAGER assigned"                           "$GUARD" "$(bash_main "PAGER=less git log")" "assignment to PAGER"
+expect_reason "MANPAGER assigned"                        "$GUARD" "$(bash_main "MANPAGER=x ls")" "assignment to MANPAGER"
+expect_reason "LESSOPEN assigned"                        "$GUARD" "$(bash_main "LESSOPEN=x ls")" "assignment to LESSOPEN"
+expect_reason "CURL_HOME assigned"                       "$GUARD" "$(bash_main "CURL_HOME=/x curl -sI http://localhost")" "assignment to CURL_HOME"
+expect_reason "TMPDIR assigned"                          "$GUARD" "$(bash_main "TMPDIR=/x ls")" "assignment to TMPDIR"
+expect_reason "EDITOR assigned"                          "$GUARD" "$(bash_main "EDITOR=x ls")" "assignment to EDITOR"
+expect_reason "VISUAL assigned"                          "$GUARD" "$(bash_main "VISUAL=x ls")" "assignment to VISUAL"
+expect_reason "SSH_ASKPASS assigned"                     "$GUARD" "$(bash_main "SSH_ASKPASS=x ls")" "assignment to SSH_ASKPASS"
+expect_reason "GNUPGHOME assigned"                       "$GUARD" "$(bash_main "GNUPGHOME=/x ls")" "assignment to GNUPGHOME"
+expect_reason "unlisted X= the scratchpad"               "$GUARD" "$(bash_main "X=/tmp/claude-1/s/1/scratchpad; ls")" "names the scratchpad"
+expect_reason "unlisted X= a scratchpad folder, quoted"  "$GUARD" "$(bash_main "X='/tmp/claude-1/s/1/scratchpad/clone' ls")" "names the scratchpad"
+expect_reason "unlisted X= a scratchpad folder, double-quoted" "$GUARD" "$(bash_main "X=\"/home/u/scratchpad/clone\"; ls")" "names the scratchpad"
+expect ALLOW "control: X=1; ls"                          "$GUARD" "$(bash_main "X=1; ls")"
+expect ALLOW "control: an assignment to a project path"  "$GUARD" "$(bash_main "X=docs/scratchpad.md; ls")"
+expect ALLOW "control: LESSX is not LESS"                "$GUARD" "$(bash_main "LESSX=1 ls")"
+
+rm -rf "/tmp/claude-$$"
+
 # ---------------------------------------------------------------------------------------
 # push-guard.sh. Every caller, main thread and subagent alike. The DENY cases are the positive controls for the
 # ALLOW cases above and below: the same command shape with a plain task/ branch is allowed.
+#
+# The push cases run from throwaway repositories, so the hook's git reads (the current branch, the upstream,
+# config and tags) are known rather than the state of this checkout. RUN_HOME is empty, so no ~/.gitconfig sets
+# push.default or anything else. The cases that name no working directory run in PUSH_TMP/main, a repository on
+# main with no tags. Cases whose verdict or reason changed from the 2026-12-04 model are marked FLIP or PIN where
+# they are written.
+PUSH_ORIG="$(pwd)"
+PUSH_TMP="$(mktemp -d)"
+PUSH_HOME="$PUSH_TMP/home"
+mkdir -p "$PUSH_HOME"
+RUN_HOME="$PUSH_HOME"
+# GIT_CONFIG_NOSYSTEM stops the machine's /etc/gitconfig from setting push.default, push.followTags or anything
+# else the cases read. It is exported for the push section and unset at its end.
+export GIT_CONFIG_NOSYSTEM=1
+# pgit <args>: git with an empty HOME and a fixed identity. For building fixtures only; the hook is not run through it.
+pgit() {
+  HOME="$PUSH_HOME" git -c user.name=t -c user.email=t@t "$@"
+}
+# mkrepo <dir> <branch>: a repository with one commit, with <branch> checked out.
+mkrepo() {
+  mkdir -p "$1"
+  pgit -C "$1" init -q -b main
+  pgit -C "$1" commit -q --allow-empty -m init
+  [ "$2" = main ] || pgit -C "$1" checkout -q -b "$2"
+}
+# tracked <dir> <branch> [<upstream branch>]: mkrepo, and when an upstream is given, <branch> tracks origin's
+# branch of that name. A different name makes the mismatch cases.
+tracked() {
+  mkrepo "$1" "$2"
+  if [ -n "${3-}" ]; then
+    pgit -C "$1" config "branch.$2.remote" origin
+    pgit -C "$1" config "branch.$2.merge" "refs/heads/$3"
+  fi
+}
+# push_at <dir> <command>: a Bash call whose working directory is <dir>.
+push_at() { jq -n -c --arg d "$1" --arg c "$2" '{hook_event_name:"PreToolUse", tool_name:"Bash", cwd:$d, tool_input:{command:$c}}'; }
+
+R_MAIN="$PUSH_TMP/main"
+mkrepo "$R_MAIN" main
+cd "$R_MAIN" || exit 1
+
 echo "== push-guard.sh: plain pushes (allowed)"
 for c in \
   'git push origin task/a' 'git push -u origin task/a' 'git push --set-upstream origin task/fix-1.2/x' \
@@ -809,18 +1427,19 @@ expect_reason "--force after the refspec" "$PUSH_GUARD" "$(bash_main 'git push o
 expect_reason "--force before origin" "$PUSH_GUARD" "$(bash_main 'git push --force origin task/a')" "force"
 expect_reason "-f before origin" "$PUSH_GUARD" "$(bash_main 'git push -f origin task/a')" "force"
 expect_reason "--mirror" "$PUSH_GUARD" "$(bash_main 'git push --mirror origin')" "force, mirror"
-expect_reason "destination other than the source" "$PUSH_GUARD" "$(bash_main 'git push origin task/a:main')" "destination must equal"
+# PIN (reason only, verdict unchanged): a protected destination is named as protected, ahead of the destination check.
+expect_reason "destination is protected (task/a:main)" "$PUSH_GUARD" "$(bash_main 'git push origin task/a:main')" "protected branch"
 expect_reason "semicolon compound command" "$PUSH_GUARD" "$(bash_main 'git push origin task/a; rm x')" "compound"
 expect_reason "&& compound command" "$PUSH_GUARD" "$(bash_main 'cd /p && git push origin task/a')" "compound"
 expect_reason "quoted refspec" "$PUSH_GUARD" "$(bash_main 'git push origin "task/a"')" "compound"
 expect_reason "remote other than origin" "$PUSH_GUARD" "$(bash_main 'git push upstream task/a')" "remote must be origin"
-expect_reason "git -C" "$PUSH_GUARD" "$(bash_main 'git -C /p push origin task/a')" "git -C and git -c"
+expect_reason "git -C of a directory that does not exist" "$PUSH_GUARD" "$(bash_main 'git -C /p push origin task/a')" "does not exist"
 
 # Global options that take a separate value word. The scope loop skips that word, so each push is in
 # scope and the shape check refuses it: -c and -C by name, every other option by "no word between git and
 # push". A value holding = is refused earlier, by the per-word character check, so those cases pin "compound".
 echo "== push-guard.sh: value-taking global options before push (refused, reason pinned)"
-expect_reason "git -c x (no =)" "$PUSH_GUARD" "$(bash_main 'git -c x push origin task/a')" "git -C and git -c"
+expect_reason "git -c x (no =)" "$PUSH_GUARD" "$(bash_main 'git -c x push origin task/a')" "git -c is not allowed"
 expect_reason "git -c k=v" "$PUSH_GUARD" "$(bash_main 'git -c k=v push origin task/a')" "compound"
 expect_reason "git --git-dir x" "$PUSH_GUARD" "$(bash_main 'git --git-dir x push origin task/a')" "no word between git and push"
 expect_reason "git --work-tree x" "$PUSH_GUARD" "$(bash_main 'git --work-tree x push origin task/a')" "no word between git and push"
@@ -837,14 +1456,44 @@ expect_reason "git --git-dir=x (unspaced)" "$PUSH_GUARD" "$(bash_main 'git --git
 # A git reached by its path is still git: the */git scope arm puts it in scope, and the first-word check refuses it.
 echo "== push-guard.sh: git reached by path (refused, reason pinned)"
 expect_reason "/usr/bin/git push origin main" "$PUSH_GUARD" "$(bash_main '/usr/bin/git push origin main')" "the command must start with git push"
+expect_prefix "push-guard refusal starts with the guard name (protected branch)" "$PUSH_GUARD" "$(bash_main 'git push origin main')" "push-guard: "
 
-echo "== push-guard.sh: jq absent from PATH"
+# FLIP (2026-12-09): the push guard fails closed for pushes. Without jq, a call whose raw text holds git and push
+# as words is refused, including a plain push that the full check would allow. The other calls pass.
+echo "== push-guard.sh: jq absent from PATH (fails closed for pushes)"
 NOJQP="$(mktemp -d)"
 tools_path "$NOJQP" sh cat grep
 control "no-jq (push-guard)" "$NOJQP" jq sh cat grep
 RUN_PATH="$NOJQP"
-expect ALLOW "no jq: git push origin main (push-guard: no stdout, exit 0)" "$PUSH_GUARD" "$(bash_main 'git push origin main')"
-expect ALLOW "no jq: git push --force origin task/a (push-guard: no stdout, exit 0)" "$PUSH_GUARD" "$(bash_main 'git push --force origin task/a')"
+expect DENY  "no jq: git push origin main is refused (FLIP: was ALLOW, no check ran)" "$PUSH_GUARD" "$(bash_main 'git push origin main')"
+expect_prefix "no jq: the fixed fallback reason names push-guard" "$PUSH_GUARD" "$(bash_main 'git push origin main')" "push-guard: "
+expect DENY  "no jq: git push --force origin task/a is refused (FLIP: was ALLOW)" "$PUSH_GUARD" "$(bash_main 'git push --force origin task/a')"
+expect DENY  "no jq: git push origin task/a is refused too, since the check cannot run" "$PUSH_GUARD" "$(bash_main 'git push origin task/a')"
+expect DENY  "no jq: bare git push from a subagent is refused" "$PUSH_GUARD" "$(bash_sub 'git push')"
+expect ALLOW "no jq: git status (no push word, exit 0)" "$PUSH_GUARD" "$(bash_main 'git status')"
+expect ALLOW "no jq: echo git is here (no push word, exit 0)" "$PUSH_GUARD" "$(bash_main 'echo git is here')"
+expect ALLOW "no jq: echo pushed to git (push is only part of a word, exit 0)" "$PUSH_GUARD" "$(bash_main 'echo pushed to git')"
+expect DENY  "no jq: git commit -m push is refused (over-refusal by design: both words are present)" "$PUSH_GUARD" "$(bash_main 'git commit -m push')"
+# A multi-line command reaches the raw text with each newline, tab or carriage return as backslash and a letter, so
+# the word before git or push is not delimited by a plain character. These inputs are written with the backslash kept.
+# The same text with a space is the control: it is refused for the same words, so only the escape differs.
+expect_raw DENY  "no jq: raw echo x, space, git push origin main (control for the escape cases)" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"echo x git push origin refs/heads/main"}}'
+expect_raw DENY  "no jq: newline escape before git (echo x, backslash n, git push)" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"echo x\ngit push origin refs/heads/main"}}'
+expect_raw DENY  "no jq: tab escape before git" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"echo x\tgit push origin refs/heads/main"}}'
+expect_raw DENY  "no jq: carriage-return escape before git" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"echo x\rgit push origin refs/heads/main"}}'
+expect_raw DENY  "no jq: newline escape between git and push" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"git\npush origin refs/heads/main"}}'
+expect_raw DENY  "no jq: newline escape first, git push last (git at the start of the command)" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"\ngit push origin refs/heads/main"}}'
+expect_raw DENY  "no jq: escaped slash before git (backslash slash)" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"ls\/git push origin main"}}'
+PBS='\'
+expect_raw DENY  "no jq: git spelled with a unicode escape (backslash u0067)" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"'"${PBS}"'u0067it push origin main"}}'
+expect_raw DENY  "no jq: push spelled with a unicode escape (backslash u0070)" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"git '"${PBS}"'u0070ush origin main"}}'
+expect_raw DENY  "no jq: unicode escape with an upper-case hex digit (backslash u004A), no git or push word" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"echo '"${PBS}"'u004A"}}'
+expect_raw DENY  "no jq: unicode escape of a space (backslash u0020), no git or push word" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"echo'"${PBS}"'u0020x"}}'
+expect_raw DENY  "no jq: a non-Bash tool whose content holds both words is refused too (over-refusal)" "$PUSH_GUARD" '{"tool_name":"Write","tool_input":{"file_path":"/p/x","content":"git push"}}'
+expect_raw ALLOW "no jq: newline escapes with no git (echo a, newline, echo b)" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"echo a\necho b"}}'
+expect_raw ALLOW "no jq: newline escape, then git status (git but no push)" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"echo x\ngit status"}}'
+expect_raw ALLOW "no jq: newline escape, then pushed (push is part of a word)" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"echo pushed\ngit status"}}'
+expect_raw ALLOW "no jq: a control-character escape that is not printable ASCII (backslash u001b)" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"echo '"${PBS}"'u001b[0m"}}'
 RUN_PATH=""
 rm -rf "$NOJQP"
 
@@ -855,7 +1504,11 @@ NOTRP="$(mktemp -d)"
 tools_path "$NOTRP" sh cat grep jq
 control "no-tr (push-guard)" "$NOTRP" tr sh cat jq
 RUN_PATH="$NOTRP"
-expect ALLOW "no tr: git push origin main (push-guard: no stdout, exit 0)" "$PUSH_GUARD" "$(bash_main 'git push origin main')"
+# FLIP (2026-12-09): fails closed for pushes, as for jq.
+expect DENY  "no tr: git push origin main is refused (FLIP: was ALLOW, no check ran)" "$PUSH_GUARD" "$(bash_main 'git push origin main')"
+expect_prefix "no tr: the fail-closed reason names push-guard" "$PUSH_GUARD" "$(bash_main 'git push origin main')" "push-guard: could not finish its check"
+expect ALLOW "no tr: git status (no push word, exit 0)" "$PUSH_GUARD" "$(bash_main 'git status')"
+expect_raw DENY  "no tr: newline escape before git (echo x, backslash n, git push)" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"echo x\ngit push origin refs/heads/main"}}'
 RUN_PATH=""
 rm -rf "$NOTRP"
 
@@ -875,9 +1528,1504 @@ fi
 RUN_PATH="$REALTR"
 expect DENY  "real tr on the twin PATH: git push origin main is refused (positive control)" "$PUSH_GUARD" "$(bash_main 'git push origin main')"
 RUN_PATH="$FAILTR"
-expect ALLOW "tr exits non-zero: git push origin main (check incomplete, skipped; no stdout, exit 0)" "$PUSH_GUARD" "$(bash_main 'git push origin main')"
+# FLIP (2026-12-09): a tr call that fails mid-check takes the fail-closed path, as an absent tr does.
+expect DENY  "tr exits non-zero: git push origin main is refused (FLIP: was ALLOW, check incomplete)" "$PUSH_GUARD" "$(bash_main 'git push origin main')"
 RUN_PATH=""
 rm -rf "$FAILTR" "$REALTR"
+
+# The raw-text fail-closed check. The input is not a JSON object here, so the hook runs it with the full PATH: the
+# check must still see the words, and must not refuse text that holds neither word as a whole.
+echo "== push-guard.sh: unreadable input (fails closed only when git and push are both words)"
+expect_raw DENY  "input is not JSON but holds git push origin task/a" "$PUSH_GUARD" "git push origin task/a"
+expect_raw DENY  "input is not JSON and holds git and push as words (/usr/bin/git push)" "$PUSH_GUARD" "x /usr/bin/git push y"
+expect_raw ALLOW "input is not JSON and holds pushed, not push" "$PUSH_GUARD" "not json pushed git"
+expect_raw ALLOW "input is not JSON and holds git but no push" "$PUSH_GUARD" "not json git status"
+expect_raw ALLOW "input is not JSON and holds push but no git" "$PUSH_GUARD" "not json push"
+
+# NEW (2026-12-09): protected names. Each name in lower case, upper case and capitalised, in every spelling git
+# accepts for a push to it. All refused, whatever the working directory.
+echo "== push-guard.sh: protected names in every spelling and case (refused)"
+for n in main master staging development develop; do
+  up="$(printf '%s' "$n" | tr a-z A-Z)"
+  cap="$(printf '%s' "$n" | cut -c1 | tr a-z A-Z)$(printf '%s' "$n" | cut -c2-)"
+  for v in "$n" "$up" "$cap"; do
+    for c in \
+      "git push origin $v" \
+      "git push -u origin $v" \
+      "git push --set-upstream origin $v" \
+      "git push origin task/a:$v" \
+      "git push origin HEAD:$v" \
+      "git push origin x:refs/heads/$v" \
+      "git push origin +x:$v" \
+      "git push origin refs/heads/$v" \
+      "git push origin heads/$v" \
+      "git push origin $v:$v" \
+      "git push origin refs/heads/$v:refs/heads/$v" \
+      "git push origin task/a:heads/$v"
+    do
+      expect DENY "$c" "$PUSH_GUARD" "$(push_at "$R_MAIN" "$c")"
+    done
+  done
+done
+
+# NEW: HEAD, bare and upstream pushes while HEAD is on a protected branch. The upstream is the branch of the same
+# name, so only the protected-branch check refuses them. Main with a capital M is protected too.
+echo "== push-guard.sh: HEAD, bare and explicit pushes while HEAD is on a protected branch (refused)"
+for n in main master staging development develop Main; do
+  R="$PUSH_TMP/on-$n"
+  tracked "$R" "$n" "$n"
+  for c in 'git push origin HEAD' 'git push' 'git push -u' 'git push origin' 'git push -u origin' "git push origin $n"; do
+    expect DENY "on $n: $c" "$PUSH_GUARD" "$(push_at "$R" "$c")"
+  done
+done
+
+# NEW: other branches. Explicit names of any non-protected branch, and HEAD or a bare push on a branch that tracks
+# origin under its own name.
+echo "== push-guard.sh: other branches (allowed)"
+R_TASK="$PUSH_TMP/task"
+tracked "$R_TASK" task/a task/a
+R_COPILOT="$PUSH_TMP/copilot"
+tracked "$R_COPILOT" copilot/x copilot/x
+for c in 'git push origin copilot/x' 'git push origin copilot/x:copilot/x' 'git push -u origin feature/y' \
+  'git push --set-upstream origin copilot/x' 'git push origin feature.y_z-1' 'git push origin task/a' \
+  'git push origin task/a:task/a'
+do
+  expect ALLOW "$c" "$PUSH_GUARD" "$(push_at "$R_TASK" "$c")"
+done
+for c in 'git push origin HEAD' 'git push' 'git push -u' 'git push origin' 'git push -u origin' 'git push --set-upstream origin'; do
+  expect ALLOW "task/a tracking origin task/a: $c" "$PUSH_GUARD" "$(push_at "$R_TASK" "$c")"
+  expect ALLOW "copilot/x tracking origin copilot/x: $c" "$PUSH_GUARD" "$(push_at "$R_COPILOT" "$c")"
+done
+
+# NEW: HEAD on a branch with no upstream is allowed (git names the destination after the branch); a bare push there
+# has no upstream to read, so it is refused. A branch whose upstream is another name is refused bare, but HEAD still
+# names the destination after the branch, as the dry run showed.
+R_FEAT="$PUSH_TMP/feat"
+tracked "$R_FEAT" feature/y
+expect ALLOW "feature/y with no upstream: git push origin HEAD" "$PUSH_GUARD" "$(push_at "$R_FEAT" 'git push origin HEAD')"
+expect_reason "feature/y with no upstream: bare git push names the missing upstream" "$PUSH_GUARD" "$(push_at "$R_FEAT" 'git push')" "does not track origin"
+R_MISMATCH="$PUSH_TMP/mismatch"
+tracked "$R_MISMATCH" copilot/x main
+expect_reason "copilot/x tracking main: bare push refused (upstream name differs)" "$PUSH_GUARD" "$(push_at "$R_MISMATCH" 'git push')" "not the branch of the same name"
+expect ALLOW "copilot/x tracking main: git push origin HEAD (destination follows the branch name)" "$PUSH_GUARD" "$(push_at "$R_MISMATCH" 'git push origin HEAD')"
+R_REMOTE_OTHER="$PUSH_TMP/remote-other"
+tracked "$R_REMOTE_OTHER" task/a task/a
+pgit -C "$R_REMOTE_OTHER" config "branch.task/a.remote" upstream
+expect_reason "task/a with upstream remote not origin: bare push refused" "$PUSH_GUARD" "$(push_at "$R_REMOTE_OTHER" 'git push')" "does not track origin"
+
+# NEW: push.default. Unset, simple, current and upstream allow a bare push on a matching upstream; matching and
+# nothing refuse it.
+echo "== push-guard.sh: push.default for a bare push"
+for v in simple current upstream; do
+  R="$PUSH_TMP/pd-$v"
+  tracked "$R" task/a task/a
+  pgit -C "$R" config push.default "$v"
+  for c in 'git push' 'git push -u origin'; do
+    expect ALLOW "push.default=$v: $c" "$PUSH_GUARD" "$(push_at "$R" "$c")"
+  done
+done
+for v in matching nothing; do
+  R="$PUSH_TMP/pd-$v"
+  tracked "$R" task/a task/a
+  pgit -C "$R" config push.default "$v"
+  expect_reason "push.default=$v: bare push refused" "$PUSH_GUARD" "$(push_at "$R" 'git push')" "push.default"
+done
+
+# NEW: remote and push-destination config that a bare push would read.
+echo "== push-guard.sh: remote and pushRemote config for a bare push"
+R="$PUSH_TMP/remote-push"
+tracked "$R" task/a task/a
+pgit -C "$R" config remote.origin.push 'refs/heads/task/a:refs/heads/task/a'
+expect_reason "remote.origin.push is set: bare push refused" "$PUSH_GUARD" "$(push_at "$R" 'git push')" "remote.origin.push"
+R="$PUSH_TMP/pushremote-other"
+tracked "$R" task/a task/a
+pgit -C "$R" config "branch.task/a.pushRemote" upstream
+expect_reason "branch.<cur>.pushRemote is not origin: bare push refused" "$PUSH_GUARD" "$(push_at "$R" 'git push')" "pushRemote"
+R="$PUSH_TMP/pushremote-origin"
+tracked "$R" task/a task/a
+pgit -C "$R" config "branch.task/a.pushRemote" origin
+expect ALLOW "branch.<cur>.pushRemote is origin: bare push allowed" "$PUSH_GUARD" "$(push_at "$R" 'git push')"
+R="$PUSH_TMP/pushdefault-other"
+tracked "$R" task/a task/a
+pgit -C "$R" config remote.pushDefault upstream
+expect_reason "remote.pushDefault is not origin: bare push refused" "$PUSH_GUARD" "$(push_at "$R" 'git push')" "remote.pushDefault"
+
+# NEW: remote.origin.mirror. With it true a bare push sends every ref, protected branches included (git itself
+# refuses a mirror remote combined with a refspec, so the explicit and HEAD forms are not affected). Only a false
+# spelling or no setting lets a bare push through.
+echo "== push-guard.sh: remote.origin.mirror for a bare push"
+for v in true yes on 1 TRUE Yes banana; do
+  R="$PUSH_TMP/mirror-$v"
+  tracked "$R" task/a task/a
+  pgit -C "$R" config remote.origin.mirror "$v"
+  expect_reason "remote.origin.mirror=$v: bare push refused" "$PUSH_GUARD" "$(push_at "$R" 'git push')" "remote.origin.mirror"
+  expect_reason "remote.origin.mirror=$v: git push -u origin refused" "$PUSH_GUARD" "$(push_at "$R" 'git push -u origin')" "remote.origin.mirror"
+done
+R="$PUSH_TMP/mirror-novalue"
+tracked "$R" task/a task/a
+printf '[remote "origin"]\n\tmirror\n' >> "$R/.git/config"
+expect_reason "remote.origin.mirror with no value (true to git): bare push refused" "$PUSH_GUARD" "$(push_at "$R" 'git push')" "remote.origin.mirror"
+for v in false no off 0 FALSE; do
+  R="$PUSH_TMP/mirror-$v"
+  tracked "$R" task/a task/a
+  pgit -C "$R" config remote.origin.mirror "$v"
+  expect ALLOW "remote.origin.mirror=$v: bare push allowed" "$PUSH_GUARD" "$(push_at "$R" 'git push')"
+done
+expect ALLOW "remote.origin.mirror=true: an explicit branch push is left to git, which refuses it itself" "$PUSH_GUARD" "$(push_at "$PUSH_TMP/mirror-true" 'git push origin task/a')"
+
+# NEW: push.followTags. True sends annotated tags with the branch, and tags stay with the operator, so every push
+# form is refused: bare, HEAD and explicit, with or without -u.
+echo "== push-guard.sh: push.followTags (refused for every form)"
+for v in true yes on 1 banana; do
+  R="$PUSH_TMP/followtags-$v"
+  tracked "$R" task/a task/a
+  pgit -C "$R" config push.followTags "$v"
+  for c in 'git push' 'git push -u' 'git push origin' 'git push origin HEAD' 'git push origin task/a' 'git push -u origin task/a' 'git push origin task/a:task/a'; do
+    expect_reason "push.followTags=$v: $c" "$PUSH_GUARD" "$(push_at "$R" "$c")" "push.followTags"
+  done
+done
+R="$PUSH_TMP/followtags-novalue"
+tracked "$R" task/a task/a
+printf '[push]\n\tfollowTags\n' >> "$R/.git/config"
+expect_reason "push.followTags with no value (true to git): bare push refused" "$PUSH_GUARD" "$(push_at "$R" 'git push')" "push.followTags"
+expect_reason "push.followTags with no value: explicit push refused" "$PUSH_GUARD" "$(push_at "$R" 'git push origin task/a')" "push.followTags"
+for v in false no off 0 FALSE; do
+  R="$PUSH_TMP/followtags-$v"
+  tracked "$R" task/a task/a
+  pgit -C "$R" config push.followTags "$v"
+  for c in 'git push' 'git push origin HEAD' 'git push origin task/a'; do
+    expect ALLOW "push.followTags=$v: $c" "$PUSH_GUARD" "$(push_at "$R" "$c")"
+  done
+done
+R="$PUSH_TMP/followtags-global"
+tracked "$R" task/a task/a
+printf '[push]\n\tfollowTags = true\n' > "$PUSH_HOME/.gitconfig"
+expect_reason "push.followTags=true in the global config (effective config): explicit push refused" "$PUSH_GUARD" "$(push_at "$R" 'git push origin task/a')" "push.followTags"
+rm -f "$PUSH_HOME/.gitconfig"
+
+# NEW: detached HEAD has no branch to push, so HEAD and bare pushes are refused.
+echo "== push-guard.sh: detached HEAD"
+R="$PUSH_TMP/detached"
+tracked "$R" task/a task/a
+pgit -C "$R" checkout -q --detach
+expect_reason "detached HEAD: bare push refused" "$PUSH_GUARD" "$(push_at "$R" 'git push')" "not on a branch"
+expect_reason "detached HEAD: git push origin HEAD refused" "$PUSH_GUARD" "$(push_at "$R" 'git push origin HEAD')" "not on a branch"
+
+# NEW: a tag, or a ref directly under refs/, with the branch's name. git would choose the tag, so the push is refused.
+echo "== push-guard.sh: tag and ref sources (refused)"
+R="$PUSH_TMP/tagged"
+tracked "$R" task/a task/a
+pgit -C "$R" tag task/a
+pgit -C "$R" update-ref refs/task/shadow HEAD
+expect_reason "source is a tag of the same name" "$PUSH_GUARD" "$(push_at "$R" 'git push origin task/a')" "tag"
+expect DENY "source is a tag of the same name, spelled task/a:task/a" "$PUSH_GUARD" "$(push_at "$R" 'git push origin task/a:task/a')"
+expect DENY "source is a ref under refs/ with the branch's name (refs/task/shadow)" "$PUSH_GUARD" "$(push_at "$R" 'git push origin task/shadow')"
+
+# NEW: the checks read a repository. A working directory with none is refused, not passed. GIT_CEILING_DIRECTORIES
+# stops git from finding an enclosing repository above the throwaway folder.
+echo "== push-guard.sh: no repository at the working directory (refused)"
+export GIT_CEILING_DIRECTORIES="$PUSH_TMP"
+R="$PUSH_TMP/plain"
+mkdir -p "$R"
+expect_reason "no repository: explicit push refused" "$PUSH_GUARD" "$(push_at "$R" 'git push origin task/a')" "could not read a git repository"
+expect_reason "no repository: bare push refused" "$PUSH_GUARD" "$(push_at "$R" 'git push')" "could not read a git repository"
+
+# NEW: refspec shapes that are not a plain branch push. Each is refused; the reason is pinned where it isolates a rule.
+echo "== push-guard.sh: refspec shapes (refused)"
+for c in 'git push origin task/a:task/b' 'git push origin :task/a' 'git push origin task/a:' \
+  'git push origin HEAD:HEAD' 'git push origin HEAD:task/a' 'git push origin -x' \
+  'git push origin copilot/x:feature/y' 'git push origin refs/copilot/x' 'git push origin heads/feature/y' \
+  'git push origin task//a' 'git push origin task/a/'
+do
+  expect DENY "$c" "$PUSH_GUARD" "$(push_at "$R_TASK" "$c")"
+done
+expect_reason "destination is another branch" "$PUSH_GUARD" "$(push_at "$R_TASK" 'git push origin task/a:task/b')" "destination must equal"
+expect_reason "source is refs/ prefixed" "$PUSH_GUARD" "$(push_at "$R_TASK" 'git push origin refs/copilot/x')" "refs/ or heads/"
+expect_reason "source is heads/ prefixed (a branch name, read as refs/heads/)" "$PUSH_GUARD" "$(push_at "$R_TASK" 'git push origin heads/feature/y')" "refs/ or heads/"
+expect_reason "source is heads/main (a protected spelling)" "$PUSH_GUARD" "$(push_at "$R_TASK" 'git push origin heads/main')" "protected branch"
+expect_reason "source starts with -" "$PUSH_GUARD" "$(push_at "$R_TASK" 'git push origin -x')" "may not start with -"
+expect_reason "name holds //" "$PUSH_GUARD" "$(push_at "$R_TASK" 'git push origin task//a')" "or hold //"
+
+# NEW (2026-12-11): git -C <absolute directory> push, for a project opened with --add-dir. The rest of the command
+# is judged as without -C, and every git read runs in <dir>. The hook's working directory is deliberately a
+# different repository from <dir> in these cases: a guard that read the wrong one would flip the verdict. R_MAIN
+# (cwd of most cases) is on main; R_TASK is on task/a tracking origin task/a; on-main is on main, tracking origin main.
+echo "== push-guard.sh: git -C <absolute directory> push (allowed forms)"
+R_ONMAIN="$PUSH_TMP/on-main"
+for c in "git -C $R_TASK push origin task/x" "git -C $R_TASK push -u origin task/x" \
+  "git -C $R_TASK push --set-upstream origin task/x" "git -C $R_TASK push origin task/x:task/x" \
+  "git -C $R_TASK push origin HEAD" "git -C $R_TASK push" "git -C $R_TASK push -u origin" "git -C $R_TASK/ push origin task/x"
+do
+  expect ALLOW "cwd on main, -C a task repo: $c" "$PUSH_GUARD" "$(push_at "$R_MAIN" "$c")"
+done
+expect ALLOW "cwd is not a repository at all, -C a task repo: bare push" "$PUSH_GUARD" "$(push_at "$PUSH_TMP/plain" "git -C $R_TASK push")"
+mkdir -p "$R_TASK/sub"
+expect ALLOW "-C a subdirectory of the work tree" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $R_TASK/sub push origin task/x")"
+
+echo "== push-guard.sh: git -C <absolute directory> push on a protected branch or name (refused)"
+# The hook's cwd is the task repo (a plain push there is allowed), <dir> is on main: the verdict follows <dir>.
+for c in "git -C $R_ONMAIN push" "git -C $R_ONMAIN push origin HEAD" "git -C $R_ONMAIN push -u origin" "git -C $R_ONMAIN push origin"; do
+  expect_reason "cwd on a task branch, -C on main: $c" "$PUSH_GUARD" "$(push_at "$R_TASK" "$c")" "protected branch main"
+done
+expect ALLOW "control: the same cwd, plain git push, is allowed" "$PUSH_GUARD" "$(push_at "$R_TASK" 'git push')"
+for n in main master staging development develop; do
+  up="$(printf '%s' "$n" | tr a-z A-Z)"
+  for v in "$n" "$up"; do
+    for c in "git -C $R_TASK push origin $v" "git -C $R_TASK push -u origin $v" "git -C $R_TASK push origin task/a:$v" \
+      "git -C $R_TASK push origin HEAD:$v" "git -C $R_TASK push origin refs/heads/$v" "git -C $R_TASK push origin +x:$v"
+    do
+      expect DENY "$c" "$PUSH_GUARD" "$(push_at "$R_TASK" "$c")"
+    done
+  done
+done
+for n in master staging development develop; do
+  expect_reason "cwd on a task branch, -C on $n: bare push" "$PUSH_GUARD" "$(push_at "$R_TASK" "git -C $PUSH_TMP/on-$n push")" "protected branch $n"
+done
+expect_reason "-C: push.followTags is read in <dir>, not in the cwd" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $PUSH_TMP/followtags-true push origin task/a")" "push.followTags"
+expect_reason "-C: push.default is read in <dir>" "$PUSH_GUARD" "$(push_at "$R_TASK" "git -C $PUSH_TMP/pd-matching push")" "push.default"
+expect_reason "-C: a tag with the branch's name is looked up in <dir>" "$PUSH_GUARD" "$(push_at "$R_TASK" "git -C $PUSH_TMP/tagged push origin task/a")" "tag"
+expect_reason "-C: the upstream is read in <dir>" "$PUSH_GUARD" "$(push_at "$R_TASK" "git -C $R_MISMATCH push")" "not the branch of the same name"
+
+echo "== push-guard.sh: git -C <absolute directory> push, other refused forms"
+for c in "git -C $R_TASK push --force origin task/x" "git -C $R_TASK push -f origin task/x" "git -C $R_TASK push origin task/x --force" \
+  "git -C $R_TASK push --force-with-lease origin task/x" "git -C $R_TASK push origin +task/x" \
+  "git -C $R_TASK push origin --delete task/x" "git -C $R_TASK push origin :task/x" \
+  "git -C $R_TASK push --tags origin" "git -C $R_TASK push --mirror origin" "git -C $R_TASK push --all origin" \
+  "git -C $R_TASK push upstream task/x" "git -C $R_TASK push origin task/x task/y"
+do
+  expect DENY "$c" "$PUSH_GUARD" "$(push_at "$R_TASK" "$c")"
+done
+expect_reason "-C: force" "$PUSH_GUARD" "$(push_at "$R_TASK" "git -C $R_TASK push --force origin task/x")" "force"
+expect_reason "-C: tags" "$PUSH_GUARD" "$(push_at "$R_TASK" "git -C $R_TASK push --tags origin")" "force, mirror, all, tags"
+expect_reason "-C: delete" "$PUSH_GUARD" "$(push_at "$R_TASK" "git -C $R_TASK push origin --delete task/x")" "delete"
+expect_reason "-C: remote other than origin" "$PUSH_GUARD" "$(push_at "$R_TASK" "git -C $R_TASK push upstream task/x")" "remote must be origin"
+
+echo "== push-guard.sh: git -C directory rules and other git options (refused, reason pinned)"
+ln -s "$R_TASK" "$PUSH_TMP/lnk"
+mkdir -p "$PUSH_TMP/notrepo"
+expect_reason "-C relative directory" "$PUSH_GUARD" "$(push_at "$R_MAIN" 'git -C task push origin task/x')" "absolute"
+expect_reason "-C ./relative directory" "$PUSH_GUARD" "$(push_at "$R_MAIN" 'git -C ./task push origin task/x')" "absolute"
+expect_reason "-C directory with .." "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $R_TASK/../task push origin task/x")" ".. segment"
+expect_reason "-C directory ending in .." "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $R_TASK/.. push origin task/x")" ".. segment"
+expect_reason "-C directory with //" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $PUSH_TMP//task push origin task/x")" "//"
+expect_reason "-C path that is not a directory" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $R_TASK/.git/HEAD push origin task/x")" "does not exist or is not a directory"
+expect_reason "-C path that does not exist" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $PUSH_TMP/nowhere push origin task/x")" "does not exist"
+expect_reason "-C directory that is a symlink" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $PUSH_TMP/lnk push origin task/x")" "symlink"
+expect_reason "-C directory below a symlink" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $PUSH_TMP/lnk/sub push origin task/x")" "symlink"
+expect_reason "-C directory that is not a repository" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $PUSH_TMP/notrepo push origin task/x")" "not inside a git work tree"
+expect_reason "-C the .git directory (no work tree)" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $R_TASK/.git push origin task/x")" "not inside a git work tree"
+expect_reason "-C twice" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $R_TASK -C $R_TASK push origin task/x")" "only once"
+expect_reason "-C then -c" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $R_TASK -c x push origin task/x")" "only once"
+expect_reason "-c then -C" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -c x -C $R_TASK push origin task/x")" "git -c is not allowed"
+expect_reason "-C then --git-dir" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $R_TASK --git-dir x push origin task/x")" "no word between the directory and push"
+expect_reason "-C then --work-tree" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $R_TASK --work-tree x push origin task/x")" "no word between the directory and push"
+expect_reason "-C then --namespace" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $R_TASK --namespace x push origin task/x")" "no word between the directory and push"
+expect_reason "--git-dir before -C" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git --git-dir x -C $R_TASK push origin task/x")" "no word between git and push"
+expect_reason "-C then --no-pager" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $R_TASK --no-pager push origin task/x")" "no word between the directory and push"
+expect_reason "-C directory with a quote" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C '$R_TASK' push origin task/x")" "quote"
+expect_reason "-C directory with a variable" "$PUSH_GUARD" "$(push_at "$R_MAIN" 'git -C $D push origin task/x')" "expansion"
+expect_reason "cd <dir> && git push" "$PUSH_GUARD" "$(push_at "$R_MAIN" "cd $R_TASK && git push origin task/x")" "compound"
+expect_reason "-C then a second command" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $R_TASK push origin task/x; ls")" "compound"
+expect DENY "-C: a push to a protected name from a subagent" "$PUSH_GUARD" "$(bash_sub "git -C $R_TASK push origin main")"
+expect ALLOW "-C: a task push from a subagent" "$PUSH_GUARD" "$(bash_sub "git -C $R_TASK push origin task/x")"
+
+# NEW (2026-12-11, step 6.1): git -C <dir> with a subcommand other than push is out of the hook's scope, even when
+# the word push follows. These are the step 6 review's examples. The hook passes them unjudged, by design: push is
+# not the subcommand, and bringing every git command that mentions push into scope would refuse git stash push and
+# commit messages. They are safe only because no settings.json allow rule matches them; the settings.json section
+# after the push-guard cases pins that half. A change that makes either half false must change both.
+echo "== push-guard.sh: git -C <dir> <other subcommand> ... push (out of scope, passed unjudged; see settings.json section)"
+for c in "git -C $R_TASK -c core.fsmonitor=/path/to/script status push origin" \
+  "git -C $R_TASK -c alias.zz=!./p zz push origin" "git -C $R_TASK clean -fdx . push origin" \
+  "git -C $R_TASK -c core.fsmonitor=/path/to/script stash push" "git -C $R_TASK status push origin task/x" \
+  "git -C $R_TASK stash push"
+do
+  expect ALLOW "unjudged by the hook, so never pre-allowed: $c" "$PUSH_GUARD" "$(push_at "$R_MAIN" "$c")"
+done
+# NEW (2026-12-11, step 6.3): the same class with a git global option other than -C (step 6.2 review, W2). A rule
+# such as Bash(git --no-pager:*) or Bash(git -c:*) has no mid-* and would still pre-approve these.
+for c in "git --no-pager -c alias.zz=!./p zz push origin" "git -c alias.zz=!./p zz push origin" \
+  "git --no-pager status push origin"
+do
+  expect ALLOW "unjudged by the hook, so never pre-allowed: $c" "$PUSH_GUARD" "$(push_at "$R_MAIN" "$c")"
+done
+rm -f "$PUSH_TMP/lnk"
+
+unset GIT_CEILING_DIRECTORIES
+unset GIT_CONFIG_NOSYSTEM
+unset RUN_HOME
+cd "$PUSH_ORIG" || exit 1
+rm -rf "$PUSH_TMP"
+
+# ---------------------------------------------------------------------------------------
+# settings.json allow rules against push-guard's scope (2026-12-11, step 6.1). The hook judges a command only when
+# push is git's subcommand; any other git command passes it unjudged (pinned above). So an allow rule may match a
+# git command the hook leaves unjudged only when the rule names a fixed subcommand directly after git, such as
+# Bash(git log:*); a rule that can reach any subcommand must never be there. In a Claude Code rule, * matches any
+# text, spaces included, so a * before the end of a rule (Bash(git -C * push origin:*)) matches commands with any
+# subcommand. The step 6 review found exactly that; the step 6.2 review added a bare Bash entry and a rule on a git
+# global option (Bash(git --no-pager:*)), which reach any subcommand with no mid-*. The push-guard.sh header states
+# the rule for every settings scope. These cases read the real settings.json and, when it exists,
+# settings.local.json (SETTINGS_JSON=<path> and SETTINGS_LOCAL_JSON=<path> point them at copies, for mutation
+# testing; user and managed settings live outside the repository and are not read) and check:
+#   1. No Bash allow rule holds a * other than one trailing :* or space-*.
+#   2. No allow entry is a bare Bash or a Bash entry not written Bash(<words>).
+#   3. No Bash allow rule begins Bash(git - (a git global option before the subcommand).
+#   4. Under the prefix reading that (1) to (3) make complete, no allow rule matches the reviews' examples, and the
+#      plain pushes the hook judges are still matched (controls).
+# The matcher is a model of Claude Code's documented rule matching, not Claude Code itself: it does not strip the
+# wrappers (timeout, nice and the rest) or the safe environment assignments Claude Code strips first, and it counts
+# a rule with a * before its end, and a bare or malformed Bash entry, as matching every command, which is the safe
+# direction for these checks.
+SETTINGS="${SETTINGS_JSON:-$HOOKS/../settings.json}"
+SETTINGS_LOCAL="${SETTINGS_LOCAL_JSON:-$HOOKS/../settings.local.json}"
+
+# rule_bad_shape <rule>: 0 when <rule> is a Bash entry that is not Bash(<words>): a bare Bash, Bash followed by
+# anything but a parenthesised list, or Bash(...) whose words before an optional trailing :* or space-* are empty.
+# Other tool names that start with the letters Bash, such as BashOutput, are not Bash entries and are not flagged.
+rule_bad_shape() {
+  case "$1" in
+    Bash) return 0 ;;
+    "Bash("*")") rb="${1#Bash(}"; rb="${rb%)}" ;;
+    "Bash("* | "Bash "* | Bash:* | "Bash	"*) return 0 ;;
+    *) return 1 ;;
+  esac
+  case "$rb" in
+    *:\*) rb="${rb%:\*}" ;;
+    *" *") rb="${rb% \*}" ;;
+  esac
+  case "$rb" in
+    *[!" 	"]*) return 1 ;;
+  esac
+  return 0
+}
+
+# rule_git_option <rule>: 0 when <rule> is a Bash(...) rule that begins with git (or a path ending /git) and then a
+# word starting with -, a git global option before the subcommand. Such a rule reaches any subcommand.
+rule_git_option() {
+  case "$1" in
+    "Bash(git -"* | "Bash("*"/git -"*) return 0 ;;
+  esac
+  return 1
+}
+
+# rule_mid_star <rule>: 0 when <rule> is a Bash(...) rule holding a * anywhere but one trailing :* or space-*.
+rule_mid_star() {
+  case "$1" in
+    "Bash("*")") rb="${1#Bash(}"; rb="${rb%)}" ;;
+    *) return 1 ;;
+  esac
+  case "$rb" in
+    *:\*) rb="${rb%:\*}" ;;
+    *" *") rb="${rb% \*}" ;;
+  esac
+  case "$rb" in
+    *\**) return 0 ;;
+  esac
+  return 1
+}
+
+# rule_matches <rule> <command>: 0 when the Bash(...) <rule> matches <command> under the prefix model. A trailing :*
+# or space-* matches the words before it alone or followed by a space and anything; no * means an exact match; any
+# other * counts as matching (see above). A bare or malformed Bash entry (rule_bad_shape) counts as matching every
+# command. Any other rule that is not Bash(...) never matches.
+rule_matches() {
+  rule_bad_shape "$1" && return 0
+  case "$1" in
+    "Bash("*")") rb="${1#Bash(}"; rb="${rb%)}" ;;
+    *) return 1 ;;
+  esac
+  case "$rb" in
+    *:\*) rp="${rb%:\*}" ;;
+    *" *") rp="${rb% \*}" ;;
+    *) rp="" ;;
+  esac
+  if [ -n "$rp" ]; then
+    case "$rp" in
+      *\**) return 0 ;;
+    esac
+    case "$2" in
+      "$rp" | "$rp "*) return 0 ;;
+    esac
+    return 1
+  fi
+  case "$rb" in
+    *\**) return 0 ;;
+  esac
+  [ "$2" = "$rb" ]
+}
+
+# settings_allow_hit <command>: 0 when any rule in ALLOW_RULES matches <command>; HIT names the first that does.
+settings_allow_hit() {
+  HIT=""
+  while IFS= read -r sr; do
+    if rule_matches "$sr" "$1"; then
+      HIT="$sr"
+      return 0
+    fi
+  done <<SETTINGSALLOW
+$ALLOW_RULES
+SETTINGSALLOW
+  return 1
+}
+
+# check <label> <status>: a PASS when <status> is 0, a FAIL otherwise. For cases with no hook to run.
+check() {
+  if [ "$2" -eq 0 ]; then
+    PASS=$((PASS + 1))
+    printf 'ok    %s\n' "$1"
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL  %s\n' "$1"
+  fi
+}
+
+# scan_rules <predicate>: run <predicate> (rule_mid_star, rule_bad_shape or rule_git_option) on every rule in
+# ALLOW_RULES. Returns 0 when none is flagged; FOUND lists the flagged rules, each in brackets.
+scan_rules() {
+  FOUND=""
+  while IFS= read -r sr; do
+    [ -n "$sr" ] || continue
+    "$1" "$sr" && FOUND="$FOUND [$sr]"
+  done <<SETTINGSALLOW
+$ALLOW_RULES
+SETTINGSALLOW
+  [ -z "$FOUND" ]
+}
+
+# read_local_allow <file>: print the allow rules of the settings.local.json at <file>. Prints nothing and returns 0
+# when the file is absent; returns 1 when it exists but jq cannot read it, so a malformed file is a FAIL, not a skip.
+read_local_allow() {
+  [ -e "$1" ] || return 0
+  jq -r '(.permissions.allow // [])[]' "$1" 2>/dev/null
+}
+
+echo "== settings.json: the allow list is readable"
+ALLOW_RULES="$(jq -r '.permissions.allow[]' "$SETTINGS" 2>/dev/null)"
+[ -n "$ALLOW_RULES" ]
+check "settings.json allow list read from $SETTINGS" $?
+if [ -e "$SETTINGS_LOCAL" ]; then
+  LOCAL_RULES="$(read_local_allow "$SETTINGS_LOCAL")"
+  check "settings.local.json allow list read from $SETTINGS_LOCAL" $?
+  [ -n "$LOCAL_RULES" ] && ALLOW_RULES="$ALLOW_RULES
+$LOCAL_RULES"
+fi
+
+echo "== settings.json: the rule checks themselves (controls)"
+for r in 'Bash(git -C * push origin:*)' 'Bash(git -C * push -u origin:*)' 'Bash(git -C * push)' 'Bash(git -C * push -u)' \
+  'Bash(git * main)' 'Bash(* --version)' 'Bash(git log * main:*)'
+do
+  rule_mid_star "$r"
+  check "flags a * before the end: $r" $?
+done
+for r in 'Bash(git push origin:*)' 'Bash(git push)' 'Bash(ls *)' 'Bash(pwd)' 'mcp__playwright__*' 'Read'; do
+  ! rule_mid_star "$r"
+  check "does not flag: $r" $?
+done
+rule_matches 'Bash(git push origin:*)' 'git push origin task/x'
+check "prefix rule matches its own form" $?
+! rule_matches 'Bash(git push origin:*)' 'git push originx task/x'
+check "prefix rule needs the space after its words" $?
+! rule_matches 'Bash(git push)' 'git push origin task/x'
+check "exact rule matches only itself" $?
+rule_matches 'Bash(git -C * push origin:*)' "git -C /proj clean -fdx . push origin"
+check "a * before the end counts as matching (the step 6 rule against its own example)" $?
+for r in 'Bash' 'Bash()' 'Bash(:*)' 'Bash( *)' 'Bash(git push' 'Bash git push' 'Bash:*'; do
+  rule_bad_shape "$r"
+  check "flags a bare or malformed Bash entry: $r" $?
+done
+for r in 'Bash(git push origin:*)' 'Bash(git push)' 'Bash(pwd)' 'BashOutput' 'Read' 'mcp__playwright__*'; do
+  ! rule_bad_shape "$r"
+  check "not a bad Bash shape: $r" $?
+done
+for r in 'Bash(git --no-pager:*)' 'Bash(git -c:*)' 'Bash(git -C /proj push origin:*)' 'Bash(git -P log:*)' \
+  'Bash(/usr/bin/git -C /proj push:*)'
+do
+  rule_git_option "$r"
+  check "flags a rule beginning with a git global option: $r" $?
+done
+for r in 'Bash(git push origin:*)' 'Bash(git log:*)' 'Bash(git push -u)' 'Bash(gitk --all)' 'Read'; do
+  ! rule_git_option "$r"
+  check "not a git global option rule: $r" $?
+done
+rule_matches 'Bash' 'git --no-pager -c alias.zz=!./p zz push origin'
+check "a bare Bash entry counts as matching every command" $?
+rule_matches 'Bash(git --no-pager:*)' 'git --no-pager -c alias.zz=!./p zz push origin'
+check "Bash(git --no-pager:*) matches the non -C example (why rule 3 exists)" $?
+
+echo "== settings.json: no Bash allow rule holds a * before its end"
+scan_rules rule_mid_star
+check "no allow rule with a * before its end${FOUND:+; found:$FOUND}" $?
+
+echo "== settings.json: no bare or malformed Bash allow entry"
+scan_rules rule_bad_shape
+check "no bare or malformed Bash allow entry${FOUND:+; found:$FOUND}" $?
+
+echo "== settings.json: no Bash allow rule begins with a git global option"
+scan_rules rule_git_option
+check "no allow rule beginning Bash(git -${FOUND:+; found:$FOUND}" $?
+
+echo "== settings.json: no allow rule matches a git command the push guard leaves unjudged"
+for c in "git -C /proj -c core.fsmonitor=/path/to/script status push origin" \
+  "git -C /proj -c alias.zz=!./p zz push origin" "git -C /proj clean -fdx . push origin" \
+  "git -C /proj -c core.fsmonitor=/path/to/script stash push" "git -C /proj status push origin task/x" \
+  "git -C /proj push origin task/x" "git -C /proj push" "git -C /proj push -u origin task/x" \
+  "git --no-pager -c alias.zz=!./p zz push origin" "git -c alias.zz=!./p zz push origin" \
+  "git --no-pager status push origin"
+do
+  ! settings_allow_hit "$c"
+  check "not pre-allowed: $c${HIT:+ (matched by $HIT)}" $?
+done
+
+echo "== settings.json: the plain pushes the hook judges are still pre-allowed (controls)"
+for c in 'git push origin task/x' 'git push -u origin task/x' 'git push' 'git push -u'; do
+  settings_allow_hit "$c"
+  check "pre-allowed: $c" $?
+done
+
+echo "== settings.json: a mid-rule * in the allow list is caught (mutation control)"
+SAVED_ALLOW_RULES="$ALLOW_RULES"
+ALLOW_RULES="$ALLOW_RULES
+Bash(git -C * push origin:*)"
+settings_allow_hit "git -C /proj -c alias.zz=!./p zz push origin"
+check "with Bash(git -C * push origin:*) added, the review example is matched" $?
+! scan_rules rule_mid_star
+check "with Bash(git -C * push origin:*) added, the mid-* scan flags it" $?
+ALLOW_RULES="$SAVED_ALLOW_RULES"
+
+echo "== settings.json: a bare Bash and a git global option rule are caught (mutation controls)"
+ALLOW_RULES="$SAVED_ALLOW_RULES
+Bash"
+! scan_rules rule_bad_shape
+check "with a bare Bash added, the shape scan flags it" $?
+settings_allow_hit "git --no-pager -c alias.zz=!./p zz push origin"
+check "with a bare Bash added, the non -C example is matched" $?
+ALLOW_RULES="$SAVED_ALLOW_RULES
+Bash(git --no-pager:*)"
+! scan_rules rule_git_option
+check "with Bash(git --no-pager:*) added, the git option scan flags it" $?
+settings_allow_hit "git --no-pager -c alias.zz=!./p zz push origin"
+check "with Bash(git --no-pager:*) added, the non -C example is matched" $?
+ALLOW_RULES="$SAVED_ALLOW_RULES"
+
+echo "== settings.local.json: its allow rules are read and checked (mutation controls)"
+LOCAL_TMP="$(mktemp -d)"
+read_local_allow "$LOCAL_TMP/absent.json" >/dev/null
+check "an absent settings.local.json is skipped without failing" $?
+printf '%s\n' '{"permissions":{"allow":["Bash(git -C * push origin:*)","Bash(git -c:*)"]}}' >"$LOCAL_TMP/settings.local.json"
+ALLOW_RULES="$SAVED_ALLOW_RULES
+$(read_local_allow "$LOCAL_TMP/settings.local.json")"
+! scan_rules rule_mid_star
+check "a mid-* rule in settings.local.json is flagged" $?
+! scan_rules rule_git_option
+check "a git global option rule in settings.local.json is flagged" $?
+settings_allow_hit "git -C /proj clean -fdx . push origin"
+check "a settings.local.json rule matches the review example" $?
+printf '%s\n' '{"permissions":' >"$LOCAL_TMP/settings.local.json"
+! read_local_allow "$LOCAL_TMP/settings.local.json" >/dev/null
+check "an unreadable settings.local.json is a failure, not a skip" $?
+ALLOW_RULES="$SAVED_ALLOW_RULES"
+rm -rf "$LOCAL_TMP"
+
+# ---------------------------------------------------------------------------------------
+# gh-guard.sh. Every gh call is judged at the caller's tier: write for junior-developer, senior-developer and
+# doc-writer, read for every other caller. The rules are in lib/gh-rules.awk, so these cases test the shared lib
+# through the hook. Cases that need a different lib or PATH set RUN_GH_LIB or RUN_PATH and reset them after.
+gh_as()      { jq -n -c --arg c "$2" --arg a "$1" '{hook_event_name:"PreToolUse", tool_name:"Bash", agent_id:"a1", agent_type:$a, tool_input:{command:$c}}'; }
+gh_main_as() { jq -n -c --arg c "$2" --arg a "$1" '{hook_event_name:"PreToolUse", tool_name:"Bash", agent_type:$a, tool_input:{command:$c}}'; }
+gh_untyped() { jq -n -c --arg c "$1" '{hook_event_name:"PreToolUse", tool_name:"Bash", agent_id:"a1", tool_input:{command:$c}}'; }
+NL='
+'
+
+echo "== gh-guard.sh: gh version, gh --version and the intake forms (allowed for every tier)"
+while IFS= read -r c; do
+  expect ALLOW "junior-developer: $c"       "$GHGUARD" "$(gh_as junior-developer "$c")"
+  expect ALLOW "code-reviewer: $c"          "$GHGUARD" "$(gh_as code-reviewer "$c")"
+  expect ALLOW "doc-writer: $c"             "$GHGUARD" "$(gh_as doc-writer "$c")"
+  expect ALLOW "orchestrator, no agent: $c" "$GHGUARD" "$(bash_main "$c")"
+done <<'VERSION'
+gh version
+gh --version
+VERSION
+while IFS= read -r c; do
+  expect ALLOW "junior-developer: $c"      "$GHGUARD" "$(gh_as junior-developer "$c")"
+  expect ALLOW "code-reviewer: $c"         "$GHGUARD" "$(gh_as code-reviewer "$c")"
+  expect ALLOW "orchestrator, no agent: $c" "$GHGUARD" "$(bash_main "$c")"
+done <<'INTAKE'
+gh api 'repos/OWNER/REPO/issues?state=open&per_page=100' --paginate --jq '.[] | {number: .number, title: .title, user: .user.login, author_association: .author_association, is_pull_request: (.pull_request != null), labels: [.labels[].name], milestone: .milestone.title, html_url: .html_url} | tojson'
+gh api 'repos/OWNER/REPO/milestones?state=open&per_page=100' --paginate --jq '.[] | {number: .number, title: .title, due_on: .due_on, open_issues: .open_issues, html_url: .html_url} | tojson'
+gh api repos/o/r/pulls -q '.[].number'
+INTAKE
+while IFS= read -r c; do
+  expect DENY "junior-developer: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+  expect DENY "code-reviewer: $c"    "$GHGUARD" "$(gh_as code-reviewer "$c")"
+done <<'VERSIONDENY'
+gh version x
+gh --version x
+gh api repos/o/r/issues --jq '.[]' -X POST
+gh api repos/o/r/issues --jq '.[]' -f a=b
+gh api repos/o/r/issues --jq '.[]' --input x
+VERSIONDENY
+expect_reason "junior-developer: jq env is refused in the write tier too" "$GHGUARD" "$(gh_as junior-developer 'gh api repos/o/r --jq env')" "names the environment, a file or a module"
+expect_reason "code-reviewer: jq input is refused"                       "$GHGUARD" "$(gh_as code-reviewer "gh api repos/o/r --jq 'input'")" "names the environment, a file or a module"
+
+echo "== gh-guard.sh: --jq, -q, --template, -T and -t on every tier (the non-api forms too)"
+expect_reason "junior-developer: pr list --jq env"              "$GHGUARD" "$(gh_as junior-developer 'gh pr list --json number --jq env')" "names the environment, a file or a module"
+expect_reason "code-reviewer: issue view -q \$ENV.GH_TOKEN"     "$GHGUARD" "$(gh_as code-reviewer "gh issue view 1 --json body -q '\$ENV.GH_TOKEN'")" "names the environment, a file or a module"
+expect_reason "junior-developer: search issues --jq input"      "$GHGUARD" "$(gh_as junior-developer 'gh search issues x --json url --jq input')" "names the environment, a file or a module"
+expect_reason "doc-writer: pr list --jq=env"                    "$GHGUARD" "$(gh_as doc-writer 'gh pr list --json number --jq=env')" "names the environment, a file or a module"
+expect_reason "junior-developer: pr list -qenv"                 "$GHGUARD" "$(gh_as junior-developer 'gh pr list --json number -qenv')" "names the environment, a file or a module"
+expect_reason "orchestrator, no agent: pr list -q env"         "$GHGUARD" "$(bash_main 'gh pr list --json number -q env')" "names the environment, a file or a module"
+expect ALLOW  "junior-developer: pr list --jq harmless program" "$GHGUARD" "$(gh_as junior-developer "gh pr list --json number --jq '.[].number'")"
+expect ALLOW  "code-reviewer: issue view -q harmless program"   "$GHGUARD" "$(gh_as code-reviewer "gh issue view 1 --json number -q '.number'")"
+expect_reason "junior-developer: pr list --template"            "$GHGUARD" "$(gh_as junior-developer "gh pr list --json number --template '{{.}}'")" "--template formats output"
+expect_reason "junior-developer: issue create --template bug"   "$GHGUARD" "$(gh_as junior-developer 'gh issue create --title x --template bug')" "--template formats output"
+expect_reason "doc-writer: pr create -T notes.md"               "$GHGUARD" "$(gh_as doc-writer 'gh pr create --title x -T notes.md')" "-T is --template"
+expect_reason "junior-developer: pr create -T .env (a template file is read as body text)" "$GHGUARD" "$(gh_as junior-developer 'gh pr create --title x -T .env')" "-T is --template"
+expect_reason "junior-developer: pr list -t (a template on a read form)" "$GHGUARD" "$(gh_as junior-developer "gh pr list -t '{{.}}'")" "-t is --template on this form"
+expect_reason "code-reviewer: gh api -t"                       "$GHGUARD" "$(gh_as code-reviewer "gh api repos/o/r -t '{{.}}'")" "-t is --template on this form"
+expect ALLOW  "junior-developer: pr create -t is --title"       "$GHGUARD" "$(gh_as junior-developer 'gh pr create -t x --body y')"
+expect ALLOW  "junior-developer: issue create -t is --title"    "$GHGUARD" "$(gh_as junior-developer 'gh issue create -t x --body y')"
+expect ALLOW  "junior-developer: pr create -t \"title\" quoted"  "$GHGUARD" "$(gh_as junior-developer 'gh pr create -t "A title" --body y')"
+expect_reason "junior-developer: pr create -tx (attached title is refused, over-refusal)" "$GHGUARD" "$(gh_as junior-developer 'gh pr create -tx --body y')" "-t is --template on this form"
+expect_reason "junior-developer: pr create -bTEST (a T in a cluster, over-refusal)" "$GHGUARD" "$(gh_as junior-developer 'gh pr create --title x -bTEST')" "-T is --template"
+expect_reason "junior-developer: trace 1, pr list -Sq --jq env"  "$GHGUARD" "$(gh_as junior-developer 'gh pr list --json number -Sq --jq env')" "names the environment, a file or a module"
+expect_reason "junior-developer: trace 2, pr list --search -q --jq env" "$GHGUARD" "$(gh_as junior-developer 'gh pr list --json number --search -q --jq env')" "names the environment, a file or a module"
+expect_reason "junior-developer: issue list --search -q --jq env (-q used as a value)" "$GHGUARD" "$(gh_as junior-developer 'gh issue list --json number --search -q --jq env')" "names the environment, a file or a module"
+expect_reason "junior-developer: -sq --jq env"                  "$GHGUARD" "$(gh_as junior-developer 'gh pr list --json number -sq --jq env')" "names the environment, a file or a module"
+expect_reason "junior-developer: -lq --jq \$ENV.X"              "$GHGUARD" "$(gh_as junior-developer "gh pr list --json number -lq --jq '\$ENV.X'")" "names the environment, a file or a module"
+expect_reason "junior-developer: --label -q --jq input"         "$GHGUARD" "$(gh_as junior-developer 'gh issue list --json number --label -q --jq input')" "names the environment, a file or a module"
+expect_reason "junior-developer: -q -q env"                     "$GHGUARD" "$(gh_as junior-developer 'gh pr list --json number -q -q env')" "names the environment, a file or a module"
+expect_reason "junior-developer: pr create --title with env and a -q word" "$GHGUARD" "$(gh_as junior-developer 'gh pr create --title env -q x')" "names the environment, a file or a module"
+expect_reason "junior-developer: pr list --template (read form)" "$GHGUARD" "$(gh_as junior-developer "gh pr list --template '{{.}}'")" "--template formats output"
+expect ALLOW  "junior-developer: pr view -Rt (-R takes a repo value, template exemption)" "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1 -Rt')"
+expect DENY   "junior-developer: api -Xt (refused by the method check)" "$GHGUARD" "$(gh_as junior-developer 'gh api repos/o/r -Xt')"
+expect ALLOW  "junior-developer: pr edit -t is --title"       "$GHGUARD" "$(gh_as junior-developer 'gh pr edit 1 -t x')"
+expect ALLOW  "junior-developer: issue edit -t is --title"      "$GHGUARD" "$(gh_as junior-developer 'gh issue edit 1 -t x')"
+
+echo "== gh-guard.sh: write forms (ALLOW for the three developer roles, DENY for read-tier callers)"
+while IFS= read -r c; do
+  expect ALLOW "junior-developer: $c"    "$GHGUARD" "$(gh_as junior-developer "$c")"
+  expect ALLOW "senior-developer: $c"    "$GHGUARD" "$(gh_as senior-developer "$c")"
+  expect ALLOW "doc-writer: $c"          "$GHGUARD" "$(gh_as doc-writer "$c")"
+  expect DENY  "orchestrator, no agent: $c" "$GHGUARD" "$(bash_main "$c")"
+  expect DENY  "code-reviewer: $c"       "$GHGUARD" "$(gh_as code-reviewer "$c")"
+  expect DENY  "unknown agent type: $c"  "$GHGUARD" "$(gh_as some-other-agent "$c")"
+done <<'WF'
+gh pr create --title x --body y
+gh pr edit 1 --title x
+gh pr comment 1 --body x
+gh pr ready 1
+gh pr ready 1 --undo
+gh issue create --title x
+gh issue comment 1 --body x
+gh issue edit 1 --title x
+gh run rerun 123
+gh run rerun 123 --failed
+WF
+
+echo "== gh-guard.sh: tier by caller (who holds which tier)"
+expect ALLOW "main thread started with --agent junior-developer: write form" "$GHGUARD" "$(gh_main_as junior-developer 'gh pr create --title x')"
+expect ALLOW "main thread started with --agent doc-writer: write form"       "$GHGUARD" "$(gh_main_as doc-writer 'gh issue comment 1 --body x')"
+expect DENY  "main thread started with --agent code-reviewer: write form refused" "$GHGUARD" "$(gh_main_as code-reviewer 'gh pr create --title x')"
+expect DENY  "main thread started with --agent orchestrator: write form refused"  "$GHGUARD" "$(gh_main_as orchestrator 'gh pr create --title x')"
+expect DENY  "subagent with no agent_type: write form refused"              "$GHGUARD" "$(gh_untyped 'gh pr create --title x')"
+expect DENY  "qa-verifier: write form refused"                              "$GHGUARD" "$(gh_as qa-verifier 'gh pr create --title x')"
+expect ALLOW "subagent with no agent_type: read form"                        "$GHGUARD" "$(gh_untyped 'gh pr view 1')"
+expect ALLOW "orchestrator, no agent: read form"                             "$GHGUARD" "$(bash_main 'gh pr view 1')"
+expect ALLOW "code-reviewer: read form"                                      "$GHGUARD" "$(gh_as code-reviewer 'gh pr view 1')"
+expect ALLOW "junior-developer: read form"                                   "$GHGUARD" "$(gh_as junior-developer 'gh issue list')"
+
+echo "== gh-guard.sh: not on either list, refused in every tier"
+while IFS= read -r c; do
+  expect DENY "junior-developer: $c"  "$GHGUARD" "$(gh_as junior-developer "$c")"
+  expect DENY "doc-writer: $c"        "$GHGUARD" "$(gh_as doc-writer "$c")"
+  expect DENY "orchestrator: $c"      "$GHGUARD" "$(bash_main "$c")"
+done <<'NOTLIST'
+gh issue close 1
+gh pr close 1
+gh pr checkout 1
+gh pr review 1 --comment -b x
+gh pr reopen 1
+gh pr update-branch 1
+gh issue reopen 1
+gh issue transfer 1 o/r
+gh label create x
+gh issue delete 1
+gh run cancel 1
+gh run delete 1
+gh cache delete x
+gh gist create f
+gh codespace create
+NOTLIST
+
+echo "== gh-guard.sh: Never list (refused for the write tier, reason pinned where a rule names it)"
+expect_reason "write tier: pr merge"                 "$GHGUARD" "$(gh_as junior-developer 'gh pr merge 1')" "merging stays with the operator"
+expect_reason "write tier: pr merge --auto"          "$GHGUARD" "$(gh_as junior-developer 'gh pr merge 1 --auto')" "merging stays with the operator"
+expect_reason "write tier: pr review --approve"      "$GHGUARD" "$(gh_as doc-writer 'gh pr review 1 --approve')" "approving stays with the operator"
+expect_reason "write tier: repo delete"              "$GHGUARD" "$(gh_as junior-developer 'gh repo delete o/r')" "repository settings stay with the operator"
+expect_reason "write tier: ruleset"                  "$GHGUARD" "$(gh_as junior-developer 'gh ruleset list')" "rulesets and branch protection"
+expect_reason "write tier: auth token"               "$GHGUARD" "$(gh_as junior-developer 'gh auth token')" "credentials stay with the operator"
+expect_reason "write tier: release create"           "$GHGUARD" "$(gh_as junior-developer 'gh release create v1')" "releases stay with the operator"
+expect_reason "write tier: workflow run"             "$GHGUARD" "$(gh_as junior-developer 'gh workflow run ci')" "running or switching workflows"
+expect_reason "write tier: REST merge endpoint"      "$GHGUARD" "$(gh_as junior-developer 'gh api repos/o/r/pulls/1/merge -X PUT')" "merge endpoint"
+expect_reason "write tier: graphql mergeBranch"      "$GHGUARD" "$(gh_as doc-writer 'gh api graphql -f query=mergeBranch')" "names a merge mutation"
+while IFS= read -r c; do
+  expect DENY "write tier refuses: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+  expect DENY "doc-writer refuses: $c" "$GHGUARD" "$(gh_as doc-writer "$c")"
+done <<'NEVER'
+gh pr merge 1
+gh pr merge 1 --auto
+gh pr merge 1 --admin --squash
+gh pr review 1 --approve
+gh pr review 1 -a -b ok
+gh api repos/o/r/merges -X POST
+gh api repos/o/r/pulls/1/merge -X PUT
+gh api graphql -f query=mergePullRequest
+gh api graphql -f query=enablePullRequestAutoMerge
+gh repo delete o/r
+gh repo edit o/r --visibility public
+gh repo archive o/r
+gh repo rename x
+gh ruleset list
+gh secret set X
+gh variable set X -b v
+gh auth login
+gh auth token
+gh auth status -t
+gh alias set x y
+gh extension install x
+gh config set editor vim
+gh release create v1
+gh release delete v1
+gh release edit v1
+gh workflow run ci
+gh workflow enable ci
+gh workflow disable ci
+gh issue create -a copilot -t x
+gh pr create -a copilot
+gh issue edit 1 --add-assignee copilot
+gh pr -R o/r merge 1
+gh pr --repo=o/r merge 1
+gh -R o/r pr merge 1
+NEVER
+
+echo "== gh-guard.sh: W1, the Copilot assignment rule (short -a, -a value, -a=value, -avalue, comma lists, any case)"
+while IFS= read -r c; do
+  expect DENY "write tier refuses: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+done <<'W1DENY'
+gh issue create -a copilot -t x
+gh issue create -acopilot -t x
+gh issue create -a=copilot -t x
+gh pr create -a @copilot -t x
+gh pr create -a Copilot -t x
+gh pr create -a=@COPILOT -t x
+gh pr create -a alice,copilot -t x
+gh pr create -ta copilot
+gh pr create --assignee copilot
+gh pr create --assignee=copilot
+gh issue edit 1 --assignee=copilot
+gh issue edit 1 --add-assignees copilot
+gh pr edit 1 --add-assignees=@copilot
+gh pr edit 1 --add-assignee copilot-swe-agent
+W1DENY
+while IFS= read -r c; do
+  expect ALLOW "write tier allows: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+done <<'W1ALLOW'
+gh pr create -a octocat -t x
+gh issue create -a alice -t x
+gh pr edit 1 --add-assignee alice
+W1ALLOW
+
+echo "== gh-guard.sh: W2, merge names match only in gh api graphql arguments"
+expect ALLOW "write tier: a PR body that names a merge is not a graphql query" "$GHGUARD" "$(gh_as junior-developer 'gh pr comment 1 --body "a PR may not use mergeBranch here"')"
+expect ALLOW "read tier: a search string that names a merge" "$GHGUARD" "$(gh_as code-reviewer 'gh issue list --search mergePullRequest')"
+expect DENY  "write tier: graphql query that names a merge" "$GHGUARD" "$(gh_as junior-developer 'gh api graphql -f query=mergeBranch')"
+expect DENY  "read tier: graphql query that names a merge" "$GHGUARD" "$(bash_main 'gh api graphql -f query=enablePullRequestAutoMerge')"
+
+echo "== gh-guard.sh: W3, the subcommand is read past -R and --repo"
+while IFS= read -r c; do
+  expect DENY "write tier refuses: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+  expect DENY "read tier refuses: $c"  "$GHGUARD" "$(bash_main "$c")"
+done <<'W3DENY'
+gh pr -R o/r merge 1
+gh pr --repo=o/r merge 1
+gh pr -Ro/r merge 1
+gh pr --repo o/r merge 1
+gh -R o/r pr merge 1
+W3DENY
+expect_reason "write tier: -R before merge reads merge" "$GHGUARD" "$(gh_as junior-developer 'gh pr -R o/r merge 1')" "merging stays with the operator"
+expect_reason "write tier: --repo= before merge reads merge" "$GHGUARD" "$(gh_as junior-developer 'gh pr --repo=o/r merge 1')" "merging stays with the operator"
+expect_reason "read tier: -R before merge reads merge" "$GHGUARD" "$(bash_main 'gh pr -Ro/r merge 1')" "merging stays with the operator"
+expect ALLOW "read tier: -R before a read form"        "$GHGUARD" "$(bash_main 'gh pr -R o/r view 1')"
+expect ALLOW "read tier: --repo= before a read form"   "$GHGUARD" "$(bash_main 'gh pr --repo=o/r list')"
+expect DENY  "a flag before the subcommand is refused" "$GHGUARD" "$(bash_main 'gh pr -X merge 1')"
+expect_reason "a flag before the subcommand names the flag rule" "$GHGUARD" "$(bash_main 'gh pr -X merge 1')" "flag before its subcommand"
+
+echo "== gh-guard.sh: W4, the gap cases"
+for c in 'gh auth status -tx' 'gh issue view 1 --web' 'gh issue view 1 -w' 'gh repo view o/r --web' \
+         'gh release view v1 -w' 'gh project view 1 --owner o --web' 'gh rs list' 'gh ext install x'; do
+  expect DENY "read tier refuses: $c" "$GHGUARD" "$(bash_main "$c")"
+done
+expect_reason "auth status -tx prints the token"      "$GHGUARD" "$(bash_main 'gh auth status -tx')" "prints the token"
+expect_reason "issue view --web opens a browser"      "$GHGUARD" "$(bash_main 'gh issue view 1 --web')" "opens a browser"
+expect_reason "release view -w opens a browser"       "$GHGUARD" "$(bash_main 'gh release view v1 -w')" "opens a browser"
+expect DENY "a merge path with %6d spelled in it (path rule)"        "$GHGUARD" "$(gh_as junior-developer 'gh api repos/o/r/pulls/5/%6derge -X PUT')"
+expect_reason "%6d merge path names the merge endpoint (path rule, before the method rule)" "$GHGUARD" "$(bash_main 'gh api repos/o/r/pulls/5/%6derge -X PUT')" "merge endpoint"
+expect_reason "%6D upper-case escape merge path"      "$GHGUARD" "$(bash_main 'gh api repos/o/r/pulls/5/%6Derge')" "merge endpoint"
+expect_reason "double-encoded %256d merge path"       "$GHGUARD" "$(bash_main 'gh api repos/o/r/pulls/5/%256derge')" "merge endpoint"
+expect_reason "merge path with // (path rule)"        "$GHGUARD" "$(bash_main 'gh api repos/o/r/pulls/5//merge -X PUT')" "merge endpoint"
+expect_reason "merges path with //"                   "$GHGUARD" "$(bash_main 'gh api repos//o/r//merges')" "merge endpoint"
+expect_reason "merge path with a /./ segment"         "$GHGUARD" "$(bash_main 'gh api repos/o/r/pulls/5/./merge')" "merge endpoint"
+expect_reason "merge path with a fragment: the # is refused before the rule reads it (subset rule)" "$GHGUARD" "$(bash_main 'gh api repos/o/r/pulls/5/merge#x')" "a comment"
+expect_reason "write tier: merge path with //"        "$GHGUARD" "$(gh_as doc-writer 'gh api repos/o/r/pulls/5//merge -X PUT')" "merge endpoint"
+expect ALLOW  "read tier: a pulls path that is not a merge" "$GHGUARD" "$(bash_main 'gh api repos/o/r/pulls/5')"
+
+echo "== gh-guard.sh: --body-file and -F secret paths (write tier)"
+while IFS= read -r c; do
+  expect DENY "write tier refuses: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+done <<'SECRETS'
+gh pr create --body-file .env
+gh pr create -F .env
+gh pr create --body-file=.env
+gh pr create -F.env
+gh pr create -F=.env
+gh pr create --body-file config/.env.production
+gh pr create -F ./deploy/.env
+gh pr create -F dir/.env.local
+gh issue create -F server.pem
+gh pr comment 1 -F key.key
+gh pr create -F .ENV
+gh pr create -F certs/SERVER.PEM
+gh issue comment 1 --body-file=/x/.env
+SECRETS
+while IFS= read -r c; do
+  expect ALLOW "write tier allows: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+done <<'BODIES'
+gh pr create --body-file -
+gh pr create -F -
+gh pr create -F body.md
+gh pr create -F docs/envelope.md
+gh pr create --body-file=notes.txt
+BODIES
+expect_reason "secret body file names the rule" "$GHGUARD" "$(gh_as junior-developer 'gh pr create -F .env')" "secret-looking path"
+
+echo "== gh-guard.sh: --delete-last and --web in the write tier"
+expect DENY  "write tier: comment --delete-last"  "$GHGUARD" "$(gh_as junior-developer 'gh issue comment 1 --delete-last -b x')"
+expect_reason "write tier: pr comment --delete-last names the rule" "$GHGUARD" "$(gh_as doc-writer 'gh pr comment 1 --delete-last')" "deletes the last comment"
+expect DENY  "write tier: pr create --web"        "$GHGUARD" "$(gh_as junior-developer 'gh pr create --web')"
+expect ALLOW "write tier: pr ready --undo"        "$GHGUARD" "$(gh_as junior-developer 'gh pr ready 1 --undo')"
+
+echo "== gh-guard.sh: every gh call is judged, wherever it sits (compound and nested)"
+while IFS= read -r c; do
+  expect DENY "junior-developer refuses: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+done <<'COMPOUND'
+echo ok; gh pr merge 1
+ls && gh pr merge 1
+ls || gh pr merge 1
+ls | gh pr merge 1
+ls & gh pr merge 1
+true || gh pr merge 1
+(gh pr merge 1)
+{ gh pr merge 1; }
+echo "$(gh pr merge 1)"
+echo `gh pr merge 1`
+x=$(gh pr merge 1)
+if gh pr merge 1; then :; fi
+find . -name x -exec gh pr merge {} \;
+find . -name x -exec gh pr merge {} +
+find . -exec /usr/bin/gh pr merge {} \;
+/usr/bin/gh pr merge 1
+./bin/gh pr merge 1
+*/gh pr merge 1
+"gh" pr merge 1
+g"h" pr merge 1
+g'h' pr merge 1
+g\h pr merge 1
+gh pr merge 1 &
+x=1 gh pr merge 1
+COMPOUND
+NL_CMD="ls${NL}gh pr merge 1"
+expect DENY "a newline starts a second gh command" "$GHGUARD" "$(gh_as junior-developer "$NL_CMD")"
+expect ALLOW "gh pr view with a newline and a plain command" "$GHGUARD" "$(gh_as junior-developer "ls${NL}gh pr view 1")"
+expect ALLOW "gh as an argument of echo, not a command" "$GHGUARD" "$(gh_as junior-developer 'echo gh pr merge; ls')"
+expect ALLOW "gh inside a double-quoted echo argument"  "$GHGUARD" "$(gh_as junior-developer 'ls -la && echo "gh pr merge"')"
+expect ALLOW "gh as a grep pattern"                     "$GHGUARD" "$(gh_as junior-developer 'grep -r gh .')"
+expect ALLOW "gh-guard and github are not gh words"     "$GHGUARD" "$(gh_as junior-developer 'ls | grep gh-guard; cat .github/workflows/ci.yml')"
+expect ALLOW "command -v gh only looks"                 "$GHGUARD" "$(gh_as junior-developer 'command -v gh')"
+expect ALLOW "gh pr view inside a find -exec, quoted ; terminator" "$GHGUARD" "$(gh_as junior-developer "find . -name x -exec gh pr view ';'")"
+expect ALLOW "gh pr view inside a find -exec, + terminator"        "$GHGUARD" "$(gh_as junior-developer "find . -name x -exec gh pr view '{}' +")"
+expect DENY  "find -exec with a backslash terminator is refused (subset rule: no backslash)" "$GHGUARD" "$(gh_as junior-developer 'find . -name x -exec gh pr view \;')"
+expect DENY  "find -exec gh pr merge with a quoted ; terminator" "$GHGUARD" "$(gh_as junior-developer "find . -name x -exec gh pr merge 1 ';'")"
+expect ALLOW "a git commit message that names gh-guard" "$GHGUARD" "$(gh_as junior-developer 'git commit -m "feat(guard): gh-guard with tiers"')"
+
+echo "== gh-guard.sh: braces and globs (the shell expands them before gh runs, so the guard refuses them)"
+while IFS= read -r c; do
+  expect DENY "junior-developer refuses: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+done <<'BRACES'
+gh issue create {-a,} copilot -t x
+gh pr create --assignee{=,}copilot
+gh pr view {1,2}
+gh pr view 1 *
+gh issue create -t x [ab]
+gh pr create -t x -F ./*.md
+{gh,} pr merge 1
+find . -exec {gh,} pr merge \;
+g* pr merge 1
+g? pr merge 1
+*h pr merge 1
+[g]h pr merge 1
+[!x]h pr merge 1
+${x:-gh} pr merge 1
+BRACES
+expect_reason "brace in a gh argument names the brace rule" "$GHGUARD" "$(gh_as junior-developer 'gh issue create {-a,} copilot -t x')" "a { or }"
+expect_reason "glob in a gh argument names the glob rule" "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1 *')" "unquoted glob or bracket"
+expect ALLOW "junior-developer: glob in a plain command, no gh" "$GHGUARD" "$(gh_as junior-developer 'ls *.md')"
+expect DENY  "junior-developer: a brace expansion in an echo is refused (it can build gh, so it triggers the read, and a brace is outside the subset)" "$GHGUARD" "$(gh_as junior-developer 'echo {a,b}')"
+expect DENY  "junior-developer: a brace command word is refused for the same reason" "$GHGUARD" "$(gh_as junior-developer '{ls,-l}')"
+expect ALLOW "junior-developer: a brace with no comma or .. is not an expansion (find placeholder, a group)" "$GHGUARD" "$(gh_as junior-developer 'find . -name x -exec ls {} +')"
+expect ALLOW "junior-developer: a quoted brace expansion in a commit message, no gh" "$GHGUARD" "$(gh_as junior-developer 'git commit -m "fix {a,b} handling"')"
+expect DENY  "a brace command word that names gh is refused"    "$GHGUARD" "$(gh_as junior-developer '{gh,} pr view 1')"
+expect ALLOW "junior-developer: a path glob that cannot name gh" "$GHGUARD" "$(gh_as junior-developer './*.sh')"
+expect ALLOW "quoted glob and quoted star as gh arguments are read as written" "$GHGUARD" "$(gh_as junior-developer 'gh pr view "1" "*"')"
+
+echo "== gh-guard.sh: indirect runners (refused when a gh word is in the same command)"
+while IFS= read -r c; do
+  expect DENY "junior-developer refuses: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+done <<'RUNNERS'
+xargs gh pr merge
+echo 1 | xargs -I{} gh pr view {}
+xargs -n1 gh pr merge
+env gh pr view 1
+env -i gh pr view 1
+sudo gh pr view 1
+nohup gh pr view 1
+timeout 5 gh pr list
+nice gh pr list
+time gh pr list
+exec gh pr view 1
+command gh pr merge 1
+eval "gh pr merge 1"
+bash -c 'gh pr merge 1'
+sh -c "gh pr view 1"
+zsh -c 'gh pr view 1'
+dash -c 'gh pr view 1'
+ksh -c 'gh pr view 1'
+RUNNERS
+expect DENY "git -c alias running gh"       "$GHGUARD" "$(gh_as junior-developer "git -c alias.x='!gh pr merge 1' x")"
+expect ALLOW "xargs with no gh word"        "$GHGUARD" "$(gh_as junior-developer 'echo hi | xargs echo')"
+expect ALLOW "env with no gh word"          "$GHGUARD" "$(gh_as junior-developer 'env FOO=1 ls')"
+
+echo "== gh-guard.sh: expansions (an argument or a command word that could be gh or an option)"
+expect DENY  "an expansion in a gh argument, quoted"   "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1 --json "$F"')"
+expect DENY  "a substitution in a gh argument"         "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1 $(echo -R)')"
+expect DENY  "a substitution as a --body"              "$GHGUARD" "$(gh_as junior-developer 'gh pr create --body "$(cat x)"')"
+expect DENY  "a double-quoted body with a dollar sign" "$GHGUARD" "$(gh_as junior-developer 'gh pr create --body "costs $5"')"
+expect_reason "dollar in a double-quoted body names the rule" "$GHGUARD" "$(gh_as junior-developer 'gh pr create --body "costs $5"')" "expansion"
+expect ALLOW "a single-quoted body with a dollar sign"  "$GHGUARD" "$(gh_as junior-developer 'gh pr create --body '"'"'costs $5'"'"'')"
+expect DENY  "an expansion command word in a command with gh" "$GHGUARD" "$(gh_as junior-developer '"$(which gh)" pr merge 1')"
+expect DENY  "a variable command word, gh assigned earlier"    "$GHGUARD" "$(gh_as junior-developer 'X=gh; $X pr merge 1')"
+expect ALLOW "an expansion command word with no gh in the text" "$GHGUARD" "$(gh_as junior-developer '"$HOME/bin/tool" --version')"
+expect ALLOW "a dollar sign in a command with no gh"           "$GHGUARD" "$(gh_as junior-developer 'echo "$HOME"')"
+
+echo "== gh-guard.sh: heredocs and ANSI-C quoting (refused only when they could hold gh)"
+expect DENY  "a heredoc piped into gh"                 "$GHGUARD" "$(gh_as junior-developer 'cat <<EOF | gh pr create -F -')"
+expect DENY  "a heredoc on a gh command"               "$GHGUARD" "$(gh_as junior-developer 'gh pr create -F - <<EOF')"
+expect ALLOW "a heredoc with no gh in the command"     "$GHGUARD" "$(gh_as junior-developer 'cat <<EOF > notes.txt')"
+expect ALLOW "a git commit read from a heredoc, no gh" "$GHGUARD" "$(gh_as junior-developer 'git commit -F - <<EOF')"
+expect DENY  "ANSI-C quoting with a backslash"         "$GHGUARD" "$(gh_as junior-developer "printf \$'a\\\\nb' ; ls")"
+expect ALLOW "ANSI-C quoting with no backslash or gh"  "$GHGUARD" "$(gh_as junior-developer "printf \$'ab' ; ls")"
+expect ALLOW "an unterminated quote with no gh"        "$GHGUARD" "$(gh_as junior-developer 'ls "unterminated')"
+
+echo "== gh-guard.sh: environment changes that could move gh"
+expect DENY  "GH_HOST prefix on gh"                    "$GHGUARD" "$(gh_as junior-developer 'GH_HOST=x gh pr view 1')"
+expect DENY  "GH_TOKEN prefix on gh"                   "$GHGUARD" "$(gh_as junior-developer 'GH_TOKEN=x gh pr view 1')"
+expect DENY  "PATH prefix on gh"                       "$GHGUARD" "$(gh_as junior-developer 'PATH=/x gh pr view 1')"
+expect DENY  "HOME prefix on gh"                       "$GHGUARD" "$(gh_as junior-developer 'HOME=/x gh pr view 1')"
+expect DENY  "export of GH_TOKEN before gh"            "$GHGUARD" "$(gh_as junior-developer 'export GH_TOKEN=x; gh pr view 1')"
+expect_reason "GH_HOST names the assignment rule"      "$GHGUARD" "$(gh_as junior-developer 'GH_HOST=x gh pr view 1')" "can change where gh goes"
+expect ALLOW "GH_TOKEN assigned, no gh"                "$GHGUARD" "$(gh_as junior-developer 'GH_TOKEN=x ls')"
+expect ALLOW "PATH extended, no gh"                    "$GHGUARD" "$(gh_as junior-developer 'PATH=/x:$PATH ls')"
+expect ALLOW "export of GH_TOKEN, no gh"               "$GHGUARD" "$(gh_as junior-developer 'export GH_TOKEN=x; ls')"
+
+echo "== gh-guard.sh: commands with no gh word (ALLOW)"
+for c in 'ls -la' 'echo hi' 'git status' 'rm -rf build' 'cat .github/workflows/ci.yml' 'npm test'; do
+  expect ALLOW "no gh word: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+done
+
+echo "== gh-guard.sh: bare gh, flags before the subcommand, and a subcommand that is not read"
+expect_reason "bare gh"                                "$GHGUARD" "$(bash_main 'gh')" "with no subcommand"
+expect_reason "gh --version before the subcommand"     "$GHGUARD" "$(bash_main 'gh --version pr view 1')" "is a global option the guard does not read"
+expect_reason "gh rs list is not read"                 "$GHGUARD" "$(bash_main 'gh rs list')" "is not on the gh read list"
+expect DENY   "gh issue close is not on the write list" "$GHGUARD" "$(gh_as junior-developer 'gh issue close 1')"
+expect_reason "gh pr list with a comment after it is refused (comments are not modelled)" "$GHGUARD" "$(gh_as junior-developer 'gh pr list # a comment')" "a comment"
+
+echo "== gh-guard.sh: fail closed (gh only). The lib missing, empty, unreadable or broken"
+GHLIBT="$(mktemp -d)"
+: > "$GHLIBT/empty.awk"
+printf 'function gh_check(from, last) { if ( }\n' > "$GHLIBT/broken.awk"
+mkdir "$GHLIBT/unreadable.awk"
+RUN_GH_LIB="$GHLIBT/no-such-file.awk"
+expect_reason "lib missing: gh pr view"                "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1')" "missing or unreadable"
+expect_reason "lib missing: bare gh"                   "$GHGUARD" "$(bash_main 'gh')" "missing or unreadable"
+expect_reason "lib missing: gh by absolute path"       "$GHGUARD" "$(bash_main '/usr/bin/gh pr view 1')" "missing or unreadable"
+expect_reason "lib missing: gh in find -exec"          "$GHGUARD" "$(bash_main 'find . -name x -exec gh pr list \;')" "missing or unreadable"
+expect DENY   "lib missing: gh as an argument of echo (the raw text names gh)" "$GHGUARD" "$(bash_main 'echo gh pr view')"
+expect ALLOW  "lib missing: a command with no gh word passes"  "$GHGUARD" "$(bash_main 'ls -la')"
+expect ALLOW  "lib missing: rm is not gh-guard's business"     "$GHGUARD" "$(bash_main 'rm -rf build')"
+RUN_GH_LIB="$GHLIBT/empty.awk"
+expect_reason "lib empty: gh pr view"                  "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1')" "empty"
+RUN_GH_LIB="$GHLIBT/unreadable.awk"
+expect_reason "lib unreadable (a directory): gh pr view" "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1')" "could not be read"
+RUN_GH_LIB="$GHLIBT/broken.awk"
+expect_reason "lib fails to parse: gh pr view"         "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1')" "could not finish its check"
+expect_prefix "lib fails to parse: the fail-closed reason names gh-guard" "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1')" "gh-guard: could not finish its check"
+expect ALLOW  "lib fails to parse: a command with no gh word passes" "$GHGUARD" "$(gh_as junior-developer 'ls -la')"
+RUN_GH_LIB=""
+expect_prefix "gh-guard refusal starts with the guard name (pr merge)" "$GHGUARD" "$(bash_main 'gh pr merge 1')" "gh-guard: "
+expect ALLOW  "control: real lib again, gh pr view allowed" "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1')"
+rm -rf "$GHLIBT"
+
+echo "== gh-guard.sh: fail closed (gh only). Input that is not a JSON object"
+expect_raw DENY  "not JSON, and the raw text names gh"  "$GHGUARD" 'gh pr view 1'
+expect_raw ALLOW "not JSON, and no gh word"             "$GHGUARD" 'ls -la'
+expect_raw ALLOW "empty stdin"                          "$GHGUARD" ''
+expect_raw ALLOW "non-object JSON, no gh word"          "$GHGUARD" '[1,2]'
+expect_raw DENY  "non-object JSON, the raw text names gh" "$GHGUARD" '"gh pr merge 1"'
+
+echo "== gh-guard.sh: fail closed (gh only). jq or awk absent from PATH"
+GHNOJQ="$(mktemp -d)"
+tools_path "$GHNOJQ" sh cat awk tr grep dirname basename
+control "no-jq (gh-guard)" "$GHNOJQ" jq sh cat awk tr grep dirname
+RUN_PATH="$GHNOJQ"
+expect DENY  "no jq: gh pr view refused"               "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1')"
+expect_prefix "no jq: the fixed fallback reason names gh-guard" "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1')" "gh-guard: "
+expect ALLOW "no jq: a command with no gh word passes" "$GHGUARD" "$(gh_as junior-developer 'ls -la')"
+RUN_PATH=""
+GHNOAWK="$(mktemp -d)"
+tools_path "$GHNOAWK" sh cat jq tr grep dirname basename
+control "no-awk (gh-guard)" "$GHNOAWK" awk sh cat jq tr grep dirname
+RUN_PATH="$GHNOAWK"
+expect DENY  "no awk: gh pr view refused"              "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1')"
+expect ALLOW "no awk: a command with no gh word passes" "$GHGUARD" "$(gh_as junior-developer 'ls -la')"
+RUN_PATH=""
+rm -rf "$GHNOJQ" "$GHNOAWK"
+
+echo "== gh-guard.sh: redirections before the command word, and fd copies (fix round 1, C1)"
+while IFS= read -r c; do
+  expect DENY "write tier refuses: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+  expect DENY "read tier refuses: $c"  "$GHGUARD" "$(bash_main "$c")"
+done <<'REDIR'
+>/dev/null gh pr merge 1
+> /dev/null gh pr merge 1
+2>/dev/null gh pr merge 1
+</dev/null gh pr merge 1
+2>&1 gh pr merge 1
+1>&2 gh pr merge 1
+>&2 gh pr merge 1
+&>/dev/null gh pr merge 1
+&>> log.txt gh pr merge 1
+>| log.txt gh pr merge 1
+>> log.txt gh pr merge 1
+<> log.txt gh pr merge 1
+2>&- gh pr merge 1
+3<&0 gh pr merge 1
+gh pr merge 1>/dev/null
+gh pr merge 1 2>/dev/null
+ls > out; 2>/dev/null gh pr merge 1
+REDIR
+while IFS= read -r c; do
+  expect ALLOW "write tier allows: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+  expect ALLOW "read tier allows: $c"  "$GHGUARD" "$(bash_main "$c")"
+done <<'REDIRALLOW'
+>/dev/null gh pr view 1
+2>/dev/null gh pr list
+2>&1 gh issue list
+gh pr view 1 2>/dev/null
+gh pr view 1 >/tmp/out.json 2>&1
+gh api repos/o/r/pulls >out.json
+gh api repos/o/r/pulls 2>/dev/null
+gh api repos/o/r/pulls > out 2>&1
+ls 2>&1 | head -n 1
+REDIRALLOW
+expect_reason "2>/dev/null before pr merge names the Never rule" "$GHGUARD" "$(gh_as junior-developer '2>/dev/null gh pr merge 1')" "merging stays with the operator"
+expect DENY "a redirect target does not hide a REST merge endpoint" "$GHGUARD" "$(gh_as junior-developer 'gh api repos/o/r/pulls/1/merge -X PUT 2>/dev/null')"
+expect_reason "REST merge with a trailing redirect names the endpoint rule" "$GHGUARD" "$(gh_as junior-developer 'gh api repos/o/r/pulls/1/merge -X PUT >out 2>&1')" "merge endpoint"
+
+echo "== gh-guard.sh: function bodies (fix round 1, C1)"
+expect DENY  "function keyword, gh merge in the body, then a call"  "$GHGUARD" "$(gh_as junior-developer 'function f { gh pr merge 1; }; f')"
+expect DENY  "function keyword with parentheses"                    "$GHGUARD" "$(gh_as junior-developer 'function f() { gh pr merge 1; }; f')"
+expect DENY  "function keyword, body on the next line"              "$GHGUARD" "$(gh_as junior-developer "function f${NL}{ gh pr merge 1; }${NL}f")"
+expect DENY  "function keyword, read tier, merge in the body"       "$GHGUARD" "$(bash_main 'function f { gh pr merge 1; }; f')"
+expect DENY  "function keyword, redirect inside the body"           "$GHGUARD" "$(gh_as junior-developer 'function f { 2>/dev/null gh pr merge 1; }; f')"
+expect DENY  "function keyword, read gh call in a brace body (refused: braces are outside the subset)" "$GHGUARD" "$(bash_main 'function f { gh pr view 1; }; f')"
+expect ALLOW "function keyword, read gh call in a compound-command body" "$GHGUARD" "$(bash_main 'function f if true; then gh pr view 1; fi; f')"
+expect DENY  "function keyword, merge in a compound-command body"        "$GHGUARD" "$(bash_main 'function f if true; then gh pr merge 1; fi; f')"
+expect ALLOW "function keyword, no gh"                              "$GHGUARD" "$(gh_as junior-developer 'function f { ls; }; f')"
+
+echo "== gh-guard.sh: runners added in fix round 1 (W1). A gh word in the same command refuses it"
+while IFS= read -r c; do
+  expect DENY "junior-developer refuses: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+done <<'RUN2'
+trap 'gh pr merge 1' EXIT
+trap "gh pr merge 1" EXIT
+at now + 1 minute <<< "gh pr merge 1"
+tmux new-session -d gh pr merge 1
+screen -dm gh pr merge 1
+systemd-run --user gh pr merge 1
+unshare -r gh pr merge 1
+nsenter -t 1 -m gh pr merge 1
+taskset 1 gh pr merge 1
+vim -c '!gh pr merge 1' -c q
+vi -c '!gh pr merge 1'
+nvim -c '!gh pr merge 1'
+less +'!gh pr merge 1' notes.txt
+man -P 'gh pr merge 1' ls
+RUN2
+expect_reason "trap names the runner rule" "$GHGUARD" "$(gh_as junior-developer "trap 'gh pr merge 1' EXIT")" "indirect runner"
+
+echo "== gh-guard.sh: a gh word in a file name or in an argument of a runner (W3, allowed)"
+while IFS= read -r c; do
+  expect ALLOW "write tier: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+  expect ALLOW "read tier: $c"  "$GHGUARD" "$(bash_main "$c")"
+done <<'NARROW'
+awk '{print}' gh.log
+sed -n 1p gh.log
+grep gh.txt notes
+xargs cat gh.log
+NARROW
+
+echo "== gh-guard.sh: here-documents and here-strings (senior round 1: not modelled; refused when the command could hold gh)"
+TB="$(printf '\t')"
+expect DENY  "heredoc body with a gh line, read by cat"                 "$GHGUARD" "$(gh_as junior-developer "cat <<EOF${NL}gh pr merge 1${NL}EOF")"
+expect DENY  "heredoc body with a gh line, read tier"                   "$GHGUARD" "$(bash_main "cat <<EOF${NL}gh pr merge 1${NL}EOF")"
+expect DENY  "quoted delimiter: a gh-naming body is refused too"        "$GHGUARD" "$(gh_as junior-developer "cat <<'EOF'${NL}\$(gh pr merge 1)${NL}EOF")"
+expect DENY  "heredoc to a file, gh text in the body"                   "$GHGUARD" "$(gh_as junior-developer "cat <<EOF > notes.txt${NL}gh pr view 1${NL}EOF")"
+expect DENY  "<<- with a tabbed gh line in the body"                    "$GHGUARD" "$(gh_as junior-developer "cat <<-EOF${NL}${TB}gh pr merge 1${NL}${TB}EOF")"
+expect ALLOW "heredoc body with no gh word"                             "$GHGUARD" "$(gh_as junior-developer "cat <<EOF${NL}nothing to see here${NL}EOF")"
+expect DENY  "commands after the heredoc: the heredoc itself is refused" "$GHGUARD" "$(gh_as junior-developer "cat <<EOF${NL}gh pr merge 1${NL}EOF${NL}ls")"
+expect DENY  "here-string with gh text, read by cat"                    "$GHGUARD" "$(gh_as junior-developer 'cat <<< "gh pr merge 1"')"
+expect_reason "a heredoc near gh names the here-document rule"          "$GHGUARD" "$(gh_as junior-developer "cat <<EOF${NL}gh pr merge 1${NL}EOF")" "here-document"
+expect DENY  "unquoted body with a substitution naming gh"             "$GHGUARD" "$(gh_as junior-developer "cat <<EOF${NL}\$(gh pr merge 1)${NL}EOF")"
+expect DENY  "unquoted body with a backtick naming gh"                 "$GHGUARD" "$(gh_as junior-developer "cat <<EOF${NL}\`gh pr merge 1\`${NL}EOF")"
+expect DENY  "bash reads a heredoc naming gh"                           "$GHGUARD" "$(gh_as junior-developer "bash <<EOF${NL}gh pr merge 1${NL}EOF")"
+expect DENY  "sh reads a quoted heredoc naming gh"                      "$GHGUARD" "$(gh_as junior-developer "sh <<'EOF'${NL}gh pr merge 1${NL}EOF")"
+expect DENY  "heredoc naming gh piped into sh"                          "$GHGUARD" "$(gh_as junior-developer "cat <<EOF | sh${NL}gh pr merge 1${NL}EOF")"
+expect DENY  "heredoc naming gh piped into grep (a pipe is refused)"    "$GHGUARD" "$(gh_as junior-developer "cat <<EOF | grep x${NL}gh pr merge 1${NL}EOF")"
+expect DENY  "heredoc with no end line, gh in the body"                 "$GHGUARD" "$(gh_as junior-developer "cat <<EOF${NL}gh pr merge 1")"
+expect DENY  "heredoc delimiter never matches (backslash form), gh text" "$GHGUARD" "$(gh_as junior-developer "cat <<\\EOF${NL}EOF${NL}gh pr merge 1")"
+expect DENY  "heredoc on one line with gh, no body"                     "$GHGUARD" "$(gh_as junior-developer 'bash <<EOF gh pr merge 1 EOF')"
+expect DENY  "a gh call after a heredoc is judged"                      "$GHGUARD" "$(gh_as junior-developer "cat <<EOF${NL}x${NL}EOF${NL}gh pr merge 1")"
+expect DENY  "a heredoc in a command with a gh call (stdin not read)"  "$GHGUARD" "$(gh_as junior-developer "cat <<EOF${NL}x${NL}EOF${NL}gh pr view 1")"
+expect DENY  "gh api graphql fed a here-string (stdin not read)"       "$GHGUARD" "$(bash_main "gh api graphql --input - <<< '{\"query\":\"mergePullRequest\"}'")"
+
+echo "== gh-guard.sh: fail closed, fix round 1 (W2). JSON escapes without jq, and awk failure on the decoded command"
+GHNOJQ2="$(mktemp -d)"
+tools_path "$GHNOJQ2" sh cat awk tr grep sed dirname basename
+control "no-jq, sed present (gh-guard JSON escapes)" "$GHNOJQ2" jq sh cat awk tr grep sed dirname basename
+RUN_PATH="$GHNOJQ2"
+expect_raw DENY  "no jq: JSON \\n separates gh from the command before it" "$GHGUARD" '{"tool_name":"Bash","tool_input":{"command":"echo x\ngh pr merge 1"}}'
+expect_raw DENY  "no jq: JSON \\t separates gh"                             "$GHGUARD" '{"tool_name":"Bash","tool_input":{"command":"echo x\tgh pr merge 1"}}'
+expect_raw DENY  "no jq: JSON \\r separates gh"                             "$GHGUARD" '{"tool_name":"Bash","tool_input":{"command":"echo x\rgh pr merge 1"}}'
+# BS is one backslash. The \u text is built from it, so the escape reaches the hook as written in the JSON.
+BS='\'
+UJ1='{"tool_name":"Bash","tool_input":{"command":"'"${BS}"'u0067h pr merge 1"}}'
+UJ2='{"tool_name":"Bash","tool_input":{"command":"'"${BS}"'u0041 ls"}}'
+expect_raw DENY  "no jq: a \\u escape that spells gh is refused, since it cannot be decoded here" "$GHGUARD" "$UJ1"
+expect_raw DENY  "no jq: a \\u escape with no gh word is refused too" "$GHGUARD" "$UJ2"
+expect_raw ALLOW "no jq: newline-separated commands with no gh"            "$GHGUARD" '{"tool_name":"Bash","tool_input":{"command":"ls\necho hi"}}'
+RUN_PATH=""
+GHNOJQ3="$(mktemp -d)"
+tools_path "$GHNOJQ3" sh cat awk tr grep dirname basename
+control "no-jq, no sed (gh-guard substring fallback): jq" "$GHNOJQ3" jq sh cat awk tr grep dirname basename
+control "no-jq, no sed (gh-guard substring fallback): sed" "$GHNOJQ3" sed sh cat awk tr grep dirname basename
+RUN_PATH="$GHNOJQ3"
+expect_raw DENY  "no jq, no sed: a gh substring refuses"                   "$GHGUARD" '{"tool_name":"Bash","tool_input":{"command":"echo x\ngh pr merge 1"}}'
+RUN_PATH=""
+GHFAILAWK="$(mktemp -d)"
+tools_path "$GHFAILAWK" sh cat jq sed tr grep dirname basename
+printf '#!/bin/sh\nexit 2\n' > "$GHFAILAWK/awk"
+chmod +x "$GHFAILAWK/awk"
+RUN_PATH="$GHFAILAWK"
+expect DENY  "awk exits non-zero: gh pr merge refused on the decoded command" "$GHGUARD" "$(gh_as junior-developer 'gh pr merge 1')"
+expect ALLOW "awk exits non-zero: a command with no gh passes"              "$GHGUARD" "$(gh_as junior-developer 'ls -la')"
+expect DENY  "awk exits non-zero: g, backslash-newline, h is read as gh on the decoded command" "$GHGUARD" "$(gh_as junior-developer "g${BS}${NL}h pr merge 1")"
+expect DENY  "awk exits non-zero: g\$''h is read as gh"                       "$GHGUARD" "$(gh_as junior-developer "g\$''h pr merge 1")"
+expect ALLOW "awk exits non-zero: a continuation with no gh passes"         "$GHGUARD" "$(gh_as junior-developer "echo hi${BS}${NL}there")"
+RUN_PATH=""
+rm -rf "$GHNOJQ2" "$GHNOJQ3" "$GHFAILAWK"
+
+echo "== gh-guard.sh and orchestrator-guard.sh agree on the redirect cases (W4, the orchestrator is a read-tier caller)"
+expect ALLOW "orchestrator-guard: gh api read with a redirect target"     "$GUARD" "$(bash_main 'gh api repos/o/r/pulls 2>/dev/null')"
+expect DENY  "orchestrator-guard: a file redirect is refused (no output redirects to files; not a gh rule)" "$GUARD" "$(bash_main 'gh api repos/o/r/pulls > out.json')"
+expect ALLOW "orchestrator-guard: gh api read, no redirect"               "$GUARD" "$(bash_main 'gh api repos/o/r/pulls')"
+expect DENY  "orchestrator-guard: gh pr merge behind 2>/dev/null"        "$GUARD" "$(bash_main '2>/dev/null gh pr merge 1')"
+
+echo "== gh-guard.sh: constructs the scanner does not model, refused when near gh (fix round 2, C1)"
+# BS is one backslash, so the delimiter and the quoted text reach the hook exactly as written.
+BS='\'
+C1A="echo hi # <<X${NL}gh pr merge 1${NL}X"
+C1B="echo \$((1<<2))${NL}gh pr merge 1${NL}2"
+C1C="(( 1<<2 ))${NL}gh pr merge 1${NL}2"
+C1D="cat <<${BS}EOF${NL}gh pr merge 1${NL}EOF"
+C1E="cat <<${BS}EOF${NL}gh pr merge 1${NL}${BS}EOF"
+C1F="cat <<E\"O\"F${NL}gh pr merge 1${NL}EOF"
+C1G="echo # '${NL}gh pr merge 1${NL}# '"
+C1H="echo \$[1<<2]${NL}gh pr merge 1${NL}2"
+C1I="cat <<\"EO\"F${NL}gh pr merge 1${NL}EOF"
+C1J="let x=1<<2${NL}gh pr merge 1${NL}2"
+C1K="ls #${NL}gh pr merge 1"
+C1L="cat <<'EOF'x${NL}gh pr merge 1${NL}EOF"
+for v in C1A C1B C1C C1D C1E C1F C1G C1H C1I C1J C1K C1L; do
+  eval "cmd=\$$v"
+  expect DENY "write tier refuses $v" "$GHGUARD" "$(gh_as junior-developer "$cmd")"
+  expect DENY "read tier refuses $v"  "$GHGUARD" "$(bash_main "$cmd")"
+done
+expect_reason "a comment hides a heredoc start (C1A) names the comment rule" "$GHGUARD" "$(gh_as junior-developer "$C1A")" "a comment"
+expect_reason "a << in arithmetic (C1B) is refused as an expansion the guard does not read" "$GHGUARD" "$(gh_as junior-developer "$C1B")" "expansion"
+expect_reason "a backslash delimiter (C1D) names the here-document rule" "$GHGUARD" "$(gh_as junior-developer "$C1D")" "here-document"
+
+echo "== gh-guard.sh: paired ALLOW cases for the same constructs (no gh call, or a body nothing can run)"
+expect DENY  "quoted delimiter, gh-naming body, no runner (write): refused, a heredoc is not read" "$GHGUARD" "$(gh_as junior-developer "cat <<'EOF'${NL}gh pr merge 1${NL}EOF")"
+expect DENY  "quoted delimiter, gh-naming body, no runner (read): refused, a heredoc is not read"  "$GHGUARD" "$(bash_main "cat <<'EOF'${NL}gh pr merge 1${NL}EOF")"
+expect ALLOW "a gh-less command with a comment (write)"            "$GHGUARD" "$(gh_as junior-developer 'ls -la # list the files')"
+expect ALLOW "a gh-less command with a comment (read)"             "$GHGUARD" "$(bash_main 'echo hi # no tools here')"
+expect ALLOW "echo with a shift in arithmetic, no gh word"         "$GHGUARD" "$(gh_as junior-developer 'echo $((1<<2))')"
+expect ALLOW "echo with an old-style shift, no gh word"            "$GHGUARD" "$(gh_as junior-developer 'echo $[1<<2]')"
+expect ALLOW "a # inside a word is not a comment (a#b, \$#)"       "$GHGUARD" "$(gh_as junior-developer 'echo a#b $# gh.log')"
+
+echo "== gh-guard.sh: W-a runners (fish, rbash, csh, tcsh, expect, bwrap, nix-shell, tar and rsync options)"
+while IFS= read -r c; do
+  expect DENY "junior-developer refuses: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+done <<'RUN3'
+fish -c 'gh pr merge 1'
+rbash -c 'gh pr merge 1'
+csh -c 'gh pr merge 1'
+tcsh -c 'gh pr merge 1'
+expect -c 'spawn gh pr merge 1'
+bwrap --ro-bind / / gh pr merge 1
+nix-shell --run 'gh pr merge 1'
+tar -cf x.tar --to-command='gh pr merge 1' .
+tar --use-compress-program=gh -xf x.tar
+tar -I gh -xf x.tar
+rsync -e 'gh pr merge 1' a b
+rsync --rsh=gh a b
+RUN3
+expect ALLOW "tar with no runner option, no gh word"    "$GHGUARD" "$(gh_as junior-developer 'tar -cf x.tar .')"
+expect ALLOW "rsync with no runner option, no gh word"  "$GHGUARD" "$(gh_as junior-developer 'rsync -a src dst')"
+expect ALLOW "tar of a gh.tar file (gh followed by a dot is a file name)" "$GHGUARD" "$(gh_as junior-developer 'tar -tf gh.tar')"
+
+echo "== gh-guard.sh: W-c, function () with a space and the brace on the next line"
+expect DENY  "function f () with a space, gh merge in the body (write)"    "$GHGUARD" "$(gh_as junior-developer 'function f () { gh pr merge 1; }; f')"
+expect DENY  "function f () with a space, gh merge in the body (read)"     "$GHGUARD" "$(bash_main 'function f () { gh pr merge 1; }; f')"
+expect DENY  "function f (), brace on the next line (write)"               "$GHGUARD" "$(gh_as junior-developer "function f ()${NL}{ gh pr merge 1; }${NL}f")"
+expect DENY  "f (), brace on the next line (write)"                        "$GHGUARD" "$(gh_as junior-developer "f ()${NL}{ gh pr merge 1; }${NL}f")"
+expect DENY  "function f () with a space, read gh call (read): parentheses and braces are outside the subset" "$GHGUARD" "$(bash_main 'function f () { gh pr view 1; }; f')"
+expect DENY  "f (), brace on the next line, read gh call (read): outside the subset"                       "$GHGUARD" "$(bash_main "f ()${NL}{ gh pr view 1; }${NL}f")"
+
+echo "== gh-guard.sh: the subset rule (senior fix round 1). A command that could hold gh must stay inside the syntax the scanner reads"
+# Each of these hides a gh pr merge from a scanner that models comments or here-documents differently from the shell. Under the
+# subset rule none of the constructs is read at all, so each is refused whether or not the gh line is seen. The first
+# three are the forms the step 4.4 review found; the rest are their neighbours. All were run in a real shell, with a
+# stand-in for gh, to show that the gh line does run there (see the step 4.5 report).
+SUB1=": >#<<X${NL}gh pr merge 1${NL}X"
+SUB2=": >#'${NL}gh pr merge 1${NL}: '"
+SUB3="echo \${y:-<<X}${NL}gh pr merge 1${NL}X}"
+SUB4="echo \$(cat <<X)${NL}gh pr merge 1${NL}X"
+SUB5=": <#<<X${NL}gh pr merge 1${NL}X"
+SUB6="x=\`#<<X\`${NL}gh pr merge 1${NL}X"
+SUB7="echo \`cat <<X\`${NL}gh pr merge 1${NL}X"
+SUB8="echo \${y:-'}${NL}gh pr merge 1${NL}'}"
+SUB9="echo \$(( 1 + 1 )) #<<X${NL}gh pr merge 1${NL}X"
+for v in SUB1 SUB2 SUB3 SUB4 SUB5 SUB6 SUB7 SUB8 SUB9; do
+  eval "cmd=\$$v"
+  expect DENY "write tier refuses $v" "$GHGUARD" "$(gh_as junior-developer "$cmd")"
+  expect DENY "read tier refuses $v"  "$GHGUARD" "$(bash_main "$cmd")"
+done
+expect_reason "SUB1 (>#<<X) names the comment rule"        "$GHGUARD" "$(gh_as junior-developer "$SUB1")" "a comment"
+expect_reason "SUB3 (\${y:-<<X}) names the expansion rule" "$GHGUARD" "$(gh_as junior-developer "$SUB3")" "expansion"
+expect_reason "SUB4 (\$(cat <<X)) names the expansion rule" "$GHGUARD" "$(gh_as junior-developer "$SUB4")" "expansion"
+expect_reason "a hidden Never item is still refused for its own reason when nothing else is wrong" "$GHGUARD" "$(gh_as junior-developer 'gh pr merge 1')" "merging stays with the operator"
+echo "== gh-guard.sh: the subset rule, other refused constructs near gh"
+while IFS= read -r c; do
+  expect DENY "write tier refuses: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+  expect DENY "read tier refuses: $c"  "$GHGUARD" "$(bash_main "$c")"
+done <<'SUBSET'
+gh pr view 1 # a note
+gh pr view 1; echo a#b
+(gh pr view 1)
+echo $(date); gh pr view 1
+echo `date`; gh pr view 1
+echo ${HOME:-/x}; gh pr view 1
+echo ${#PATH}; gh pr view 1
+echo $[1+1]; gh pr view 1
+echo $((1+1)); gh pr view 1
+{ gh pr view 1; }
+gh pr view 1 <<EOF
+gh pr view 1 <<< x
+cat <(gh pr view 1)
+gh pr view 1 > >(cat)
+a[0]=x gh pr view 1
+a+=x gh pr merge 1
+GH_HOST+=x gh pr view 1
+echo "$(date)"; gh pr view 1
+echo "`date`"; gh pr view 1
+echo "a\b"; gh pr view 1
+gh pr view \1
+gh pr view 1 ; echo "open
+SUBSET
+expect_reason "a backslash near gh names the backslash rule" "$GHGUARD" "$(gh_as junior-developer 'gh pr view \1')" "a backslash"
+expect_reason "an open quote near gh names the quote rule"   "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1 ; echo "open')" "a quote left open"
+expect_reason "a subshell near gh names the parenthesis rule" "$GHGUARD" "$(gh_as junior-developer '(gh pr view 1)')" "( or )"
+echo "== gh-guard.sh: the subset rule, what stays allowed near gh"
+while IFS= read -r c; do
+  expect ALLOW "write tier allows: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+  expect ALLOW "read tier allows: $c"  "$GHGUARD" "$(bash_main "$c")"
+done <<'SUBALLOW'
+gh pr view 1 | jq .title
+gh pr list && gh issue list
+gh pr list || echo none
+gh pr view 1; echo $?
+gh pr view 1; echo ${HOME}
+gh pr view 1 --json title --jq '.title # x'
+gh pr list --search 'is:open #12'
+gh issue list --search "fix #12"
+gh pr view 1 2>&1 | head -n 3
+if [ -f x ]; then gh pr view 1; fi
+[ -f x ] && gh pr view 1
+[[ -f x ]] && gh pr view 1
+for n in 1 2 3; do gh pr view 1; done
+! gh pr view 1
+SUBALLOW
+expect ALLOW "write tier: a # inside double quotes near a write call" "$GHGUARD" "$(gh_as junior-developer 'gh pr create --title "Fix #12" --body '"'"'see #3'"'"'')"
+expect ALLOW "write tier: a multi-line single-quoted body near a write call" "$GHGUARD" "$(gh_as junior-developer "gh pr create --title t --body 'line one${NL}<<X${NL}# not a comment${NL}\$(x)'")"
+expect ALLOW "read tier: a multi-line single-quoted --jq near a read call" "$GHGUARD" "$(bash_main "gh pr view 1 --json title --jq '.title${NL}| ascii_downcase'")"
+echo "== gh-guard.sh: the subset rule, a command that cannot hold gh is not read at all (ALLOW)"
+while IFS= read -r c; do
+  expect ALLOW "no gh in it: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+done <<'NOGH'
+ls # list the files
+echo $(date) `date` ${HOME:-x}
+(cd /tmp && ls)
+{ ls; }
+echo a#b $# gh.log
+cat <<EOF > notes.txt
+a[0]=x ls
+NOGH
+expect ALLOW "a commit message heredoc with no gh word"  "$GHGUARD" "$(gh_as junior-developer "git commit -m \"\$(cat <<'EOF'${NL}fix: tidy${NL}EOF${NL})\"")"
+echo "== gh-guard.sh: the trigger. ANSI-C quoting with a backslash, and a glob that could match gh, make a command readable-or-refused"
+expect DENY  "ANSI-C octal spells gh"                   "$GHGUARD" "$(gh_as junior-developer "\$'g\\150' pr merge 1")"
+expect DENY  "ANSI-C hex spells gh"                     "$GHGUARD" "$(gh_as junior-developer "\$'\\x67h' pr merge 1")"
+expect DENY  "a glob that could match gh as the command word, no gh word" "$GHGUARD" "$(gh_as junior-developer '/usr/bin/g? pr merge 1')"
+expect DENY  "a bare * with a comment: refused (the * could match gh, so the command is read, and the # is outside the subset)" "$GHGUARD" "$(gh_as junior-developer 'ls * # all files')"
+expect ALLOW "a glob that cannot match gh with a comment" "$GHGUARD" "$(gh_as junior-developer 'ls *.md # docs')"
+expect ALLOW "a lone [ is the test command, not a glob"  "$GHGUARD" "$(gh_as junior-developer 'if [ -f x ]; then ls; fi')"
+expect ALLOW "an unclosed [ in a path is literal"        "$GHGUARD" "$(gh_as junior-developer 'ls a[b # note')"
+echo "== gh-guard.sh: a control character in the command does not hang the reader"
+expect ALLOW "SOH and STX in a command with no gh"       "$GHGUARD" "$(gh_as junior-developer "echo x$(printf '\001\002')y")"
+expect ALLOW "SOH and STX near a read call"              "$GHGUARD" "$(gh_as junior-developer "gh pr view 1 '$(printf '\001')'")"
+
+echo "== gh-guard.sh: the trigger reads text as the shell does (senior fix round 2): line continuation, empty \$'' and \$\"\", brace expansion, POSIX classes"
+# Each of these builds the name gh with no gh word in the text. All were run in a real shell, with a stand-in for gh:
+# the gh line runs there.
+TRG1="g${BS}${NL}h pr merge 1"
+TRG2="\"g${BS}${NL}h\" pr merge 1"
+TRG3="gh${BS}${NL} pr merge 1"
+TRG4="g\$''h pr merge 1"
+TRG5="g\$\"\"h pr merge 1"
+TRG6="env -u {,g}h pr merge 1"
+TRG7="env -u {1..2}h pr merge 1"
+TRG8="[[:lower:]]h pr merge 1"
+TRG9="[[:alpha:]g]h pr merge 1"
+TRG10="g${BS}${NL}${BS}${NL}h pr merge 1"
+TRG11="echo \$'a${BS}${NL}'; g\$'h' pr merge 1"
+for v in TRG1 TRG2 TRG3 TRG4 TRG5 TRG6 TRG7 TRG8 TRG9 TRG10 TRG11; do
+  eval "cmd=\$$v"
+  expect DENY "write tier refuses $v" "$GHGUARD" "$(gh_as junior-developer "$cmd")"
+  expect DENY "read tier refuses $v"  "$GHGUARD" "$(bash_main "$cmd")"
+done
+expect ALLOW "a line continuation with no gh in it"            "$GHGUARD" "$(gh_as junior-developer "echo hi${BS}${NL}there")"
+expect ALLOW "an empty \$'' with no gh in it"                  "$GHGUARD" "$(gh_as junior-developer "echo a\$''b")"
+expect ALLOW "a POSIX class glob that cannot match gh (ls [[:upper:]]*.md)" "$GHGUARD" "$(gh_as junior-developer 'ls [[:upper:]]*.md # docs')"
+expect ALLOW "a POSIX class glob that cannot match gh (two characters)" "$GHGUARD" "$(gh_as junior-developer 'ls [[:lower:]]x # note')"
+expect DENY  "a bracket set that is a gh match, [!x]h, with a comment" "$GHGUARD" "$(gh_as junior-developer 'ls [!x]h # note')"
+expect DENY  "a set with a leading ] that could match, []g]h"   "$GHGUARD" "$(gh_as junior-developer '[]g]h pr merge 1')"
+expect_reason "the reason names a gh word as the trigger"      "$GHGUARD" "$(gh_as junior-developer 'gh pr view 1 # note')" "it has a gh word"
+expect_reason "the reason names a brace expansion as the trigger" "$GHGUARD" "$(gh_as junior-developer 'echo {a,b}')" "brace expansion"
+expect_reason "the reason names a glob as the trigger"         "$GHGUARD" "$(gh_as junior-developer 'ls * # all')" "glob that could match"
+expect_reason "the reason names ANSI-C quoting as the trigger" "$GHGUARD" "$(gh_as junior-developer "printf \$'a${BS}n' # x")" "ANSI-C quoting"
+expect_reason "the reason suggests git commit -F for text that only names gh" "$GHGUARD" "$(gh_as junior-developer 'echo gh # x')" "git commit -F"
+echo "== gh-guard.sh: the brace trigger ignores nesting, quotes and escapes (senior round 3, C1): a { then , or .. then }"
+# Each builds the name gh in bash (stand-in gh run in a real shell) with a brace, a quoted brace, an escaped brace or an
+# expansion inside the outer braces.
+BR1='{g,{}}h pr merge 1'
+BR2='{g,{x}}h pr merge 1'
+BR3='{g,${HOME}}h pr merge 1'
+BR4='{g,\{}h pr merge 1'
+BR5="{g,'{'}h pr merge 1"
+BR6='{g,}h pr merge 1'
+BR7='{x,{g,y}}h pr merge 1'
+for v in BR1 BR2 BR3 BR4 BR5 BR6 BR7; do
+  eval "cmd=\$$v"
+  expect DENY "write tier refuses $v" "$GHGUARD" "$(gh_as junior-developer "$cmd")"
+  expect DENY "read tier refuses $v"  "$GHGUARD" "$(bash_main "$cmd")"
+done
+expect_reason "BR1 names a brace expansion as the trigger" "$GHGUARD" "$(gh_as junior-developer "$BR1")" "brace expansion"
+echo "== gh-guard.sh: the brace trigger, paired cases. Without a later , or .. and }, a command is not read"
+while IFS= read -r c; do
+  expect ALLOW "write tier allows: $c" "$GHGUARD" "$(gh_as junior-developer "$c")"
+  expect ALLOW "read tier allows: $c"  "$GHGUARD" "$(bash_main "$c")"
+done <<'BRPAIR'
+echo {a # a comment
+echo a,b # a comment
+echo }, { # a comment
+echo {a} # a comment
+echo }a,{ # a comment
+echo $(date) {a # a comment
+BRPAIR
+echo "== gh-guard.sh: the brace trigger, what it now reads (extra refusals, named in the header)"
+expect DENY  "a substitution holding awk braces and a comma"   "$GHGUARD" "$(gh_as junior-developer 'echo $(awk '"'"'{print $1,$2}'"'"' f)')"
+expect DENY  "a heredoc commit body with braces and a comma"   "$GHGUARD" "$(gh_as junior-developer "git commit -m \"\$(cat <<'EOF'${NL}fix {a,b}${NL}EOF${NL})\"")"
+expect ALLOW "awk braces and a comma, quoted, no unsafe syntax" "$GHGUARD" "$(gh_as junior-developer "awk '{print \$1,\$2}' f")"
+expect ALLOW "JSON in curl -d, quoted"                          "$GHGUARD" "$(gh_as junior-developer "curl -d '{\"a\":1,\"b\":2}' http://localhost/x")"
+expect ALLOW "git commit -F, the workaround"                    "$GHGUARD" "$(gh_as junior-developer 'git commit -F msg.txt')"
+echo "== gh-guard.sh: continuation edge cases"
+expect DENY  "g, two backslashes, newline, h: read as gh (over-read, errs toward refusal)" "$GHGUARD" "$(gh_as junior-developer "g${BS}${BS}${NL}h pr merge 1")"
+CRC="$(printf '\r')"
+expect ALLOW "g, backslash, CR, newline, h is not a continuation in the shell, and is not joined" "$GHGUARD" "$(gh_as junior-developer "g${BS}${CRC}${NL}h pr merge 1")"
+echo "== gh-guard.sh: printf -vNAME, attached"
+expect DENY  "printf -vPATH before gh"                          "$GHGUARD" "$(gh_as junior-developer 'printf -vPATH /x; gh pr view 1')"
+expect DENY  "printf -vGH_HOST before gh"                       "$GHGUARD" "$(gh_as junior-developer 'printf -vGH_HOST x; gh pr view 1')"
+expect ALLOW "printf -vx before gh"                             "$GHGUARD" "$(gh_as junior-developer 'printf -vx %s 1; gh pr view 1')"
+echo "== gh-guard.sh: a redirect digit is a descriptor only as a whole word (a1>x is the word a1)"
+expect ALLOW "word a1 then a redirect: the argument is notes.pem1, not notes.pem" "$GHGUARD" "$(gh_as junior-developer 'gh issue comment 1 --body-file notes.pem1>out')"
+expect DENY  "a whole-word 2> after a secret path is still a redirect, the path is read" "$GHGUARD" "$(gh_as junior-developer 'gh issue comment 1 --body-file notes.pem 2>out')"
+expect DENY  "gh pr merge 1>out is still refused (1> is a descriptor)" "$GHGUARD" "$(gh_as junior-developer 'gh pr merge 1>out')"
+expect DENY  "gh pr merge a1>out is refused"                    "$GHGUARD" "$(gh_as junior-developer 'gh pr merge a1>out')"
+echo "== gh-guard.sh: printf -v and read set a variable like an assignment"
+expect DENY  "printf -v PATH before gh"                         "$GHGUARD" "$(gh_as junior-developer 'printf -v PATH /x; gh pr view 1')"
+expect DENY  "read PATH before gh"                              "$GHGUARD" "$(gh_as junior-developer 'read PATH; gh pr view 1')"
+expect DENY  "read -r GH_HOST before gh"                        "$GHGUARD" "$(gh_as junior-developer 'read -r GH_HOST; gh pr view 1')"
+expect ALLOW "read of an ordinary name, gh after"               "$GHGUARD" "$(gh_as junior-developer 'read -r x; gh pr view 1')"
+expect ALLOW "printf -v of an ordinary name, gh after"          "$GHGUARD" "$(gh_as junior-developer 'printf -v x %s 1; gh pr view 1')"
+expect ALLOW "printf of the text PATH, gh after"                "$GHGUARD" "$(gh_as junior-developer "printf '%s' PATH; gh pr view 1")"
+
+echo "== gh-guard.sh: W-b the raw check (no jq) reads an escaped backslash before n as a break, and gh.log is not gh"
+GHNOJQ4="$(mktemp -d)"
+tools_path "$GHNOJQ4" sh cat awk tr grep sed dirname basename
+control "no-jq (gh-guard W-b)" "$GHNOJQ4" jq sh cat awk tr grep sed dirname basename
+RUN_PATH="$GHNOJQ4"
+expect_raw DENY  "no jq: an escaped backslash before n is read as a break (errs toward refusal)" "$GHGUARD" '{"tool_name":"Bash","tool_input":{"command":"echo x'"${BS}${BS}"'ngh pr view 1"}}'
+expect_raw ALLOW "no jq: gh.log is a file name, not gh"                                        "$GHGUARD" '{"tool_name":"Bash","tool_input":{"command":"cat gh.log"}}'
+# JSON for a backslash then a newline is backslash, backslash, backslash, n.
+expect_raw DENY  "no jq: g, backslash-newline, h is gh (senior round 2, C1)" "$GHGUARD" '{"tool_name":"Bash","tool_input":{"command":"g'"${BS}${BS}${BS}"'nh pr merge 1"}}'
+expect_raw DENY  "no jq: the same inside double quotes"                         "$GHGUARD" '{"tool_name":"Bash","tool_input":{"command":"'"${BS}"'"g'"${BS}${BS}${BS}"'nh'"${BS}"'" pr merge 1"}}'
+expect_raw DENY  "no jq: g\$''h is gh"                                          "$GHGUARD" '{"tool_name":"Bash","tool_input":{"command":"g$'"''"'h pr merge 1"}}'
+expect_raw DENY  "no jq: g\$\"\"h is gh"                                        "$GHGUARD" '{"tool_name":"Bash","tool_input":{"command":"g$'"${BS}"'"'"${BS}"'"h pr merge 1"}}'
+expect_raw ALLOW "no jq: a continuation with no gh in it"                       "$GHGUARD" '{"tool_name":"Bash","tool_input":{"command":"echo hi'"${BS}${BS}${BS}"'nthere"}}'
+expect_raw DENY  "no jq: a plain newline still breaks a word (echo x, newline, gh)" "$GHGUARD" '{"tool_name":"Bash","tool_input":{"command":"echo x'"${BS}"'ngh pr view 1"}}'
+RUN_PATH=""
+rm -rf "$GHNOJQ4"
 
 # ---------------------------------------------------------------------------------------
 echo "== qa-guard.sh"

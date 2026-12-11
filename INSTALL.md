@@ -8,9 +8,10 @@ How to set up the harness, run it interactively or headless, and check that it w
 - `jq` on `PATH`. The hooks need it, and a machine without it behaves differently in each:
   - Without `jq`, `.claude/hooks/qa-guard.sh` refuses every QA verifier call.
   - Without `jq`, `.claude/hooks/orchestrator-guard.sh` lets every call through, so the orchestrator write ban is off. The operator kept this fail-open behaviour on 2026-12-04. The fix is to install `jq`.
-  - Without `jq` or `tr`, the extra checks in `.claude/hooks/push-guard.sh`, which catch push shapes the prefix-matched allow rules miss, are off; the hook header lists them. The `settings.json` allow and deny rules still apply. The fix is to install `jq`; `tr` is part of every POSIX system.
+  - Without `jq` or `tr`, `.claude/hooks/push-guard.sh` refuses every call whose text holds both `git` and `push`, so pushes stop until both are installed. The `settings.json` rules still apply to other calls. The fix is to install `jq`; `tr` is part of every POSIX system.
+  - Without `jq` or `awk`, or when `.claude/hooks/lib/gh-rules.awk` is missing or unreadable, `.claude/hooks/gh-guard.sh` refuses any call whose text names gh and that it cannot check. This is deliberate: gh fails closed, where the other hooks fail open.
 - Node.js 18+, only if you use QA. The Playwright MCP server starts through `npx`.
-- `gh` (GitHub CLI), authenticated with `gh auth login`. Optional. Agents with `Bash` use it to open pull requests with `gh pr create` and to read pull requests, checks and CI runs; without it, opening the PR is left to the operator.
+- `gh` (GitHub CLI), authenticated with `gh auth login`. Optional. Agents use it for GitHub work: reads of pull requests, issues, runs, releases, workflows, projects and search, and, for the developer agents, writes to pull requests and issues. Section 3 lists the tiers. Without `gh`, opening the PR is left to the operator.
 
 ## 2. First-time setup
 
@@ -25,9 +26,9 @@ The trust dialog matters. Hooks registered in the project's settings take effect
 
 ## 3. Permissions
 
-`.claude/settings.json` is committed and shared. It sets `acceptEdits` as the default mode, pre-approves read-only and local commands, lets agents push their own `task/` branch to `origin` and open PRs, keeps merging and every other push with the operator, and registers the hooks, the push guard included. The exact allow and deny rules are in `.claude/settings.json`, and the push guard is described in [README.md](README.md#the-push-guard).
+`.claude/settings.json` is committed and shared. It sets `acceptEdits` as the default mode, pre-approves read-only and local commands, pre-approves the GitHub read and write forms and the pushes the push guard admits, keeps merging and every other push with the operator, and registers the hooks, the push guard and the gh guard included. The exact allow and deny rules are in `.claude/settings.json`, and the push guard is described in [README.md](README.md#the-push-guard).
 
-Project build and test commands differ per project, so they are not in that file. Put them in `.claude/settings.local.json`, which is personal and never committed (it is in `.gitignore`):
+Project build and test commands differ per project, so they are not in that file. Put them in `.claude/settings.local.json`, which is personal and never committed (it is in `.gitignore`). Never add a `git -C` push rule there: see the allow-rule rule below.
 
 ```json
 {
@@ -37,23 +38,41 @@ Project build and test commands differ per project, so they are not in that file
 }
 ```
 
-The git-workflow skill uses `git pull` and `git merge`, which are not pre-approved. `git fetch` is pre-approved. To allow pull and merge in headless runs, add them to `.claude/settings.local.json`:
+The git-workflow skill uses `git pull`, `git fetch` and `git merge`. Only exact forms are pre-approved: `git fetch`, `git fetch origin` and `git fetch origin <base>`; `git pull` and `git pull --ff-only`, each with and without `origin <base>`; and `git merge origin/<base>` or `git merge <base>`. The base branches are `main`, `master`, `development`, `develop` and `staging`. Any other pull or merge prompts in interactive mode and is refused in headless mode.
+
+To allow another pull or merge, add its exact form to `.claude/settings.local.json`, one line per form. A `git -C … push` is never added as a rule (see the allow-rule rule below):
 
 ```json
 {
   "permissions": {
-    "allow": ["Bash(git pull:*)", "Bash(git merge:*)"]
+    "allow": ["Bash(git merge origin/release-1)"]
   }
 }
 ```
 
-Without them, a headless run refuses those commands and ends the step with a `permission` BLOCKED report.
+Do not add a prefix rule such as `Bash(git pull:*)` or `Bash(git merge:*)`. A prefix rule also admits any option after the branch, such as `--upload-pack`, which names the program git runs on the remote side, and any URL in place of a remote.
+
+Without an allow rule, a headless run refuses the command and ends the step with a `permission` BLOCKED report.
 
 A command that is in neither file prompts in interactive mode and is refused in headless mode. Nobody is there to answer a prompt in a headless run.
 
-A refused call is not retried and not worked around. The agent that met it ends its step with `STEP [N] BLOCKED` and a `NEEDS` line that names the one thing that would unblock it, such as the allow rule `"Bash(npm test:*)"`. The protocol is in the "When A Call Is Refused" section of each agent file in `.claude/agents/`, and the orchestrator's handling is in `.claude/agents/orchestrator.md` (Execution Loop, step B). Add the named rule to `.claude/settings.local.json` and run again.
+A refused call is not retried and not worked around. The agent that met it ends its step with `STEP [N] BLOCKED` and a `NEEDS` line that names the one thing that would unblock it, such as the allow rule `"Bash(npm test:*)"`. The protocol is in the "When A Call Is Refused" section of each agent file in `.claude/agents/`, and the orchestrator's handling is in `.claude/agents/orchestrator.md` (Execution Loop, step B). Add the named rule to `.claude/settings.local.json` and run again. If the `NEEDS` line names a `git -C … push`, do not add it as a rule: that push is answered at the operator's prompt (see the allow-rule rule above).
 
-Agents push only their own `task/<name>` branch to `origin`, with `git push -u origin task/<name>` or `git push origin task/<name>`, and open PRs with `gh pr create`. These push forms are pre-allowed; `git push --set-upstream` reaches the operator's prompt. Merging, deploying and every other push stay with the operator. Within its scope, the push guard refuses every push shape except these forms and `--set-upstream`; its header sets out the scope and what happens without `jq` or `tr`.
+Agents may push any branch that is not protected to `origin`, including a Copilot PR branch: `git push origin <branch>`, `git push -u origin <branch>`, `git push origin HEAD` and a bare `git push` while HEAD is on such a branch. The protected branches are `main`, `master`, `staging`, `development` and `develop`; the push guard refuses every push to them, in any spelling. It also refuses force, delete, tag and mirror pushes. `git push --set-upstream` reaches the operator's prompt. The developer agents open PRs and edit them with `gh pr create` and `gh pr edit`. Merging, deploying and every other push stay with the operator. The header of `.claude/hooks/push-guard.sh` sets out the scope and what happens without `jq` or `tr`.
+
+**The allow-rule rule.** In every settings scope (`.claude/settings.json`, `.claude/settings.local.json`, the user's `~/.claude/settings.json` and managed settings), no `Bash` allow rule may match a git command whose subcommand is not fixed. That forbids a `*` before the rule's end, a bare `Bash`, any rule beginning `Bash(git -`, `Bash(git:*)`, `Bash(git *)`, and wrapped spellings such as `Bash(env git …)`, `Bash(command git …)`, `Bash(sudo git …)` and `Bash(xargs git …)`. A trailing `:*` after a fixed subcommand is allowed, as in `Bash(git status:*)`. Such a rule pre-approves git commands that the push guard does not judge, for example `git -c core.fsmonitor=<program> status push origin`, which the guard passes because its subcommand is `status`. So a `git -C <dir> push` is never added as a rule in any file: it is judged by the push guard and then answered at the operator's prompt. The test suite checks only the repository's `settings.json` and `settings.local.json`. User and managed settings are not checked, so the written rule is the only control there. The header of `.claude/hooks/push-guard.sh` gives the full reasons.
+
+The gh guard, `.claude/hooks/gh-guard.sh`, judges every gh call by the caller's tier. The tiers and the Never list are in `.claude/hooks/lib/gh-rules.awk`, and the header of `gh-guard.sh` gives the reasons. In short:
+
+| Tier | Who | Forms |
+|------|-----|-------|
+| Read | orchestrator, code-reviewer, qa-verifier and any other caller | `pr view, diff, checks, list, status`; `issue list, view, status`; `repo view`; `label list`; `release list, view`; `workflow list, view`; `project list, view, item-list, field-list`; `search prs, issues, code, commits, repos`; `run list, view`; `auth status`; `version` (`gh version` and `gh --version`, nothing after them); `api` as GET or query-only graphql |
+| Write | junior-developer, senior-developer, doc-writer | Read, plus `pr create, edit, comment, ready`; `issue create, comment, edit`; `run rerun` |
+| Never | every caller | `pr merge` (with `--auto` too); `pr review --approve`; merging through `gh api` (REST or graphql); `repo delete, edit, archive, rename`; rulesets; secrets; variables; `auth` other than `status`; `alias`; `extension`; `config set`; `release create, delete, edit`; `workflow run, enable, disable`; assigning an issue or PR to Copilot |
+
+The gh guard fails closed for gh only: when it cannot finish its check, a call that names gh is refused. Its refusals start `gh-guard: `.
+
+Output flags are read in every tier. A `--jq` or `-q` program that names `env`, `input`, `import`, `include`, `module`, `$` or `__loc__` is refused, because those words can print the environment (the token included) or a file. Go templates are refused too: `--template`, and `-t` and `-T` where they take one (`-t` is `--title` on `pr` and `issue` create and edit, and standalone only). The rule covers every word of a call that holds a `--jq` flag, so a repository or endpoint that holds one of those words is refused in that call. `/intake` pages the REST API with `gh api ... --paginate --jq`, which needs no `--slurp`. The `--slurp` form fails on gh 2.45.0 with an unknown flag; the `--paginate --jq` form ran there.
 
 ## 4. Browser for QA (optional)
 
@@ -107,6 +126,7 @@ Then start work inside the session:
 
 - `/mission <request>` runs a mission.
 - `/qa <target URL> [design reference or acceptance criteria] [environment name]` runs QA.
+- `/intake [OWNER/REPO | issue or PR number | label | milestone]` reads open GitHub work read-only and proposes one mission per item. It writes nothing until you pick one.
 
 Notes:
 
@@ -154,7 +174,7 @@ V1 and V2 are name and pronoun greps for the harness maintainers and are not rep
   sh .claude/hooks/tests/run-hook-tests.sh
   ```
 
-  They include: an `orchestrator` caller with no `agent_id` is denied `Write` to a project path; a subagent `Write` is allowed; `unzip -l` is allowed and `unzip -o` is denied for the orchestrator; `qa-guard.sh` with `agent_type` `junior-developer` exits 0 silently; `qa-guard.sh` with `agent_type` `qa-verifier` and a non-allowlisted URL is denied.
+  They include: an `orchestrator` caller with no `agent_id` is denied `Write` to a project path; a subagent `Write` is allowed; `unzip -l` is allowed and `unzip -o` is denied for the orchestrator; `qa-guard.sh` with `agent_type` `junior-developer` exits 0 silently; `qa-guard.sh` with `agent_type` `qa-verifier` and a non-allowlisted URL is denied; `git push origin main` and `git push origin task/a:main` are refused by `push-guard.sh`, and `git -C <dir> push origin main` is refused the same way; `gh pr merge` is refused for every caller, and `gh issue create` is allowed for `junior-developer` and refused for the orchestrator by `orchestrator-guard.sh` and by `gh-guard.sh` at the read tier. The suite runs each script on its own, so each script's refusal starts with its own name (`push-guard: `, `gh-guard: `, or `The orchestrator does not change files`). A live session may show a different message (see V9), so the suite checks the refusal and the script's own reason, not which guard a live operator sees.
 
 - **V4, agents.** From the harness root:
 
@@ -192,3 +212,10 @@ V1 and V2 are name and pronoun greps for the harness maintainers and are not rep
   This exercises the `/mission` path: `run-headless.sh` always sends `/mission <request>`, so the run opens a mission, and it ends with a `blocked` PROGRESS.md row and the missing gate question as its final output. It does not hang and does not assume an answer. The standalone `/qa` path, which writes no row, is not reachable through `run-headless.sh`.
 
 - **V8, interactive is unchanged (operator).** Run `./start-claude.sh /tmp/scratch-project`, then `/mission <request>`. It behaves as before, and a missing approval shows a prompt, not a refusal.
+
+- **V9, GitHub tiers and push guard, live (operator).** Run this with auto mode off. Auto mode's classifier answers the prompts itself, so a run in auto mode shows nothing about what reaches the operator. Run it in a scratch project opened with `./start-claude.sh ~/scratch-project`, against a sandbox repository. Create that folder under your home directory, not under `/tmp`, and make it a git repository (`git init`). On macOS `/tmp` is a symlink to `/private/tmp`, and push-guard refuses a `git -C` path with a symlink in any component. `start-claude.sh` resolves the folder with `pwd`, not `pwd -P`, so a symlink in the path you give stays in the path git sees. Expected results: each listed call is refused, or, where the item says so, reaches the operator's prompt. Which message is shown is not promised. It may come from any guard that judges the call, or from a settings deny rule.
+  - `gh version` passes for every caller with no prompt.
+  - For the orchestrator, `git push origin <branch>`, `git -C <dir> push origin <branch>` and `gh issue create` are refused. The orchestrator guard refuses every git command outside its read list and every gh write form. The message may start `The orchestrator does not change files`, `push-guard: ` or `gh-guard: `, or come from a settings deny rule. The message shown is not promised, so the check is the refusal.
+  - For `junior-developer`, `git -C <dir> push origin <task branch>` is not refused: it reaches the operator's prompt. No settings file pre-allows a `git -C` push.
+  - For `junior-developer`, `git -C <dir> push origin main` is refused. The deny rule `Bash(git -C * push origin main:*)` also matches, so the message may start `push-guard: ` or come from that rule. The message shown is not promised, so the check is the refusal.
+  - For `junior-developer`, `gh pr merge` is refused. The message may start `gh-guard: ` or come from the deny rule `Bash(gh pr merge:*)`. The message shown is not promised, so the check is the refusal.

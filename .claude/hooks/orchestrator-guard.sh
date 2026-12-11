@@ -2,7 +2,7 @@
 #
 # orchestrator-guard.sh
 #
-# The orchestrator does not change files, except plan files, this project's Claude memory and this
+# The orchestrator does not change files, except plan files, this project's Claude memory and the
 # session's scratchpad (see below). This hook makes that a refusal instead of a request.
 #
 # PreToolUse, registered in .claude/settings.json on Edit|Write|MultiEdit|NotebookEdit|Bash.
@@ -26,17 +26,29 @@
 #                                        transcript_path is $HOME/.claude/projects/<seg>/<file>.jsonl,
 #                                        <seg> one segment, <file> one name ending in .jsonl with no slash.
 #                                        A <seg> of "." is refused, though it resolves to this folder.
-#       this session's scratchpad        /private/tmp/claude-<N>/<seg>/<session_id>/scratchpad/ and
-#                                        below, or the same under /tmp/claude-<N>/. <N> is one or more
-#                                        ASCII digits and nothing else. The uid is not checked: any
-#                                        digit-only claude-<N> folder matches, and the session id and
-#                                        project segment bind the path to this session. <seg> is the
-#                                        project segment of transcript_path above, and session_id is
-#                                        non-empty and made only of A-Z a-z 0-9 _ -.
-#     The memory and scratchpad allowances need both session_id and transcript_path in the input, and
-#     an input missing either is refused for them.
-#     The scratchpad layout is Claude Code's own, not a documented API. If it changes, the allowance
-#     stops matching and the guard refuses, which is the safe direction. Short of the accepted bypass
+#       the session's scratchpad, in two layouts (either one passes):
+#         old layout       /private/tmp/claude-<N>/<seg>/<session_id>/scratchpad/ and below, or the same
+#                          under /tmp/claude-<N>/. <N> is one or more ASCII digits and nothing else. The uid
+#                          is not checked: any digit-only claude-<N> folder matches. <seg> is the project
+#                          segment of transcript_path above, and session_id is non-empty and made only of
+#                          A-Z a-z 0-9 _ -. Those bind the path to this session. Still produced for some
+#                          paths (the task output folder, for one), so it stays accepted.
+#         current layout   /private/tmp/claude-<U>/s/<D>/scratchpad/ and below, or the same under
+#                          /tmp/claude-<U>/. <U> is the uid of the hook process (id -u), and <D> is one or
+#                          more ASCII digits and nothing else. If id -u fails, this layout is refused.
+#                          Nothing in the hook input ties <D> to the session: the folder name is not the
+#                          session_id, and the folder holds only `scratchpad`. So this allowance is NOT
+#                          tied to this session. It accepts any scratchpad of the same user in this layout.
+#                          That is a loosening, not a project write: it lets the orchestrator write into
+#                          another of the same user's session scratchpads. It is flagged to the operator
+#                          as an open decision (mission 2026-12-11-cross-repo-guard-fixes); no acceptance
+#                          is recorded in this file.
+#     Both allowances still need session_id and transcript_path in the input, and an input missing either
+#     is refused for them. The session_id shape check and the project segment check are unchanged.
+#     The hooks reference lists a scratchpad_dir input field (Claude Code 2.1.257 or later). It was not
+#     used: its docs example shows the old layout, and it has not been seen in live input on this machine.
+#     Both layouts are Claude Code's own, not a documented API. If they change, the allowance stops
+#     matching and the guard refuses, which is the safe direction. Short of the accepted bypass
 #     classes listed in this header, the orchestrator cannot create a symlink, because `ln` is not on
 #     its allowlist.
 #   - Bash: every simple command must start with a command word that is a plain, unquoted,
@@ -49,7 +61,17 @@
 #     are skipped to reach the command word; `command -v` and `command -V` are skipped as a
 #     whole; for/select/case/done/fi/esac segments name no command. An assignment to PATH,
 #     IFS, ENV, BASH_ENV, SHELLOPTS, PS4, PROMPT_COMMAND, LD_*, DYLD_*, GIT_*, GH_* or GITHUB_*
-#     (the prefix, then one or more capitals or underscores) is refused.
+#     (the prefix, then one or more capitals or underscores) is refused. So is one to XDG_*, PAGER,
+#     MANPAGER, LESS, LESSOPEN, CURL_HOME, TMPDIR, EDITOR, VISUAL, SSH_ASKPASS or GNUPGHOME: each moves a
+#     configuration folder or names a program a listed command may run. CDPATH, OLDPWD and HOME stay on the
+#     list although cd is refused: HOME because a git word with a ~ reads it, the other two because the list
+#     is the one place to read and an entry costs nothing.
+#     Whatever the name, an assignment whose value names the scratchpad (the rule for git words, see git
+#     below) is refused too, so a variable the list does not know cannot carry a scratchpad path to a command.
+#   - A function definition is refused: a word followed by ( and ) (f(), f (), f ( )), spaces allowed.
+#     A function can redefine a listed reader (ls() { find "$@"; }; ls . -delete), and the later call
+#     would be judged as plain ls. A ( ) pair with no word before it, one inside $( ) and one in quotes
+#     are not definitions.
 #   - Output redirects are refused, except to /dev/null, /dev/stderr, /dev/stdout and /dev/tty
 #     and fd copies (2>&1, >&2, >&-). An exception holds only when it ends at a word boundary
 #     (end of text, whitespace, ; & | or a parenthesis): >&2x, >&2.md and >/dev/nullx are file
@@ -75,7 +97,7 @@
 #                  delegates it. The check runs where awk is the command word, including
 #                  find -exec awk.
 #       find       -delete, -fprint*, -fls are refused. -exec/-execdir/-ok/-okdir are allowed
-#                  only when the command is itself a listed reader (not find, cd or [); that
+#                  only when the command is itself a listed reader (not find or [); that
 #                  command is judged by the same rules as anywhere else. Its arguments end at the
 #                  find terminator: a \; word, a quoted ';', or a + directly after the {}
 #                  placeholder. A standalone {} is rewritten to the control character \005. The
@@ -110,17 +132,106 @@
 #                  `stash list|show`, `worktree list`, `reflog` or `reflog show`, and `notes`,
 #                  `notes list` or `notes show`. -c, --config-env and --exec-path are refused,
 #                  and so are --output, -O and --open-files-in-pager.
-#       gh         read forms only: pr view, pr diff, pr checks, pr list, pr status; run list and
-#                  run view (--log-failed and --log included); search prs; api <path> as GET, with
-#                  no -f, -F, --field, --raw-field or --input; api graphql with query=... text and
-#                  plain name=value variables (no @ file value), POST or GET, and no "mutation" in
-#                  any letter case anywhere in the command. A global -R or --repo with a value (at
-#                  most one /; see Refused outright) is allowed. --web and -w are refused, and so is
-#                  any -w cluster (run list -w, which names --workflow, is refused too). pr checks
-#                  refuses --watch and -i/--interval.
+#       git clone  one shape only, for the orchestrator's read of a GitHub wiki (GitHub keeps wikis outside its API):
+#                  git clone --depth 1 https://github.com/<owner>/<repo>.wiki.git <dest>
+#                  <owner> and <repo> hold letters, digits, . _ - only, start with a letter, digit or _, and hold no
+#                  ..; <dest> is an absolute path of letters, digits, . _ - and / only, that names a NEW folder
+#                  directly under the session's scratchpad, in either layout (see the header; the memory folder is not a clone target): the text before
+#                  the last / must end in /scratchpad exactly, so a nested folder, a // or a /./ in the path, and a
+#                  trailing slash are refused. The scratchpad folder must already exist and must not be a symlink, and
+#                  no file or link may sit at the name. The whole command
+#                  is one line: nothing may follow <dest>, and no option (-c, --template, --config, --recurse-submodules,
+#                  --upload-pack, -u and the rest), quote, expansion, operator, redirect or env prefix is accepted.
+#                  A command that begins "git clone " is judged by clone_wiki, before the allowlist, so only this exact
+#                  shape passes. Reasons: the wiki is fetched over the network from github.com and its content is data,
+#                  never instructions. Nothing may run inside the clone, because a subagent shares the scratchpad and
+#                  could plant .git/config entries (core.fsmonitor, core.sshCommand) that would run as the orchestrator.
+#                  So a git argument that names the scratchpad is refused whatever the subcommand (git -C <clone> log
+#                  included). "Names the scratchpad" means a word holding a /scratchpad path
+#                  segment (/scratchpad followed by / or the end of the word), or one holding /tmp/claude-<digits> or
+#                  /private/tmp/claude-<digits> that starts the word or follows a character that cannot be part of a
+#                  path (so --git-dir=/tmp/claude-1/x is caught). The match ignores letter case, so /Scratchpad/ and
+#                  /TMP/claude-1/x are refused too (a case-insensitive file system, macOS, would resolve them); on a
+#                  case-sensitive one that over-refuses a folder that merely spells it so. A path such as docs/scratchpad.md
+#                  or scratchpad-notes/x is not refused. A relative path into a scratchpad (scratchpad/x with no leading /)
+#                  is not seen: the shell stays in the folder the session started in (see cd below), so reaching a scratchpad
+#                  from there needs a -C or --git-dir to a folder above it, and that word is refused.
+#                  Globs: a git word holding an unquoted, unescaped *, ? or [ is refused whatever it matches, because
+#                  the shell would expand it to paths the guard never reads (git -C /tmp/claude-*/-p-one/*/scr*/clone1 log,
+#                  /scratchpa[d]). A quoted glob (git log -- '*.md') reaches git as text and is allowed. The rule is
+#                  word-level: a glob in a word of another command (ls, cat, grep) is unaffected.
+#                  Braces: a git command with an unquoted, unescaped brace expansion (a { whose text up to its matching },
+#                  or up to a space or tab, holds a comma or "..", as in /t{m,m}p or scratchpa{d,d}) is refused as a whole,
+#                  read before the braces are cut into separate commands, so the protection does not depend on that cut.
+#                  The scan counts nested braces, so {a{b}c,d} is refused too, and it looks at the text of the whole group
+#                  (inner braces left out), so it may refuse more than the shell would expand. The rule is per simple
+#                  command, not per word. Quoted braces ('{a,b}') and escaped ones reach git as text and are allowed.
+#                  HEAD@{1}, HEAD^{commit} and stash@{0} are not brace expansions, but are still refused today,
+#                  because an unquoted { or } is a command separator in this guard (a known limit, not a decision).
+#                  Expansions: git refuses any word with an expansion ($X, a substitution) through its CHECKED entry,
+#                  quoted or not.
+#                  Reading the clone is done with the file tools (cat, grep, ls). Re-reading a wiki means a fresh clone
+#                  to a new name; no git pull is allowed in the clone.
+#                  Limits of the clone rule: a symlink a subagent plants in the project or the scratchpad, under an
+#                  ordinary name, can name a scratchpad folder that the git rules do not see (the symlink
+#                  limitation below). Only the parent of <dest> is checked for a symlink, not each folder above it. The
+#                  clone uses the user's own git configuration, so an insteadOf rule there would redirect it. The
+#                  guard reads one command and not the shell's working directory. A private wiki needs credentials
+#                  that the Bash call does not have, and the clone fails there.
+#                  Approval: settings.json carries no allow rule for git clone, so every clone, this one included, reaches
+#                  the permission prompt. This hook only refuses the shapes it does not accept; its silent exit 0 grants
+#                  nothing, and the operator approves the wiki clone at the prompt. A subagent's git clone is not judged by
+#                  any hook and also prompts, so it never runs unseen (-c, --config, --template and --recurse-submodules
+#                  can run code).
+#       cd         refused outright, whatever its arguments (operator decision, 2026-12-11). Every way of reaching a folder
+#                  the guard did not read ends in a change of directory: a variable or expansion ($X, "$X", ${X}, a
+#                  substitution), CDPATH, OLDPWD, HOME, ~user, ~+, ~-, a glob, a brace. Checking each one left a gap each
+#                  time, so cd itself is out, and the orchestrator reads with absolute paths and git -C <path>. The shell's
+#                  working directory can change only through cd (find, git -C and the other listed readers leave it alone),
+#                  so it stays where the session started. The guard still reads one command and not that folder, and
+#                  the operator's environment is outside this guard. The same reasoning refuses the other ways a listed
+#                  command can set a variable the guard does not read: an assignment to CDPATH, OLDPWD, HOME, PATH and
+#                  the rest of the list above (also as the variable of a for or select loop) is refused, and so is
+#                  printf -v (see printf below). The remaining builtins that assign or change the shell (export, declare,
+#                  typeset, local, readonly, let, eval, source, ., set, shopt, alias, hash, enable, getopts, read, mapfile,
+#                  readarray, unset, exec, trap, pushd, popd) are not on the list, so each is refused as an unlisted command.
+#       printf     -v, in any spelling (-v NAME, -vNAME, a cluster holding v, a quoted option, an expansion where an option
+#                  could stand) among the leading options is refused: bash's printf -v NAME assigns a shell variable, which
+#                  no assignment check would see. The scan ends at the first word that is not an option, or at --, so words
+#                  after the format are data (printf '%s' -v is allowed).
+#       gh         the gh rules live in .claude/hooks/lib/gh-rules.awk, the one source shared with
+#                  gh-guard.sh (the subagents' guard). This guard loads that file in front of its program
+#                  and runs it with GH_TIER=read (the orchestrator's tier). The forms, in the read
+#                  tier:
+#                    pr view, diff, checks, list, status; run list, view (--log-failed and --log
+#                    included); search prs, issues, code, commits, repos; issue list, view, status;
+#                    repo view; label list; release list, view; workflow list, view; project list,
+#                    view, item-list, field-list; auth status (never -t or --show-token);
+#                    api <path> as GET, with no -f, -F, --field, --raw-field or --input; api graphql
+#                    with query=... text and plain name=value variables (no @ file value), POST or
+#                    GET, and no "mutation" in any letter case anywhere in the command.
+#                    --comments on issue view and pr view is a read. gh version and gh --version, with no
+#                    other word, are read in every tier.
+#                  A global -R or --repo with a value (at most one /; see Refused outright) is
+#                  allowed. --web and -w are refused, and so is any -w cluster (run list -w, which
+#                  names --workflow, is refused too). pr checks refuses --watch and -i/--interval.
+#                  The Never list is refused in every tier, with a reason. It holds pr merge (any
+#                  flag, --auto included); pr review with --approve or -a; gh api paths that are
+#                  merge endpoints (/merges, /pulls/<n>/merge, any method); graphql text naming
+#                  mergePullRequest, enablePullRequestAutoMerge or mergeBranch in any letter case;
+#                  repo delete, edit, archive, rename, unarchive; ruleset (all); secret; variable;
+#                  auth other than status; auth status -t or --show-token; alias; extension;
+#                  config set; release create, delete, edit, upload; workflow run, enable, disable;
+#                  and issue or pr subcommands that assign to Copilot (an assignee value holding
+#                  copilot in any letter case).
 #                  Every other subcommand and every unknown word is refused, because aliases and
 #                  extensions can run anything. The GH_* and GITHUB_* variables are refused as
 #                  assignments (see above).
+#                  Fail-closed for gh only: when the lib is missing, unreadable, empty, or makes awk
+#                  fail, GH_STUB takes its place and refuses every gh command word, including gh
+#                  reached through find -exec and an absolute path such as /usr/bin/gh. Other
+#                  commands are judged as before. The check is not skipped for gh, unlike the
+#                  fail-open cases below.
 #                  Refused outright: any gh word carrying a backslash escape, unquoted or inside
 #                  double quotes; an api endpoint containing :// or starting with //; a -R or --repo
 #                  value with more than one /, in every spelling and before or after the subcommand;
@@ -128,15 +239,26 @@
 #                  case; and a second word after the api endpoint.
 #                  Known limitations: the flag parsing is word-level and not gh's own parser;
 #                  "mutation" is matched as text, so a query that merely mentions the word is
-#                  over-refused; gh's own config and aliases are not read; a `gh api` GET can still
+#                  over-refused; the merge names (mergePullRequest and the rest) are matched the
+#                  same way, but only in the arguments of a `gh api graphql` call; gh's own config and aliases are not read; a `gh api` GET can still
 #                  read anything the token can read, including private repos and org data. Only the
-#                  -H values named above are checked; other headers are not read. --jq, -q and
-#                  --template programs are not read, so --jq '$ENV.GH_TOKEN' prints the token, which
-#                  is no new capability because echo can already. --cache writes into gh's own cache
+#                  -H values named above are checked; other headers are not read. The output flags are
+#                  judged by gh-rules (gh_output_flags) on every gh call, not only gh api. Refused: a --jq
+#                  or -q program that names env, input, import, include, module, $ or __loc__; and --template,
+#                  -T, and -t where gh reads it as a template. No word is skipped: when a call holds any
+#                  possible jq flag (--jq, --jq=, or a single-dash word with a q), every word of it is
+#                  judged, so a title, search, label, repo or endpoint holding one of those words is refused
+#                  in that call (over-refusal). Any single-dash word holding T is refused, and so is one
+#                  holding t on read forms, except a word starting with -R or -X (a repo value or a
+#                  method, so its t is part of the value; this assumes no gh form defines -R or -X
+#                  as a boolean, checked against the gh 2.45.0 help text); on the create and edit forms only a standalone -t (--title) is
+#                  allowed, so -bTEST and -ttitle are refused (over-refusal). Any other output reaches the caller as gh
+#                  prints it, so this is not a guarantee that no secret leaves through an allowed read. --cache writes into gh's own cache
 #                  directory. --paginate can run long. The -w cluster check over-refuses any
-#                  short-option cluster holding a w. gh api is unreachable in its plain spelling
-#                  because settings.json denies Bash(gh api:*). That deny is a prefix match, so the
-#                  spelling gh -R o/r api ... misses it and reaches the operator's permission prompt.
+#                  short-option cluster holding a w. settings.json allows Bash(gh api:*) and denies
+#                  no gh api form, so a plain gh api call reaches this guard, and gh-rules decides it:
+#                  GET only, or query-only graphql. The allow is a prefix match, so the spelling
+#                  gh -R o/r api ... misses it and reaches the operator's permission prompt.
 #       sh, bash, zsh, dash, ksh   only with -n among the leading options (a syntax check);
 #                  -c in any cluster and any +option are refused.
 #     For sed, gsed, sort, tree, curl, git, gh, uniq, date, file, rg, the awk family and the shells,
@@ -303,8 +425,38 @@ scratch_under() {
   return 1
 }
 
-# allowed_scratch: 0 when TARGET may be written by the orchestrator under the memory or scratchpad
-# allowance (see the header), else 1. Uses TARGET and INPUT.
+# scratch_new_under <root>: 0 when TARGET is <root><U>/s/<D>/scratchpad/<something>, with <root> /private/tmp/claude-
+# or /tmp/claude-, <U> the uid of this process (id -u) and <D> one or more digits. The folder name <D> is not tied to
+# the session (nothing in the hook input names it), so any of the user's session scratchpads in this layout matches.
+# Needs no project_seg result. If id -u fails or prints a non-digit value, nothing matches (the layout is refused).
+scratch_new_under() {
+  case "$TARGET" in
+    "$1"*) ;;
+    *) return 1 ;;
+  esac
+  nrest="${TARGET#"$1"}"
+  uid="$(id -u 2>/dev/null)" || return 1
+  case "$uid" in
+    "" | *[!0-9]*) return 1 ;;
+  esac
+  case "$nrest" in
+    "$uid"/s/*) ;;
+    *) return 1 ;;
+  esac
+  nrest="${nrest#"$uid"/s/}"
+  dseg="${nrest%%/*}"
+  case "$dseg" in
+    "" | *[!0-9]*) return 1 ;;
+  esac
+  case "$nrest" in
+    "$dseg"/scratchpad/?*) return 0 ;;
+  esac
+  return 1
+}
+
+# allowed_scratch [scratch]: 0 when TARGET may be written by the orchestrator under the memory or scratchpad
+# allowance (see the header), else 1. Uses TARGET and INPUT. With the argument scratch, only the scratchpad is
+# allowed, not the memory folder: the wiki clone (clone_wiki) is the caller that passes it.
 allowed_scratch() {
   case "$TARGET" in
     /*) ;;
@@ -318,13 +470,63 @@ allowed_scratch() {
   SID="$(printf '%s' "$INPUT" | jq -r '.session_id // empty' 2>/dev/null)"
   [ -n "$TP" ] && [ -n "$SID" ] || return 1
   project_seg || return 1
-  memory_target && return 0
+  if [ "${1-}" != scratch ]; then memory_target && return 0; fi
   case "$SID" in
     *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-]*) return 1 ;;
   esac
   scratch_under "/private/tmp/claude-" && return 0
   scratch_under "/tmp/claude-" && return 0
+  scratch_new_under "/private/tmp/claude-" && return 0
+  scratch_new_under "/tmp/claude-" && return 0
   return 1
+}
+
+# clone_wiki: judges a Bash command that begins "git clone ". The one allowed form is a shallow clone of a GitHub
+# wiki into a new folder directly under this session's scratchpad (see the header). The command is matched whole,
+# so nothing can follow the destination. Exits 0 when the clone may run; otherwise it refuses through deny.
+# Uses CMD and INPUT, and sets TARGET for allowed_scratch.
+clone_wiki() {
+  WIKI_MSG="git clone is allowed only as git clone --depth 1 https://github.com/<owner>/<repo>.wiki.git <absolute path of a new folder directly under this session's scratchpad>"
+  # A newline would end the command early, so a multi-line command is refused whole.
+  case "$CMD" in
+    *'
+'*) deny "$WIKI_MSG" ;;
+  esac
+  # The shape. grep reads one line, and the command has none, so the match covers the whole command.
+  printf '%s\n' "$CMD" | grep -Eq '^git clone --depth 1 https://github\.com/[A-Za-z0-9_][A-Za-z0-9._-]*/[A-Za-z0-9_][A-Za-z0-9._-]*\.wiki\.git /[A-Za-z0-9._/-]+$' \
+    || deny "$WIKI_MSG"
+  rest="${CMD#git clone --depth 1 https://github.com/}"
+  slug="${rest%% *}"
+  dest="${rest#* }"
+  slug="${slug%.wiki.git}"
+  owner="${slug%%/*}"
+  repo="${slug#*/}"
+  case "$owner" in *..*) deny "$WIKI_MSG" ;; esac
+  case "$repo" in *..*) deny "$WIKI_MSG" ;; esac
+  # The destination. allowed_scratch with scratch refuses anything outside this session's scratchpad (the memory
+  # folder included) and any .. in the path. Then the final name, the existence of the name, and the parent.
+  TARGET="$dest"
+  allowed_scratch scratch \
+    || deny "the clone's destination must be under this session's scratchpad, and the call must carry the session_id and transcript_path that show it"
+  leaf="${dest##*/}"
+  printf '%s\n' "$leaf" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9._-]*$' \
+    || deny "the clone's destination needs a plain final name of letters, digits, . _ -"
+  # -e does not see a dangling link, so -L is checked too.
+  if [ -e "$dest" ] || [ -L "$dest" ]; then
+    deny "the clone's destination already exists; choose a new name"
+  fi
+  # Directly under the scratchpad: the text before the last / must end in /scratchpad. A nested folder leaves
+  # a longer parent, and // or /./ leave a parent ending in / or /. ; each fails the match. allowed_scratch has
+  # already placed dest under this session's scratchpad, so the parent is that scratchpad.
+  parent="${dest%/*}"
+  case "$parent" in
+    */scratchpad) ;;
+    *) deny "the clone's destination must be a new folder directly under the scratchpad, not nested and with no // or /./ in the path" ;;
+  esac
+  # -d follows a link, so the symlink test is separate.
+  [ -d "$parent" ] && [ ! -L "$parent" ] \
+    || deny "the scratchpad folder must already exist and must not be a symlink"
+  exit 0
 }
 
 case "$TOOL" in
@@ -354,6 +556,11 @@ case "$TOOL" in
   Bash)
     CMD="$(printf '%s' "$INPUT" | jq -r '.tool_input.command // empty' 2>/dev/null)"
     [ -n "$CMD" ] || skip "Bash call carried no command"
+    # A git clone is judged here, whole: the one wiki shape passes, anything else is refused. The allowlist
+    # below would refuse every clone, so nothing is lost by not reaching it.
+    case "$CMD" in
+      "git clone "*) clone_wiki ;;
+    esac
     ;;
   *)
     exit 0
@@ -362,6 +569,16 @@ esac
 
 # --- Bash: read the command text; allow only listed read-only commands. ---
 #
+# The gh rules are not in this file. They live in .claude/hooks/lib/gh-rules.awk, shared with the
+# gh-guard.sh, which also reads it. The run joins the lib's text in front of AWK_MAIN (the program below)
+# and passes -v GH_TIER=read. If the lib is missing, unreadable, empty or fails to parse, GH_STUB takes
+# the lib's place: it refuses every gh call and leaves other commands judged as before.
+# TRAILCREW_GH_RULES_LIB overrides the lib path. The test suite uses it; nothing else should set it.
+HOOK_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
+GH_RULES="${TRAILCREW_GH_RULES_LIB:-$HOOK_DIR/lib/gh-rules.awk}"
+GH_LIB="$(cat "$GH_RULES" 2>/dev/null)" || GH_LIB=""
+GH_STUB='function gh_check(from, last) { found("the shared gh rules file (.claude/hooks/lib/gh-rules.awk) is missing, unreadable or broken, so gh is refused until it is restored") }'
+
 # The awk program below prints one line — the problem found — or nothing.
 # 1. It walks the command character by character and builds a "skeleton". Quoted text becomes
 #    the marker Q\001<n>\002 (the text itself goes to QT[n], and QD[n] says whether it was
@@ -373,7 +590,7 @@ esac
 # 2. It looks for output redirects in the skeleton, after removing the harmless ones.
 # 3. It splits the skeleton into simple commands, finds each command word, and requires it to
 #    be a plain listed reader, then runs that reader's argument checks.
-REASON="$(CMD="$CMD" awk '
+AWK_MAIN='
 function base(w) { sub(/.*\//, "", w); return w }
 function found(msg) { print msg; done = 1; exit }
 
@@ -432,6 +649,82 @@ function longopt(u, full,   n) {
   n = substr(u, 3)
   sub(/=.*/, "", n)
   return (n != "" && index(full, n) == 1)
+}
+
+# scratch_word(s): true when the word s, read unquoted and in lower case, names the session scratchpad: a /scratchpad path
+# segment (followed by / or the end of the word), or a /tmp/claude-<digits> folder (which covers /private/tmp/claude-) that
+# starts the word or follows a character that cannot be part of a path, as in --git-dir=/tmp/claude-1/x. A path like
+# docs/scratchpad.md or x/tmp/claude-1 is not the scratchpad. A git word that names one is refused (see SCRATCH_MSG).
+# The text is lower-cased first, so /Scratchpad and /TMP/claude-1 are caught on a case-insensitive file system (macOS);
+# on a case-sensitive one that over-refuses a folder that merely spells it so.
+# The patterns are strings, not /regex/ literals, so the slashes need no escape in any awk.
+function scratch_word(s) {
+  s = tolower(unq(s))
+  return (s ~ "/scratchpad(/|$)" || s ~ "(^|[^a-z0-9._/-])(/private)?/tmp/claude-[0-9]")
+}
+
+# globword(s): true when the skeleton word s holds a glob character (*, ? or [) outside any quote and not escaped.
+# Quoted text sits behind marker characters and an escaped character is reduced to a mark, so what is left in the
+# skeleton is what the shell would expand. Index tests, not a bracket expression, so every awk reads it the same way.
+function globword(s) {
+  return (index(s, "*") > 0 || index(s, "?") > 0 || index(s, "[") > 0)
+}
+
+# braceexp(p): true when the skeleton text p (one piece, before the braces split it) holds a brace expansion the shell
+# would perform: an unquoted, unescaped { whose group, up to its matching } (nested braces are counted) or up to
+# white space, holds a comma or "..". The text tested is the group with its inner braces left out, so {a{b}c,d} is
+# flagged although its first } comes before the comma. Quoted text sits behind marker characters and an escaped
+# character is reduced to a mark, so what is left is what the shell would read. HEAD@{1} and HEAD^{commit} hold
+# neither and are not expansions. An unterminated {a,b is flagged too, although bash would leave it alone, and
+# so may a group whose comma sits inside an inner group: refusing more than the shell expands costs nothing.
+function braceexp(p,   n, i, j, ch, t, depth) {
+  n = length(p)
+  for (i = 1; i <= n; i++) {
+    if (substr(p, i, 1) != "{") continue
+    t = ""
+    depth = 1
+    for (j = i + 1; j <= n; j++) {
+      ch = substr(p, j, 1)
+      if (ch == " " || ch == "\t") break
+      if (ch == "{") { depth++; continue }
+      if (ch == "}") { depth--; if (depth == 0) break; continue }
+      t = t ch
+    }
+    if (index(t, ",") > 0 || index(t, "..") > 0) return 1
+  }
+  return 0
+}
+
+# pathword_check(i): the checks a git word w[i] gets for text the shell may rewrite into a scratchpad path:
+# it must not name the scratchpad and must not hold an unquoted glob. Brace expansion is judged by piece (braceexp),
+# and expansions ($, backticks) by dynword, in the callers.
+function pathword_check(i) {
+  if (w[i] == "") return
+  if (scratch_word(w[i])) found(SCRATCH_MSG)
+  if (globword(w[i])) found(GLOB_MSG)
+}
+
+# badvar(nm): true when nm is a variable that changes what a command does or where it runs (the list the
+# assignment check and the for/select check share). CDPATH and OLDPWD stay on it although cd is refused (the list
+# is the one place to read, and an entry costs nothing), and HOME because a git word with a ~ reads it. XDG_*,
+# PAGER, MANPAGER, LESS, LESSOPEN, CURL_HOME, TMPDIR, EDITOR, VISUAL, SSH_ASKPASS and GNUPGHOME move a config
+# folder or name a program that a listed command (git, curl, man, less) could run or read from.
+function badvar(nm) {
+  return (nm ~ /^(PATH|CDPATH|OLDPWD|HOME|IFS|ENV|BASH_ENV|SHELLOPTS|PS4|PROMPT_COMMAND|LD_[A-Z_]+|DYLD_[A-Z_]+|GIT_[A-Z_]+|GH_[A-Z_]+|GITHUB_[A-Z_]+|XDG_[A-Z_]+|PAGER|MANPAGER|LESS|LESSOPEN|CURL_HOME|TMPDIR|EDITOR|VISUAL|SSH_ASKPASS|GNUPGHOME)$/)
+}
+
+# printf_check(from, last): bash printf -v NAME assigns a shell variable, which the assignment check never sees.
+# Only the leading options are read: the scan stops at -- or at the first word that is not an option, because
+# every later word is the format or its data. An option that holds v (-v, -vNAME, -xv, a quoted -v) is refused,
+# and so is a word in the option position that holds an expansion, since it could expand to -v.
+function printf_check(from, last,   m, u) {
+  for (m = from; m <= last; m++) {
+    if (w[m] == "") continue
+    u = unq(w[m])
+    if (dynword(m) && (u ~ /^[$\003]/ || u ~ /^-/)) found(PRINTFV_MSG)
+    if (u == "--" || u !~ /^-/) break
+    if (index(u, "v") > 0) found(PRINTFV_MSG)
+  }
 }
 
 # cmdword(cw): the command name when cw is a plain word (a bare name, [ or [[, or an absolute
@@ -539,6 +832,10 @@ function sed_check(from, last,   m, u, hase, expe, scr, pos1, haspos, pos1dyn, d
 
 # git_check(from, last): global options, then the subcommand, which must be a reading one.
 function git_check(from, last,   m, u, q, sub_, ok) {
+  # A git argument that names the scratchpad is refused whatever the subcommand, so no git runs in a wiki clone
+  # (git -C <clone> log included). See the header.
+  if (curbrace) found(BRACE_MSG)
+  for (q = from; q <= last; q++) pathword_check(q)
   m = from
   while (m <= last) {
     u = unq(w[m])
@@ -579,170 +876,6 @@ function git_check(from, last,   m, u, q, sub_, ok) {
   if (sub_ == "reflog") ok = (w[m+1] == "" || w[m+1] == "show")
   if (sub_ == "notes") ok = (w[m+1] == "" || w[m+1] == "list" || w[m+1] == "show")
   if (!ok) found("`git " sub_ "` changes the repository; the orchestrator only reads it (status, log, diff, show, blame)")
-}
-
-# gh_web(from, last): --web opens a browser, and -w is its short form. Any short cluster holding w is
-# refused too, because -w also names --workflow in some gh commands; over-refusal is the design here.
-function gh_web(from, last,   q, u) {
-  for (q = from; q <= last; q++) {
-    if (w[q] == "") continue
-    u = unq(w[q])
-    if (u ~ /^--web/ || u ~ /^-[A-Za-z]*w/) found("`gh --web` (or -w) opens a browser; the orchestrator reads gh output in the terminal")
-  }
-}
-
-# gh_escaped(i): true when gh word i carries a backslash escape, unquoted or inside double quotes. An
-# unquoted escape is left in the skeleton as \~ (or a bare \ for an escaped ;). Double-quoted text keeps
-# its backslashes in QT, so a backslash there marks the word too. Single quotes take no escape.
-function gh_escaped(i,   s, p, q, idx) {
-  if (w[i] ~ /\\/) return 1
-  s = w[i]
-  while ((p = index(s, "\001")) > 0) {
-    q = index(s, "\002")
-    idx = substr(s, p + 1, q - p - 1)
-    if (QD[idx] && QT[idx] ~ /\\/) return 1
-    s = substr(s, q + 1)
-  }
-  return 0
-}
-
-# gh_repo(from, last): every -R or --repo value, in any spelling and before or after the subcommand,
-# must hold at most one /. A value with more is host-qualified (host/owner/repo), which is not read.
-function gh_repo(from, last,   m, u, v, n, hit) {
-  for (m = from; m <= last; m++) {
-    if (w[m] == "") continue
-    u = unq(w[m])
-    v = ""; hit = 0
-    if (u == "-R" || u == "--repo") { hit = 1; if (m + 1 <= last) v = unq(w[m + 1]) }
-    else if (u ~ /^--repo=/) { hit = 1; v = substr(u, 8) }
-    else if (u ~ /^-R./) { hit = 1; v = substr(u, 3) }
-    if (!hit) continue
-    n = gsub(/\//, "/", v)
-    if (n > 1) found("`gh` -R or --repo value has more than one /; a host-qualified repository is not read")
-  }
-}
-
-# hdr_refused(v): true when a -H or --header value names a header the guard refuses: override,
-# authorization or x-http, in any letter case. Other headers are not read.
-function hdr_refused(v) {
-  return (tolower(v) ~ /override|authorization|x-http/)
-}
-
-# gh_api(from, last): the arguments of `gh api`. A REST call is read-only only as GET, and it may carry
-# no field and no --input, since those make it a request body. A graphql call may POST, but only with
-# query=... text and plain name=value variables, never a file (a value starting with @), never --input,
-# and never the word mutation. Option values are read as the shell passes them, quotes removed.
-# The shorthand value flags are -X -F -f -H -q -t -p, and the long ones take the same values.
-# GAF holds the -f, -F, --field and --raw-field values, in order.
-function gh_api(from, last,   m, u, nm, val, hasval, cl, k, c, rest, path, haspath, meth, hasmeth, nin, nf, fv, fval, gql, mu, i, endopts) {
-  path = ""; haspath = 0; meth = ""; hasmeth = 0; nin = 0; nf = 0; endopts = 0
-  split("", GAF)
-  m = from
-  while (m <= last) {
-    if (w[m] == "") { m++; continue }
-    u = unq(w[m])
-    if (!endopts && u == "--") { endopts = 1; m++; continue }
-    if (endopts || u == "-" || u !~ /^-/) {
-      # gh api takes one endpoint. After --, a flag-shaped word is positional, so it is refused here too.
-      if (haspath) found("`gh api` takes one endpoint; a second word is refused")
-      path = u; haspath = 1
-      m++; continue
-    }
-    if (u ~ /^--/) {
-      nm = substr(u, 3); hasval = 0; val = ""
-      if (index(nm, "=") > 0) { val = substr(nm, index(nm, "=") + 1); nm = substr(nm, 1, index(nm, "=") - 1); hasval = 1 }
-      if (nm == "method" || nm == "field" || nm == "raw-field" || nm == "header" || nm == "jq" || nm == "template" || nm == "preview" || nm == "cache") {
-        if (!hasval) {
-          if (m + 1 > last) found("`gh api " u "` has no value")
-          val = unq(w[m + 1]); m++
-        }
-        if (nm == "header" && hdr_refused(val)) found("`gh api` sets a -H or --header value the guard refuses (override, authorization or x-http)")
-        if (nm == "method") { hasmeth = 1; meth = val }
-        else if (nm == "field" || nm == "raw-field") { nf++; GAF[nf] = val }
-      }
-      else if (nm == "input") {
-        # --input takes a file name, which is read as its value, so the name is not a second word.
-        nin = 1
-        if (!hasval) { if (m + 1 > last) found("`gh api " u "` has no value"); m++ }
-      }
-      else if (!(nm == "include" || nm == "paginate" || nm == "slurp" || nm == "silent" || nm == "verbose"))
-        found("`gh api " u "` is an option the guard does not read")
-      m++; continue
-    }
-    cl = substr(u, 2)
-    for (k = 1; k <= length(cl); k++) {
-      c = substr(cl, k, 1)
-      if (c == "X" || c == "F" || c == "f" || c == "H" || c == "q" || c == "t" || c == "p") {
-        rest = substr(cl, k + 1)
-        if (substr(rest, 1, 1) == "=") rest = substr(rest, 2)
-        if (rest == "") {
-          if (m + 1 > last) found("`gh api -" c "` has no value")
-          rest = unq(w[m + 1]); m++
-        }
-        if (c == "X") { hasmeth = 1; meth = rest }
-        else if (c == "F" || c == "f") { nf++; GAF[nf] = rest }
-        else if (c == "H" && hdr_refused(rest)) found("`gh api` sets a -H or --header value the guard refuses (override, authorization or x-http)")
-        break
-      }
-      if (c == "i" || c == "h") continue
-      found("`gh api " u "` has an option the guard does not read")
-    }
-    m++
-  }
-  if (!haspath) found("`gh api` has no endpoint")
-  if (path ~ /:\/\// || substr(path, 1, 2) == "//") found("`gh api` endpoint contains :// or starts with //; only a path under the API is read")
-  gql = (path == "graphql")
-  if (hasmeth) {
-    mu = toupper(meth)
-    if (mu != "GET" && (!gql || mu != "POST")) found("`gh api -X " meth "` can change the server; the orchestrator reads with GET (graphql may also POST)")
-  }
-  if (!gql) {
-    if (nf > 0 || nin) found("`gh api` with -f, -F, --field, --raw-field or --input sends a request body, which is a write; the orchestrator reads with GET only")
-    return
-  }
-  if (nin) found("`gh api graphql --input` reads the request from a file")
-  for (i = 1; i <= nf; i++) {
-    fv = GAF[i]
-    if (fv !~ /^[A-Za-z_][A-Za-z0-9_]*=/) found("`gh api graphql` field `" fv "` is not query=... or a plain name=value")
-    fval = substr(fv, index(fv, "=") + 1)
-    if (substr(fval, 1, 1) == "@") found("`gh api graphql` field value starts with @, which reads a file")
-  }
-  if (MUTX) found("`gh api graphql` with the word mutation in the command; the orchestrator reads only")
-}
-
-# gh_check(from, last): the arguments of gh. Global -R or --repo, with a value of at most one /, is a
-# read target and is allowed. Then the subcommand must be one of the listed read forms. Every other word
-# is refused, and so is any unknown subcommand, because aliases and extensions can run anything. See the header.
-function gh_check(from, last,   m, u, top, sec, ok, q) {
-  for (m = from; m <= last; m++) if (gh_escaped(m)) found("`gh` word with a backslash escape; the orchestrator reads gh commands with no escapes")
-  gh_repo(from, last)
-  m = from
-  while (m <= last) {
-    if (w[m] == "") { m++; continue }
-    u = unq(w[m])
-    if (u == "-R" || u == "--repo") { m += 2; continue }
-    if (u ~ /^--repo=/ || u ~ /^-R./) { m++; continue }
-    if (u ~ /^-/) found("`gh " u "` is a global option the guard does not read")
-    break
-  }
-  if (m > last) found("`gh` with no subcommand; the orchestrator runs only the listed read forms")
-  top = unq(w[m])
-  sec = (m + 1 <= last) ? unq(w[m + 1]) : ""
-  gh_web(m, last)
-  if (top == "api") { gh_api(m + 1, last); return }
-  ok = 0
-  if (top == "pr") ok = (sec ~ /^(view|diff|checks|list|status)$/)
-  if (top == "run") ok = (sec ~ /^(list|view)$/)
-  if (top == "search") ok = (sec == "prs")
-  # pr checks --watch and -i/--interval poll until the checks finish, so the command may not return.
-  if (top == "pr" && sec == "checks") {
-    for (q = m + 1; q <= last; q++) {
-      if (w[q] == "") continue
-      u = unq(w[q])
-      if (u ~ /^--watch/ || u ~ /^--interval/ || u ~ /^-i/) found("`gh pr checks` with --watch or -i/--interval polls until the checks finish; the orchestrator reads them once")
-    }
-  }
-  if (!ok) found("`gh " top " " sec "` is not on the orchestrator read-only list (pr view, diff, checks, list, status; run list, view; search prs; api)")
 }
 
 # find_check(from, last): the arguments of find. See the header for the rules.
@@ -787,6 +920,7 @@ function check_reader(v, from, last,   m, u, np, ok) {
       if (dynword(m))
         found("`" v "` has an expansion ($, a backtick or $( ) in an argument, quoted or not; it could be an option the guard cannot read, so write the argument out literally")
   }
+  if (v == "printf") { printf_check(from, last); return }
   if (v == "unzip") { unzip_check(from, last); return }
   if (v == "find") { find_check(from, last); return }
   if (v == "sed" || v == "gsed") { sed_check(from, last); return }
@@ -881,14 +1015,22 @@ function check_reader(v, from, last,   m, u, np, ok) {
 
 BEGIN {
   UNZIP_MSG = "`unzip` is allowed only with -l, -p, -t, -v or -Z and plain, unquoted archive names"
+  GLOB_MSG = "a git word holds an unquoted glob character (*, ? or [); the shell would expand it to paths the guard cannot read, such as a scratchpad folder. Write the path out, or quote the pattern"
+  BRACE_MSG = "a git command has an unquoted, unescaped brace expansion ({ with a , or .. before its }); the shell would build words the guard cannot read, such as a scratchpad path. Write each path out, or quote the braces"
+  CD_MSG = "cd is refused for the orchestrator (operator decision, 2026-12-11): every variable, expansion or search path that could send it to a folder the guard did not read ends in a cd. Read with absolute paths and git -C <path>, from the folder the session started in"
+  FUNC_MSG = "a function definition (a word followed by an empty pair of parentheses) could redefine a listed read-only command, so the later call would not be the command the guard judged; the orchestrator defines no functions"
+  ASSIGNSCR_MSG = "a variable assignment has a value that names the scratchpad; a command could read the variable as a path (a config folder, a git directory), and no git command runs in a scratchpad. Write the path out in the command, outside the scratchpad"
+  PRINTFV_MSG = "printf -v assigns a shell variable (CDPATH, HOME or PATH among them) in a way the assignment check cannot read; the orchestrator does not use printf -v, and a word that could expand to -v in the option position is refused too"
+  SCRATCH_MSG = "a git argument names the scratchpad, where a wiki clone is kept; no git command runs in a clone, because a subagent can plant the .git/config of a clone. Run the command from the project folder, with a path outside the scratchpad"
   SEDDYN = "`sed` script made with an expansion (a double-quoted or unquoted $); write the script in single quotes"
   SYSPATH = "^(/usr/local/bin|/usr/bin|/bin|/usr/sbin|/sbin|/opt/homebrew/bin)/[A-Za-z][A-Za-z0-9_.+-]*$"
 
   # READ: the only commands the orchestrator may run. Everything else is refused.
-  split("ls cat head tail wc grep egrep fgrep rg find diff cmp stat file date pwd which type tree sort uniq cut jq awk gawk mawk nawk sed gsed echo printf test [ sh bash zsh dash ksh git gh unzip curl cd true false basename dirname realpath readlink du tr nl sleep uname whoami id", a, " ")
+  split("ls cat head tail wc grep egrep fgrep rg find diff cmp stat file date pwd which type tree sort uniq cut jq awk gawk mawk nawk sed gsed echo printf test [ sh bash zsh dash ksh git gh unzip curl true false basename dirname realpath readlink du tr nl sleep uname whoami id", a, " ")
   for (k in a) READ[a[k]] = 1
-  # EXECOK: what find -exec may run. READ without find, cd and [.
-  for (k in READ) if (k != "find" && k != "cd" && k != "[") EXECOK[k] = 1
+  # cd is not on the list on purpose (see the header); CD_MSG names the refusal.
+  # EXECOK: what find -exec may run. READ without find and [.
+  for (k in READ) if (k != "find" && k != "[") EXECOK[k] = 1
   # CHECKED: readers whose unquoted expansion arguments are refused (they could be options).
   split("sed gsed sort tree curl git gh uniq date file rg awk gawk mawk nawk sh bash zsh dash ksh", b, " ")
   for (k in b) CHECKED[b[k]] = 1
@@ -959,12 +1101,6 @@ BEGIN {
   if (st[0] != 0 || lvl > 0) found("an unterminated quote or substitution")
   sk0 = sk[0] "\n" bodies
 
-  # MUTX: the word mutation in any letter case, in quoted text or outside it, anywhere in the command.
-  # It blocks gh api graphql, the one place where query text could change the server.
-  MUTX = 0
-  for (k = 1; k <= nq; k++) if (tolower(QT[k]) ~ /mutation/) MUTX = 1
-  if (tolower(unq(sk0)) ~ /mutation/) MUTX = 1
-
   # --- redirects ---
   # Only fd copies (2>&1, >&2, >&-) and writes to /dev/null, /dev/stderr, /dev/stdout and
   # /dev/tty are removed, and only when the match ends at a word boundary.
@@ -978,11 +1114,26 @@ BEGIN {
   # command reads in full. A {} inside a word is not a placeholder and falls through to the separators.
   # r already has the harmless redirects (2>&1, >/dev/null) removed, so they are not read as & or > words.
   s = fname_rewrite(r)
+  # A function definition is a word then an empty pair of parentheses. It is read before the parentheses split
+  # the text, since after that cut ls() { ...; } leaves a bare ls. Quoted parentheses sit behind marker characters.
+  if (s ~ /[^ \t;|&()<>$][ \t]*\([ \t]*\)/) found(FUNC_MSG)
   gsub(/&&|\|\|/, "\n", s)
-  gsub(/[;|&(){}]/, "\n", s)
-  nseg = split(s, seg, "\n")
+  gsub(/[;|&()]/, "\n", s)
+  # The braces split a piece into segments after the piece is read for brace expansion, so a word such as
+  # /t{m,m}p is judged whole here and is not left to the separator rule: segbrace[] carries the verdict
+  # to every segment cut from the piece.
+  npiece = split(s, bpiece, "\n")
+  nseg = 0
+  for (pi = 1; pi <= npiece; pi++) {
+    bx = braceexp(bpiece[pi])
+    ptxt = bpiece[pi]
+    gsub(/[{}]/, "\n", ptxt)
+    npart = split(ptxt, bpart, "\n")
+    for (pj = 1; pj <= npart; pj++) { nseg++; seg[nseg] = bpart[pj]; segbrace[nseg] = bx }
+  }
 
   for (si = 1; si <= nseg; si++) {
+    curbrace = segbrace[si]
     nw = split(seg[si], w, /[ \t]+/)
     j = 1
     while (j <= nw && w[j] == "") j++
@@ -991,14 +1142,24 @@ BEGIN {
       if (w[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
         nm = w[j]
         sub(/=.*/, "", nm)
-        if (nm ~ /^(PATH|IFS|ENV|BASH_ENV|SHELLOPTS|PS4|PROMPT_COMMAND|LD_[A-Z_]+|DYLD_[A-Z_]+|GIT_[A-Z_]+|GH_[A-Z_]+|GITHUB_[A-Z_]+)$/) found("an assignment to " nm " can change what runs")
+        if (badvar(nm)) found("an assignment to " nm " can change what runs")
+        # Whatever the variable, a value that names the scratchpad is refused: a name the list does not know may
+        # still be a config folder or a git directory to some command.
+        val = w[j]
+        sub(/^[^=]*=/, "", val)
+        # Reported after the loop, so a more specific refusal in a later segment (cd, say) is the one given.
+        if (scratch_word(val)) assignscr = 1
         j++; continue
       }
       if (w[j] in KEYW) { j++; continue }
       break
     }
     if (j > nw) continue
-    if (w[j] in SKIPW) continue
+    if (w[j] in SKIPW) {
+      # The variable of a for or select loop is assigned by the shell: PATH or CDPATH there is an assignment too.
+      if ((w[j] == "for" || w[j] == "select") && badvar(unq(w[j + 1]))) found("a " w[j] " loop that assigns " unq(w[j + 1]) " can change what runs")
+      continue
+    }
     if (w[j] == "command" && (w[j+1] == "-v" || w[j+1] == "-V")) continue
     v = cmdword(w[j])
     if (v == "") {
@@ -1006,12 +1167,27 @@ BEGIN {
       gsub(/[\001-\006]/, "", shown)
       found("`" shown "` is not a plain command word (quoted, escaped, expanded, or a path outside the system directories); the orchestrator runs only listed read-only commands")
     }
+    if (v == "cd") found(CD_MSG)
     if (!(v in READ)) found("`" v "` is not on the orchestrator read-only command list; delegate it")
     check_reader(v, j + 1, nw)
   }
+  if (assignscr) found(ASSIGNSCR_MSG)
 }
-' 2>/dev/null)"
+'
+
+# The lib goes in front of the program, or GH_STUB when the lib is unusable. -v GH_TIER=read is the tier:
+# this guard is the orchestrator's, and the orchestrator gets read forms only.
+if [ -n "$GH_LIB" ]; then GH_PART="$GH_LIB"; else GH_PART="$GH_STUB"; fi
+REASON="$(CMD="$CMD" awk -v GH_TIER=read "$GH_PART
+$AWK_MAIN" 2>/dev/null)"
 AWK_RC=$?
+# A lib that is present but makes awk fail (a syntax error, say) must not switch gh off with it. The same
+# check runs again with GH_STUB in place of the lib, so gh is still refused and other commands still judged.
+if [ "$AWK_RC" -ne 0 ] && [ -n "$GH_LIB" ]; then
+  REASON="$(CMD="$CMD" awk -v GH_TIER=read "$GH_STUB
+$AWK_MAIN" 2>/dev/null)"
+  AWK_RC=$?
+fi
 
 # awk could not run the program: the check is incomplete, so it produces nothing.
 [ "$AWK_RC" -eq 0 ] || skip "awk failed while reading the command"
