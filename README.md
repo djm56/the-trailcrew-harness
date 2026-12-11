@@ -24,7 +24,7 @@ Each agent is defined by a file in `.claude/agents/`. The orchestrator's full op
 - **`qa-verifier` is an opt-in terminal phase.** It is called through `/qa` after the final coding step and its review. It is never in a plan by default.
 - **`doc-writer` keeps the mission files.** It writes `BRIEF.md`, `PROGRESS.md` and `DEBRIEF.md`, and it records each step's progress before the next step starts.
 
-Start a mission with `/mission <request>`, defined in `.claude/commands/mission.md`. Run QA with `/qa <target URL> [design reference or acceptance criteria] [environment name]`, defined in `.claude/commands/qa.md`.
+Start a mission with `/mission <request>`, defined in `.claude/commands/mission.md`. Run QA with `/qa <target URL> [design reference or acceptance criteria] [environment name]`, defined in `.claude/commands/qa.md`. Read open GitHub work and choose what to take next with `/intake [OWNER/REPO | issue or PR number | label | milestone]`, defined in `.claude/commands/intake.md`. `/intake` reads issues, milestones, Copilot PRs and the wiki, proposes one mission per item, and writes nothing until you pick one.
 
 ## Where Things Live
 
@@ -44,7 +44,7 @@ Setup, permissions, the QA browser, interactive and headless runs, and the check
 
 ## Configuration
 
-- `.claude/settings.json` sets the model to `opus`, denies `Bash(sed -i:*)` and `Bash(perl -i:*)`, and registers the guards described below. The push guard is registered there too.
+- `.claude/settings.json` sets the model to `opus`, pre-approves the GitHub, git and read-only commands the guards admit, denies `Bash(sed -i:*)`, `Bash(perl -i:*)`, `gh pr merge`, and pushes to protected branches, and registers the guards described below: the orchestrator, QA, push and gh guards.
 - The `tools:` line in each file under `.claude/agents/` decides what that subagent can use. An agent file with no `tools:` line inherits every tool.
 - `.claude/qa.conf` holds the QA origin lists. See [INSTALL.md](INSTALL.md#5-qa-allowlist-optional).
 - `.claude/headless.conf` (from `.claude/headless.conf.example`) answers in advance the questions a headless run would otherwise stop on. See [INSTALL.md](INSTALL.md#7-running-headless).
@@ -53,15 +53,31 @@ Setup, permissions, the QA browser, interactive and headless runs, and the check
 
 ## The Orchestrator Guard
 
-`.claude/hooks/orchestrator-guard.sh` is registered in `.claude/settings.json`. It refuses the orchestrator's file writes except to plan files, this project's Claude Code memory folder and this session's scratchpad, and limits its `Bash` to a read-only allowlist with no output redirects to files. The allowlist includes read-only pull request, check and CI run inspection with the GitHub CLI; the hook header and the allow rules in `settings.json` list the exact forms. The hook also allows `gh api` as a GET or a graphql query, but `settings.json` denies `gh api` in its plain spelling. Project files always go to doc-writer or junior-developer. The Bash allowlist is a best-effort backstop, not a sandbox. Its known limitations are listed in the hook header, and the operator accepted them on 2026-12-04. The symlink risk in the scratchpad and memory folder is listed in the hook header as known and not mitigated; accepting it is the operator's decision.
+`.claude/hooks/orchestrator-guard.sh` is registered in `.claude/settings.json`. It refuses the orchestrator's file writes except to plan files, this project's Claude Code memory folder and this session's scratchpad, and limits its `Bash` to a read-only allowlist with no output redirects to files. Project files always go to doc-writer or junior-developer. The orchestrator's GitHub reads are the read tier of the gh rules (see [The GitHub Guard](#the-github-guard)). The orchestrator cannot use `cd` at all, so it reads with absolute paths and `git -C <path>`. The allowlist also admits one shape of `git clone`: a shallow clone of a GitHub wiki into a new folder directly under this session's scratchpad. Nothing runs inside that clone, and each clone prompts for approval. Wiki pages are read again with a fresh clone, not a pull. The Bash allowlist is a best-effort backstop, not a sandbox. Its known limitations are listed in the hook header, and the operator accepted them on 2026-12-04. The symlink risk in the scratchpad and memory folder is listed in the hook header as known and not mitigated; accepting it is the operator's decision.
 
 ## The Push Guard
 
-`.claude/hooks/push-guard.sh` is registered in `.claude/settings.json` on `Bash`. It applies to every caller, the orchestrator and every subagent alike. Within its scope it allows only the plain push of a task branch to `origin`: `git push [-u|--set-upstream] origin task/<name>[:task/<name>]`, with the destination, if given, the same task branch. `settings.json` pre-allows only the plain and `-u` forms, so `--set-upstream` reaches the operator's permission prompt. The hook refuses every other push shape, including a push to `main` or `staging`, a force push, a second refspec, a destination other than the source, and any shell operator or quote in the command.
+`.claude/hooks/push-guard.sh` is registered in `.claude/settings.json` on `Bash`. It applies to every caller, the orchestrator and every subagent alike. The protected branches are `main`, `master`, `staging`, `development` and `develop`. The guard refuses a push to any of them, in any letter case and any spelling git accepts (`refs/heads/main`, `HEAD:main`, `task/x:main`). Any other branch may be pushed to `origin`, including a Copilot PR branch. The allowed forms are:
 
-The prefix-matched allow rules in `settings.json` cannot see the end of a command, so `git push origin task/x:main` or `git push origin task/x --force` would pass them. The hook reads the whole command and closes those gaps. Push spellings the allow rules do not cover, such as the long form `--set-upstream`, reach the operator's permission prompt rather than being pre-allowed. Merging stays with the operator: `gh pr merge` and `gh api` in their plain spelling are denied in `settings.json`.
+- `git push [-u|--set-upstream] origin <branch>`, or `origin <branch>:<same branch>`;
+- `git push [-u|--set-upstream] origin HEAD`, while HEAD is on a branch that is not protected;
+- a bare `git push`, only when the current branch tracks origin under its own name and the push settings send it there.
 
-The guard fails open. Without `jq` or `tr` it prints nothing and writes a one-line note to stderr. Its extra checks, which catch push shapes the prefix-matched allow rules miss, are then off; the `settings.json` allow and deny rules still apply. The fix is to install `jq`, as [INSTALL.md](INSTALL.md#1-requirements) describes; `tr` is part of every POSIX system. The header of `.claude/hooks/push-guard.sh` lists the checks and the known limitations.
+The guard refuses force, delete, mirror, tag and prune pushes, a second refspec, a destination other than the source, `git -C` and `git -c`, and any shell operator or quote in the command. A push that also sends tags (`push.followTags`) is refused in every form. `settings.json` pre-allows the plain forms to `origin`, so `--set-upstream` reaches the operator's permission prompt. The allow rules cannot see the end of a command, so `git push origin feature:main` or `git push origin feature --force` would pass them; the hook reads the whole command and closes those gaps.
+
+Without `jq` or `tr` the guard fails closed for pushes. It refuses any call whose raw text holds both `git` and `push`, so pushes stop until both are installed. The fix is to install `jq`, as [INSTALL.md](INSTALL.md#1-requirements) describes; `tr` is part of every POSIX system. The header of `.claude/hooks/push-guard.sh` lists the checks, the fail-closed path and the known limitations.
+
+## The GitHub Guard
+
+`.claude/hooks/gh-guard.sh` is registered in `.claude/settings.json` on `Bash`. It judges every `gh` call, for every caller, at the tier that caller holds. The rules are in one file, `.claude/hooks/lib/gh-rules.awk`, which the orchestrator guard also reads. The tiers:
+
+| Tier | Callers | Forms |
+|------|---------|-------|
+| Read | orchestrator, code-reviewer, qa-verifier, and any other caller | `pr view, diff, checks, list, status`; `issue list, view, status`; `repo view`; `label list`; `release list, view`; `workflow list, view`; `project list, view, item-list, field-list`; `search prs, issues, code, commits, repos`; `run list, view`; `auth status`; `api` as GET or query-only graphql |
+| Write | junior-developer, senior-developer, doc-writer | Read, plus `pr create, edit, comment, ready`; `issue create, comment, edit`; `run rerun` |
+| Never | every caller | `pr merge` (with `--auto` too); `pr review --approve`; merging through `gh api`; `repo delete, edit, archive, rename`; rulesets; secrets; variables; `auth` other than `status`; `alias`; `extension`; `config set`; `release create, delete, edit`; `workflow run, enable, disable`; assigning an issue or PR to Copilot |
+
+Anything not in a tier's list is refused, because aliases and extensions can run any program. Developers write PR and issue bodies in single quotes or from a file with `--body-file`; a body file named like a secret (`.env`, `*.pem`, `*.key`) is refused. The gh guard fails closed for gh only: when it cannot finish its check, a call that names gh is refused. This is a deliberate exception to the fail-open decision of 2026-12-04, which the other hooks keep. The header of `.claude/hooks/gh-guard.sh` gives the reasons and the known limitations.
 
 ## The QA Guard
 
