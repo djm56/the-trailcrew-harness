@@ -49,7 +49,17 @@
 #     are skipped to reach the command word; `command -v` and `command -V` are skipped as a
 #     whole; for/select/case/done/fi/esac segments name no command. An assignment to PATH,
 #     IFS, ENV, BASH_ENV, SHELLOPTS, PS4, PROMPT_COMMAND, LD_*, DYLD_*, GIT_*, GH_* or GITHUB_*
-#     (the prefix, then one or more capitals or underscores) is refused.
+#     (the prefix, then one or more capitals or underscores) is refused. So is one to XDG_*, PAGER,
+#     MANPAGER, LESS, LESSOPEN, CURL_HOME, TMPDIR, EDITOR, VISUAL, SSH_ASKPASS or GNUPGHOME: each moves a
+#     configuration folder or names a program a listed command may run. CDPATH, OLDPWD and HOME stay on the
+#     list although cd is refused: HOME because a git word with a ~ reads it, the other two because the list
+#     is the one place to read and an entry costs nothing.
+#     Whatever the name, an assignment whose value names the scratchpad (the rule for git words, see git
+#     below) is refused too, so a variable the list does not know cannot carry a scratchpad path to a command.
+#   - A function definition is refused: a word followed by ( and ) (f(), f (), f ( )), spaces allowed.
+#     A function can redefine a listed reader (ls() { find "$@"; }; ls . -delete), and the later call
+#     would be judged as plain ls. A ( ) pair with no word before it, one inside $( ) and one in quotes
+#     are not definitions.
 #   - Output redirects are refused, except to /dev/null, /dev/stderr, /dev/stdout and /dev/tty
 #     and fd copies (2>&1, >&2, >&-). An exception holds only when it ends at a word boundary
 #     (end of text, whitespace, ; & | or a parenthesis): >&2x, >&2.md and >/dev/nullx are file
@@ -641,10 +651,12 @@ function pathword_check(i) {
 }
 
 # badvar(nm): true when nm is a variable that changes what a command does or where it runs (the list the
-# assignment check and the for/select check share). CDPATH, OLDPWD and HOME stay on it although cd is refused:
-# a git word with a ~ reads HOME, and the list is cheap.
+# assignment check and the for/select check share). CDPATH and OLDPWD stay on it although cd is refused (the list
+# is the one place to read, and an entry costs nothing), and HOME because a git word with a ~ reads it. XDG_*,
+# PAGER, MANPAGER, LESS, LESSOPEN, CURL_HOME, TMPDIR, EDITOR, VISUAL, SSH_ASKPASS and GNUPGHOME move a config
+# folder or name a program that a listed command (git, curl, man, less) could run or read from.
 function badvar(nm) {
-  return (nm ~ /^(PATH|CDPATH|OLDPWD|HOME|IFS|ENV|BASH_ENV|SHELLOPTS|PS4|PROMPT_COMMAND|LD_[A-Z_]+|DYLD_[A-Z_]+|GIT_[A-Z_]+|GH_[A-Z_]+|GITHUB_[A-Z_]+)$/)
+  return (nm ~ /^(PATH|CDPATH|OLDPWD|HOME|IFS|ENV|BASH_ENV|SHELLOPTS|PS4|PROMPT_COMMAND|LD_[A-Z_]+|DYLD_[A-Z_]+|GIT_[A-Z_]+|GH_[A-Z_]+|GITHUB_[A-Z_]+|XDG_[A-Z_]+|PAGER|MANPAGER|LESS|LESSOPEN|CURL_HOME|TMPDIR|EDITOR|VISUAL|SSH_ASKPASS|GNUPGHOME)$/)
 }
 
 # printf_check(from, last): bash printf -v NAME assigns a shell variable, which the assignment check never sees.
@@ -952,6 +964,8 @@ BEGIN {
   GLOB_MSG = "a git word holds an unquoted glob character (*, ? or [); the shell would expand it to paths the guard cannot read, such as a scratchpad folder. Write the path out, or quote the pattern"
   BRACE_MSG = "a git command has an unquoted, unescaped brace expansion ({ with a , or .. before its }); the shell would build words the guard cannot read, such as a scratchpad path. Write each path out, or quote the braces"
   CD_MSG = "cd is refused for the orchestrator (operator decision, 2026-12-11): every variable, expansion or search path that could send it to a folder the guard did not read ends in a cd. Read with absolute paths and git -C <path>, from the folder the session started in"
+  FUNC_MSG = "a function definition (a word followed by an empty pair of parentheses) could redefine a listed read-only command, so the later call would not be the command the guard judged; the orchestrator defines no functions"
+  ASSIGNSCR_MSG = "a variable assignment has a value that names the scratchpad; a command could read the variable as a path (a config folder, a git directory), and no git command runs in a scratchpad. Write the path out in the command, outside the scratchpad"
   PRINTFV_MSG = "printf -v assigns a shell variable (CDPATH, HOME or PATH among them) in a way the assignment check cannot read; the orchestrator does not use printf -v, and a word that could expand to -v in the option position is refused too"
   SCRATCH_MSG = "a git argument names the scratchpad, where a wiki clone is kept; no git command runs in a clone, because a subagent can plant the .git/config of a clone. Run the command from the project folder, with a path outside the scratchpad"
   SEDDYN = "`sed` script made with an expansion (a double-quoted or unquoted $); write the script in single quotes"
@@ -1046,6 +1060,9 @@ BEGIN {
   # command reads in full. A {} inside a word is not a placeholder and falls through to the separators.
   # r already has the harmless redirects (2>&1, >/dev/null) removed, so they are not read as & or > words.
   s = fname_rewrite(r)
+  # A function definition is a word then an empty pair of parentheses. It is read before the parentheses split
+  # the text, since after that cut ls() { ...; } leaves a bare ls. Quoted parentheses sit behind marker characters.
+  if (s ~ /[^ \t;|&()<>$][ \t]*\([ \t]*\)/) found(FUNC_MSG)
   gsub(/&&|\|\|/, "\n", s)
   gsub(/[;|&()]/, "\n", s)
   # The braces split a piece into segments after the piece is read for brace expansion, so a word such as
@@ -1072,6 +1089,12 @@ BEGIN {
         nm = w[j]
         sub(/=.*/, "", nm)
         if (badvar(nm)) found("an assignment to " nm " can change what runs")
+        # Whatever the variable, a value that names the scratchpad is refused: a name the list does not know may
+        # still be a config folder or a git directory to some command.
+        val = w[j]
+        sub(/^[^=]*=/, "", val)
+        # Reported after the loop, so a more specific refusal in a later segment (cd, say) is the one given.
+        if (scratch_word(val)) assignscr = 1
         j++; continue
       }
       if (w[j] in KEYW) { j++; continue }
@@ -1094,6 +1117,7 @@ BEGIN {
     if (!(v in READ)) found("`" v "` is not on the orchestrator read-only command list; delegate it")
     check_reader(v, j + 1, nw)
   }
+  if (assignscr) found(ASSIGNSCR_MSG)
 }
 '
 
