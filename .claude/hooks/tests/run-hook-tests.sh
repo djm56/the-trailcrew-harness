@@ -858,6 +858,9 @@ PUSH_TMP="$(mktemp -d)"
 PUSH_HOME="$PUSH_TMP/home"
 mkdir -p "$PUSH_HOME"
 RUN_HOME="$PUSH_HOME"
+# GIT_CONFIG_NOSYSTEM stops the machine's /etc/gitconfig from setting push.default, push.followTags or anything
+# else the cases read. It is exported for the push section and unset at its end.
+export GIT_CONFIG_NOSYSTEM=1
 # pgit <args>: git with an empty HOME and a fixed identity. For building fixtures only; the hook is not run through it.
 pgit() {
   HOME="$PUSH_HOME" git -c user.name=t -c user.email=t@t "$@"
@@ -992,6 +995,26 @@ expect ALLOW "no jq: git status (no push word, exit 0)" "$PUSH_GUARD" "$(bash_ma
 expect ALLOW "no jq: echo git is here (no push word, exit 0)" "$PUSH_GUARD" "$(bash_main 'echo git is here')"
 expect ALLOW "no jq: echo pushed to git (push is only part of a word, exit 0)" "$PUSH_GUARD" "$(bash_main 'echo pushed to git')"
 expect DENY  "no jq: git commit -m push is refused (over-refusal by design: both words are present)" "$PUSH_GUARD" "$(bash_main 'git commit -m push')"
+# A multi-line command reaches the raw text with each newline, tab or carriage return as backslash and a letter, so
+# the word before git or push is not delimited by a plain character. These inputs are written with the backslash kept.
+# The same text with a space is the control: it is refused for the same words, so only the escape differs.
+expect_raw DENY  "no jq: raw echo x, space, git push origin main (control for the escape cases)" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"echo x git push origin refs/heads/main"}}'
+expect_raw DENY  "no jq: newline escape before git (echo x, backslash n, git push)" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"echo x\ngit push origin refs/heads/main"}}'
+expect_raw DENY  "no jq: tab escape before git" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"echo x\tgit push origin refs/heads/main"}}'
+expect_raw DENY  "no jq: carriage-return escape before git" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"echo x\rgit push origin refs/heads/main"}}'
+expect_raw DENY  "no jq: newline escape between git and push" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"git\npush origin refs/heads/main"}}'
+expect_raw DENY  "no jq: newline escape first, git push last (git at the start of the command)" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"\ngit push origin refs/heads/main"}}'
+expect_raw DENY  "no jq: escaped slash before git (backslash slash)" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"ls\/git push origin main"}}'
+PBS='\'
+expect_raw DENY  "no jq: git spelled with a unicode escape (backslash u0067)" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"'"${PBS}"'u0067it push origin main"}}'
+expect_raw DENY  "no jq: push spelled with a unicode escape (backslash u0070)" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"git '"${PBS}"'u0070ush origin main"}}'
+expect_raw DENY  "no jq: unicode escape with an upper-case hex digit (backslash u004A), no git or push word" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"echo '"${PBS}"'u004A"}}'
+expect_raw DENY  "no jq: unicode escape of a space (backslash u0020), no git or push word" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"echo'"${PBS}"'u0020x"}}'
+expect_raw DENY  "no jq: a non-Bash tool whose content holds both words is refused too (over-refusal)" "$PUSH_GUARD" '{"tool_name":"Write","tool_input":{"file_path":"/p/x","content":"git push"}}'
+expect_raw ALLOW "no jq: newline escapes with no git (echo a, newline, echo b)" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"echo a\necho b"}}'
+expect_raw ALLOW "no jq: newline escape, then git status (git but no push)" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"echo x\ngit status"}}'
+expect_raw ALLOW "no jq: newline escape, then pushed (push is part of a word)" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"echo pushed\ngit status"}}'
+expect_raw ALLOW "no jq: a control-character escape that is not printable ASCII (backslash u001b)" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"echo '"${PBS}"'u001b[0m"}}'
 RUN_PATH=""
 rm -rf "$NOJQP"
 
@@ -1005,6 +1028,7 @@ RUN_PATH="$NOTRP"
 # FLIP (2026-12-09): fails closed for pushes, as for jq.
 expect DENY  "no tr: git push origin main is refused (FLIP: was ALLOW, no check ran)" "$PUSH_GUARD" "$(bash_main 'git push origin main')"
 expect ALLOW "no tr: git status (no push word, exit 0)" "$PUSH_GUARD" "$(bash_main 'git status')"
+expect_raw DENY  "no tr: newline escape before git (echo x, backslash n, git push)" "$PUSH_GUARD" '{"tool_name":"Bash","tool_input":{"command":"echo x\ngit push origin refs/heads/main"}}'
 RUN_PATH=""
 rm -rf "$NOTRP"
 
@@ -1146,6 +1170,59 @@ tracked "$R" task/a task/a
 pgit -C "$R" config remote.pushDefault upstream
 expect_reason "remote.pushDefault is not origin: bare push refused" "$PUSH_GUARD" "$(push_at "$R" 'git push')" "remote.pushDefault"
 
+# NEW: remote.origin.mirror. With it true a bare push sends every ref, protected branches included (git itself
+# refuses a mirror remote combined with a refspec, so the explicit and HEAD forms are not affected). Only a false
+# spelling or no setting lets a bare push through.
+echo "== push-guard.sh: remote.origin.mirror for a bare push"
+for v in true yes on 1 TRUE Yes banana; do
+  R="$PUSH_TMP/mirror-$v"
+  tracked "$R" task/a task/a
+  pgit -C "$R" config remote.origin.mirror "$v"
+  expect_reason "remote.origin.mirror=$v: bare push refused" "$PUSH_GUARD" "$(push_at "$R" 'git push')" "remote.origin.mirror"
+  expect_reason "remote.origin.mirror=$v: git push -u origin refused" "$PUSH_GUARD" "$(push_at "$R" 'git push -u origin')" "remote.origin.mirror"
+done
+R="$PUSH_TMP/mirror-novalue"
+tracked "$R" task/a task/a
+printf '[remote "origin"]\n\tmirror\n' >> "$R/.git/config"
+expect_reason "remote.origin.mirror with no value (true to git): bare push refused" "$PUSH_GUARD" "$(push_at "$R" 'git push')" "remote.origin.mirror"
+for v in false no off 0 FALSE; do
+  R="$PUSH_TMP/mirror-$v"
+  tracked "$R" task/a task/a
+  pgit -C "$R" config remote.origin.mirror "$v"
+  expect ALLOW "remote.origin.mirror=$v: bare push allowed" "$PUSH_GUARD" "$(push_at "$R" 'git push')"
+done
+expect ALLOW "remote.origin.mirror=true: an explicit branch push is left to git, which refuses it itself" "$PUSH_GUARD" "$(push_at "$PUSH_TMP/mirror-true" 'git push origin task/a')"
+
+# NEW: push.followTags. True sends annotated tags with the branch, and tags stay with the operator, so every push
+# form is refused: bare, HEAD and explicit, with or without -u.
+echo "== push-guard.sh: push.followTags (refused for every form)"
+for v in true yes on 1 banana; do
+  R="$PUSH_TMP/followtags-$v"
+  tracked "$R" task/a task/a
+  pgit -C "$R" config push.followTags "$v"
+  for c in 'git push' 'git push -u' 'git push origin' 'git push origin HEAD' 'git push origin task/a' 'git push -u origin task/a' 'git push origin task/a:task/a'; do
+    expect_reason "push.followTags=$v: $c" "$PUSH_GUARD" "$(push_at "$R" "$c")" "push.followTags"
+  done
+done
+R="$PUSH_TMP/followtags-novalue"
+tracked "$R" task/a task/a
+printf '[push]\n\tfollowTags\n' >> "$R/.git/config"
+expect_reason "push.followTags with no value (true to git): bare push refused" "$PUSH_GUARD" "$(push_at "$R" 'git push')" "push.followTags"
+expect_reason "push.followTags with no value: explicit push refused" "$PUSH_GUARD" "$(push_at "$R" 'git push origin task/a')" "push.followTags"
+for v in false no off 0 FALSE; do
+  R="$PUSH_TMP/followtags-$v"
+  tracked "$R" task/a task/a
+  pgit -C "$R" config push.followTags "$v"
+  for c in 'git push' 'git push origin HEAD' 'git push origin task/a'; do
+    expect ALLOW "push.followTags=$v: $c" "$PUSH_GUARD" "$(push_at "$R" "$c")"
+  done
+done
+R="$PUSH_TMP/followtags-global"
+tracked "$R" task/a task/a
+printf '[push]\n\tfollowTags = true\n' > "$PUSH_HOME/.gitconfig"
+expect_reason "push.followTags=true in the global config (effective config): explicit push refused" "$PUSH_GUARD" "$(push_at "$R" 'git push origin task/a')" "push.followTags"
+rm -f "$PUSH_HOME/.gitconfig"
+
 # NEW: detached HEAD has no branch to push, so HEAD and bare pushes are refused.
 echo "== push-guard.sh: detached HEAD"
 R="$PUSH_TMP/detached"
@@ -1190,6 +1267,7 @@ expect_reason "source starts with -" "$PUSH_GUARD" "$(push_at "$R_TASK" 'git pus
 expect_reason "name holds //" "$PUSH_GUARD" "$(push_at "$R_TASK" 'git push origin task//a')" "or hold //"
 
 unset GIT_CEILING_DIRECTORIES
+unset GIT_CONFIG_NOSYSTEM
 unset RUN_HOME
 cd "$PUSH_ORIG" || exit 1
 rm -rf "$PUSH_TMP"

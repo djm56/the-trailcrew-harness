@@ -35,8 +35,12 @@
 #         Allowed only when all of these hold: HEAD is on a branch that is not protected; branch.<cur>.remote
 #         is origin and branch.<cur>.merge is refs/heads/<cur>, so the upstream is the branch of the same name;
 #         push.default is unset, simple, current or upstream (matching and nothing are refused); remote.origin.push
-#         is unset; branch.<cur>.pushRemote and remote.pushDefault, when set, are origin. A bare push with
+#         is unset; branch.<cur>.pushRemote and remote.pushDefault, when set, are origin; remote.origin.mirror
+#         is not true (a mirror remote makes a bare push send every ref). A bare push with
 #         push.default=upstream sends to the upstream's name, so the merge check is what keeps it off main.
+#       Every form above, bare, HEAD and explicit, is refused when push.followTags is true in the repository's
+#       effective config, because it would send annotated tags along and tags stay with the operator. A value
+#       that is not a spelling of false counts as true, and so does an empty one.
 #   - Everything else that is a push is refused with a reason: any option other than -u or --set-upstream,
 #     a + refspec, a second refspec, a destination other than the source, a remote other than origin, git -C and
 #     git -c, any shell operator, quote or expansion, a newline, force, mirror, all, tags, delete and prune. A
@@ -48,13 +52,26 @@
 #
 # Failing closed for pushes:
 #   When jq or tr is missing, the input is not a JSON object, or a tr call fails, the checks cannot run. The
-#   hook then refuses the call when its raw text holds git and push, each as a whole word, and exits 0 for any
+#   hook then refuses the call when its raw text holds git and push, each as a whole word, or holds a JSON unicode
+#   escape of a printable ASCII character (backslash u 00, then 2 to 7, then a hex digit), and exits 0 for any
 #   other call. This is a deliberate change from the 2026-12-04 fail-open decision, scoped to pushes only: the
 #   operator asked for protected branches to stay protected, and this hook is the main control for pushes. The
-#   other hooks keep their fail-open behaviour. The fail-closed path over-refuses (a commit message that holds
-#   both words is refused without jq), and it reads the JSON text as written, so a JSON escape such as git
-#   is not seen. The fix is to install jq and tr, not to change this behaviour.
-#   Empty input and a tool other than Bash exit 0 with nothing written.
+#   other hooks keep their fail-open behaviour. Empty input exits 0 with nothing written.
+#   The raw text is JSON as written, so the word test treats a backslash and one letter directly before a word
+#   as a boundary: a newline, tab or carriage return in a multi-line command is the two characters backslash and
+#   n, t or r, and without that rule echo x then a newline then git push would hide. The unicode-escape refusal
+#   is there because jq would decode such an escape into git or push while the word test cannot; Claude Code
+#   writes printable ASCII as itself, so it costs no real command.
+#   What this path does not do, so nobody leans on it:
+#     - It never allows a push on its merits. Every call that names git and push is refused, including a plain
+#       task-branch push, until jq and tr are installed. The fix is to install them, not to change this.
+#     - It over-refuses: a commit message, an echo, or a non-Bash tool call (a Write whose content holds both words)
+#       is refused, and so is any text with a backslash and a letter before git or push.
+#     - It sees only the words. A push assembled by the shell is not seen: git${IFS}push, $g push, a quoted
+#       fragment such as g"i"t, a script, alias or make target that runs the push. The jq path has the same
+#       gaps (see Known limitations). A hook that cannot run is not a control for those either.
+#     - It does not read git config, so it cannot tell a bare push that mirrors every ref from a plain one; it
+#       refuses all of them by refusing all pushes.
 #
 # A refusal prints a permissionDecision "deny" object on stdout, the same reason on stderr, and exits 2. That is
 # the shape orchestrator-guard.sh and gh-guard.sh use, so the reason reaches the model whichever channel
@@ -63,11 +80,20 @@
 # Known limitations. This hook is a guard against accidental pushes, not a sandbox against deliberate evasion.
 #   - A split-quoted spelling such as g"i"t is not recognised by the scope test. Whether Claude Code's permission
 #     rules admit that spelling has not been verified.
+#   - A git or push word built by the shell, such as git${IFS}push or $g push, is not recognised by the scope
+#     test, which reads the text before the shell expands it. Open, deferred to the mission DEBRIEF.
 #   - A value containing a space or a quote, and any value-taking git option not in the value-option arm of the
 #     scope loop, takes the call out of scope. Such a call is not pre-allowed by settings.json and reaches the
 #     operator's permission prompt.
-#   - Git settings and environment are read only as listed above. pushInsteadOf, GIT_CONFIG_* environment
-#     variables, and push.followTags (which pushes annotated tags reachable from the branch) are not checked.
+#   - Git settings and environment are read only as listed above. pushInsteadOf, remote.origin.pushurl,
+#     GIT_CONFIG_* environment variables and other settings that move where origin points are not checked; they
+#     change the repository pushed to, not the branch name that is checked.
+#   - The checks run in the .cwd of the hook input. Claude Code documents that field as following Claude's working
+#     directory, including after a cd in an earlier call, so it should be the directory the push runs in. That is
+#     the documented behaviour, not something tested against a live session. If the two ever differed, a HEAD
+#     push or a bare push would be judged against the wrong repository's branch and config; an explicit
+#     origin <branch> push would not, because its checks read only the command text, apart from the tag
+#     lookup and push.followTags.
 #   - --set-upstream is not pre-allowed by settings.json and reaches the operator's permission prompt.
 
 # ALLOWED: the forms every refusal points back to.
@@ -91,20 +117,30 @@ deny() {
   refuse "$1. $ALLOWED"
 }
 
-# raw_names_push: 0 when the raw input text holds git and push, each as a whole word. It is the check that runs
-# without jq or tr, so it uses only the shell's own pattern matching. The text is padded with spaces so a word at
-# either end still has a boundary. A character outside letters, digits, _ and - counts as a boundary, so a path
-# such as /usr/bin/git and a quote around the word both count.
-raw_names_push() {
-  t=" $INPUT "
-  case "$t" in
-    *[!A-Za-z0-9_-]git[!A-Za-z0-9_-]*) ;;
-    *) return 1 ;;
-  esac
-  case "$t" in
-    *[!A-Za-z0-9_-]push[!A-Za-z0-9_-]*) return 0 ;;
+# raw_has_word <word>: 0 when the raw input text holds <word> as a whole word. It uses only the shell's own
+# pattern matching, so it runs without jq or tr. The text is padded with spaces so a word at either end still has
+# a boundary. A character outside letters, digits, _ and - counts as a boundary, so a path such as /usr/bin/git and
+# a quote around the word both count. The raw text is JSON as written, where a newline, tab or carriage return is
+# the two characters backslash and n, t or r. So a backslash and one letter directly before the word also count as a
+# boundary: in echo x\ngit push the n belongs to the escape, not to the word. This over-refuses a literal backslash
+# and letter before git, which is the safe direction.
+raw_has_word() {
+  case " $INPUT " in
+    *[!A-Za-z0-9_-]"$1"[!A-Za-z0-9_-]*) return 0 ;;
+    *\\[A-Za-z]"$1"[!A-Za-z0-9_-]*) return 0 ;;
   esac
   return 1
+}
+
+# raw_names_push: 0 when the raw input text may hold a git push. That is: git and push each as a whole word
+# (raw_has_word), or a JSON unicode escape of a printable ASCII character (backslash, u, 00, then 2 to 7, then a hex
+# digit). The second case is how git or push could be spelled so the word test does not see it, and jq would decode
+# it. Claude Code writes printable ASCII as itself, so no real command carries such an escape.
+raw_names_push() {
+  case "$INPUT" in
+    *\\u00[2-7][0-9A-Fa-f]*) return 0 ;;
+  esac
+  raw_has_word git && raw_has_word push
 }
 
 # failsafe <note>: the checks cannot run. A call whose raw text holds git and push is refused; any other call
@@ -119,9 +155,9 @@ failsafe() {
 
 # protected_name <name>: 0 when <name>, read as a branch name, is a protected branch. The name is case-folded, and
 # a refs/heads/ or heads/ prefix is dropped first, because git reads both as the branch. Uses tr, so it runs only
-# after the tr check has passed.
+# after the tr check has passed. A tr that fails here counts as protected, so the call is refused.
 protected_name() {
-  n="$(printf '%s' "$1" | tr 'A-Z' 'a-z')"
+  n="$(printf '%s' "$1" | tr 'A-Z' 'a-z')" || return 0
   case "$n" in
     refs/heads/*) n="${n#refs/heads/}" ;;
     heads/*) n="${n#heads/}" ;;
@@ -148,6 +184,29 @@ cfg() {
   gitc config --get "$1" 2>/dev/null
 }
 
+# cfg_true <key>: 0 when <key> is set and is not a spelling of false. Git reads false, no, off and 0 as false and
+# true, yes, on and 1 as true. A key with no value is true, and git config --get prints the same empty text for it
+# as for an empty value, which git reads as false. The two cannot be told apart here, so an empty value counts as
+# true: the safe direction. Any value that is not a false spelling counts as true, and a config read that fails for
+# a reason other than the key being unset (exit status 1) counts as true as well.
+cfg_true() {
+  v="$(gitc config --get "$1" 2>/dev/null)"
+  rc=$?
+  [ "$rc" -eq 1 ] && return 1
+  [ "$rc" -eq 0 ] || return 0
+  v="$(printf '%s' "$v" | tr 'A-Z' 'a-z')" || return 0
+  case "$v" in
+    false | no | off | 0) return 1 ;;
+  esac
+  return 0
+}
+
+# follow_tags_check: refuse every push form when push.followTags is on. followTags sends the annotated tags
+# reachable from the pushed branch along with it, and tags stay with the operator.
+follow_tags_check() {
+  ! cfg_true push.followTags || deny "push.followTags is true, so the push would also send tags; tags stay with the operator"
+}
+
 # current_branch: sets CUR to the branch HEAD is on. A detached HEAD refuses: there is no branch to push.
 current_branch() {
   full="$(gitc symbolic-ref -q HEAD 2>/dev/null)"
@@ -163,15 +222,19 @@ head_push() {
   need_repo
   current_branch
   protected_name "$CUR" && deny "HEAD is on the protected branch $CUR"
+  follow_tags_check
   exit 0
 }
 
 # bare_push: a push with no refspec. Git picks the destination from push.default and the upstream, so each of
-# those is checked here. Exits 0 only when every check holds.
+# those is checked here, with remote.origin.mirror (a mirror remote makes a bare push send every ref) and
+# push.followTags. Exits 0 only when every check holds.
 bare_push() {
   need_repo
   current_branch
   protected_name "$CUR" && deny "HEAD is on the protected branch $CUR"
+  ! cfg_true remote.origin.mirror || deny "remote.origin.mirror is set, so a bare push would send every ref, protected branches included"
+  follow_tags_check
   [ "$(cfg "branch.$CUR.remote")" = origin ] || deny "the current branch $CUR does not track origin, so a bare push has no known destination"
   [ "$(cfg "branch.$CUR.merge")" = "refs/heads/$CUR" ] || deny "the upstream of $CUR is not the branch of the same name on origin, so a bare push could go to another branch"
   PD="$(cfg push.default)"
@@ -315,7 +378,7 @@ esac
 
 # The name's characters need no check of their own here: the per-word check above allows only letters,
 # digits, . _ / : and -, and the : split leaves no colon in SRC, so SRC holds only the allowed set.
-LC="$(printf '%s' "$SRC" | tr 'A-Z' 'a-z')"
+LC="$(printf '%s' "$SRC" | tr 'A-Z' 'a-z')" || deny "the branch name could not be case-folded, so it could not be checked"
 case "$LC" in
   refs/* | heads/*) deny "the branch name may not start with refs/ or heads/" ;;
 esac
@@ -323,6 +386,7 @@ esac
 # A tag, or a ref directly under refs/, with the same name would be chosen by git ahead of the branch. Tags and
 # other refs stay with the operator, so the push is refused.
 need_repo
+follow_tags_check
 if gitc show-ref --verify --quiet "refs/tags/$SRC" || gitc show-ref --verify --quiet "refs/$SRC"; then
   deny "$SRC also names a tag or a ref under refs/, so git would not push the branch; tags and other refs stay with the operator"
 fi
