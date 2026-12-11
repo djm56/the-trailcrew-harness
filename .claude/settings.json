@@ -26,7 +26,6 @@
       "Bash(git switch:*)", "Bash(git checkout:*)", "Bash(git add:*)",
       "Bash(git commit:*)", "Bash(git restore:*)", "Bash(git stash:*)",
       "Bash(git push origin:*)", "Bash(git push -u origin:*)", "Bash(git push)", "Bash(git push -u)",
-      "Bash(git -C * push origin:*)", "Bash(git -C * push -u origin:*)", "Bash(git -C * push)", "Bash(git -C * push -u)",
       "Bash(git fetch)", "Bash(git fetch origin)",
       "Bash(git fetch origin main)", "Bash(git fetch origin master)", "Bash(git fetch origin development)",
       "Bash(git fetch origin develop)", "Bash(git fetch origin staging)",

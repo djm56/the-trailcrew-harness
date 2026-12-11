@@ -1806,6 +1806,20 @@ expect_reason "cd <dir> && git push" "$PUSH_GUARD" "$(push_at "$R_MAIN" "cd $R_T
 expect_reason "-C then a second command" "$PUSH_GUARD" "$(push_at "$R_MAIN" "git -C $R_TASK push origin task/x; ls")" "compound"
 expect DENY "-C: a push to a protected name from a subagent" "$PUSH_GUARD" "$(bash_sub "git -C $R_TASK push origin main")"
 expect ALLOW "-C: a task push from a subagent" "$PUSH_GUARD" "$(bash_sub "git -C $R_TASK push origin task/x")"
+
+# NEW (2026-12-11, step 6.1): git -C <dir> with a subcommand other than push is out of the hook's scope, even when
+# the word push follows. These are the step 6 review's examples. The hook passes them unjudged, by design: push is
+# not the subcommand, and bringing every git command that mentions push into scope would refuse git stash push and
+# commit messages. They are safe only because no settings.json allow rule matches them; the settings.json section
+# after the push-guard cases pins that half. A change that makes either half false must change both.
+echo "== push-guard.sh: git -C <dir> <other subcommand> ... push (out of scope, passed unjudged; see settings.json section)"
+for c in "git -C $R_TASK -c core.fsmonitor=/path/to/script status push origin" \
+  "git -C $R_TASK -c alias.zz=!./p zz push origin" "git -C $R_TASK clean -fdx . push origin" \
+  "git -C $R_TASK -c core.fsmonitor=/path/to/script stash push" "git -C $R_TASK status push origin task/x" \
+  "git -C $R_TASK stash push"
+do
+  expect ALLOW "unjudged by the hook, so never pre-allowed: $c" "$PUSH_GUARD" "$(push_at "$R_MAIN" "$c")"
+done
 rm -f "$PUSH_TMP/lnk"
 
 unset GIT_CEILING_DIRECTORIES
@@ -1813,6 +1827,149 @@ unset GIT_CONFIG_NOSYSTEM
 unset RUN_HOME
 cd "$PUSH_ORIG" || exit 1
 rm -rf "$PUSH_TMP"
+
+# ---------------------------------------------------------------------------------------
+# settings.json allow rules against push-guard's scope (2026-12-11, step 6.1). The hook judges a command only when
+# push is git's subcommand; any other git command passes it unjudged (pinned above). So no allow rule may match a
+# git command whose subcommand is not push unless that command is safe to pre-approve for other reasons. In a Claude
+# Code rule, * matches any text, spaces included, so a * before the end of a rule (Bash(git -C * push origin:*))
+# matches commands with any subcommand. The step 6 review found exactly that. These cases read the real
+# settings.json (SETTINGS_JSON=<path> points them at a copy, for mutation testing) and check two things:
+#   1. No Bash allow rule holds a * other than one trailing :* or space-*.
+#   2. Under the prefix reading that (1) makes complete, no allow rule matches the review's examples, and the
+#      plain pushes the hook judges are still matched (controls).
+# The matcher is a model of Claude Code's documented rule matching, not Claude Code itself: it does not strip the
+# wrappers (timeout, nice and the rest) or the safe environment assignments Claude Code strips first, and it counts
+# a rule with a * before its end as matching every command, which is the safe direction for these checks.
+SETTINGS="${SETTINGS_JSON:-$HOOKS/../settings.json}"
+
+# rule_mid_star <rule>: 0 when <rule> is a Bash(...) rule holding a * anywhere but one trailing :* or space-*.
+rule_mid_star() {
+  case "$1" in
+    "Bash("*")") rb="${1#Bash(}"; rb="${rb%)}" ;;
+    *) return 1 ;;
+  esac
+  case "$rb" in
+    *:\*) rb="${rb%:\*}" ;;
+    *" *") rb="${rb% \*}" ;;
+  esac
+  case "$rb" in
+    *\**) return 0 ;;
+  esac
+  return 1
+}
+
+# rule_matches <rule> <command>: 0 when the Bash(...) <rule> matches <command> under the prefix model. A trailing :*
+# or space-* matches the words before it alone or followed by a space and anything; no * means an exact match; any
+# other * counts as matching (see above). A rule that is not Bash(...) never matches.
+rule_matches() {
+  case "$1" in
+    "Bash("*")") rb="${1#Bash(}"; rb="${rb%)}" ;;
+    *) return 1 ;;
+  esac
+  case "$rb" in
+    *:\*) rp="${rb%:\*}" ;;
+    *" *") rp="${rb% \*}" ;;
+    *) rp="" ;;
+  esac
+  if [ -n "$rp" ]; then
+    case "$rp" in
+      *\**) return 0 ;;
+    esac
+    case "$2" in
+      "$rp" | "$rp "*) return 0 ;;
+    esac
+    return 1
+  fi
+  case "$rb" in
+    *\**) return 0 ;;
+  esac
+  [ "$2" = "$rb" ]
+}
+
+# settings_allow_hit <command>: 0 when any rule in ALLOW_RULES matches <command>; HIT names the first that does.
+settings_allow_hit() {
+  HIT=""
+  while IFS= read -r sr; do
+    if rule_matches "$sr" "$1"; then
+      HIT="$sr"
+      return 0
+    fi
+  done <<SETTINGSALLOW
+$ALLOW_RULES
+SETTINGSALLOW
+  return 1
+}
+
+# check <label> <status>: a PASS when <status> is 0, a FAIL otherwise. For cases with no hook to run.
+check() {
+  if [ "$2" -eq 0 ]; then
+    PASS=$((PASS + 1))
+    printf 'ok    %s\n' "$1"
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL  %s\n' "$1"
+  fi
+}
+
+echo "== settings.json: the allow list is readable"
+ALLOW_RULES="$(jq -r '.permissions.allow[]' "$SETTINGS" 2>/dev/null)"
+[ -n "$ALLOW_RULES" ]
+check "settings.json allow list read from $SETTINGS" $?
+
+echo "== settings.json: the rule checks themselves (controls)"
+for r in 'Bash(git -C * push origin:*)' 'Bash(git -C * push -u origin:*)' 'Bash(git -C * push)' 'Bash(git -C * push -u)' \
+  'Bash(git * main)' 'Bash(* --version)' 'Bash(git log * main:*)'
+do
+  rule_mid_star "$r"
+  check "flags a * before the end: $r" $?
+done
+for r in 'Bash(git push origin:*)' 'Bash(git push)' 'Bash(ls *)' 'Bash(pwd)' 'mcp__playwright__*' 'Read'; do
+  ! rule_mid_star "$r"
+  check "does not flag: $r" $?
+done
+rule_matches 'Bash(git push origin:*)' 'git push origin task/x'
+check "prefix rule matches its own form" $?
+! rule_matches 'Bash(git push origin:*)' 'git push originx task/x'
+check "prefix rule needs the space after its words" $?
+! rule_matches 'Bash(git push)' 'git push origin task/x'
+check "exact rule matches only itself" $?
+rule_matches 'Bash(git -C * push origin:*)' "git -C /proj clean -fdx . push origin"
+check "a * before the end counts as matching (the step 6 rule against its own example)" $?
+
+echo "== settings.json: no Bash allow rule holds a * before its end"
+MIDSTAR=""
+while IFS= read -r sr; do
+  rule_mid_star "$sr" && MIDSTAR="$MIDSTAR [$sr]"
+done <<SETTINGSALLOW
+$ALLOW_RULES
+SETTINGSALLOW
+[ -z "$MIDSTAR" ]
+check "no allow rule with a * before its end${MIDSTAR:+; found:$MIDSTAR}" $?
+
+echo "== settings.json: no allow rule matches a git command the push guard leaves unjudged"
+for c in "git -C /proj -c core.fsmonitor=/path/to/script status push origin" \
+  "git -C /proj -c alias.zz=!./p zz push origin" "git -C /proj clean -fdx . push origin" \
+  "git -C /proj -c core.fsmonitor=/path/to/script stash push" "git -C /proj status push origin task/x" \
+  "git -C /proj push origin task/x" "git -C /proj push" "git -C /proj push -u origin task/x"
+do
+  ! settings_allow_hit "$c"
+  check "not pre-allowed: $c${HIT:+ (matched by $HIT)}" $?
+done
+
+echo "== settings.json: the plain pushes the hook judges are still pre-allowed (controls)"
+for c in 'git push origin task/x' 'git push -u origin task/x' 'git push' 'git push -u'; do
+  settings_allow_hit "$c"
+  check "pre-allowed: $c" $?
+done
+
+echo "== settings.json: a mid-rule * in the allow list is caught (mutation control)"
+SAVED_ALLOW_RULES="$ALLOW_RULES"
+ALLOW_RULES="$ALLOW_RULES
+Bash(git -C * push origin:*)"
+settings_allow_hit "git -C /proj -c alias.zz=!./p zz push origin"
+check "with Bash(git -C * push origin:*) added, the review example is matched" $?
+ALLOW_RULES="$SAVED_ALLOW_RULES"
 
 # ---------------------------------------------------------------------------------------
 # gh-guard.sh. Every gh call is judged at the caller's tier: write for junior-developer, senior-developer and

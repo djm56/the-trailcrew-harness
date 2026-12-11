@@ -56,8 +56,21 @@
 #     call outside scope, such as git stash push or git commit -m push, is not judged by this hook.
 #     Over-refusal is the design inside scope.
 #
-# settings.json allows the plain forms and denies the protected names in their plain prefix spellings. Its
-# deny list is a prefix match and does not catch the other spellings above; this hook does.
+# settings.json and this hook. settings.json pre-allows only the plain forms, each a rule that starts with the
+# words git push: Bash(git push origin:*), Bash(git push -u origin:*), Bash(git push) and Bash(git push -u). Every
+# command those rules match starts git push, so it is always in this hook's scope and always judged here. No git -C
+# form is pre-allowed: a git -C <dir> push is judged by this hook and then reaches the operator's permission prompt
+# (in auto mode, the classifier). That is deliberate (2026-12-11, step 6.1). In a Claude Code rule, * matches any
+# text, spaces included, so an allow rule such as Bash(git -C * push origin:*) also matched
+# git -C <dir> -c core.fsmonitor=<program> status push origin, or git -C <dir> clean -fdx . push origin. This hook
+# does not judge those (push is not the subcommand there), so the rule pre-approved commands nobody checked. The
+# rule for settings.json is therefore: a Bash allow rule holds no * except one trailing :* (or space and *), and a
+# push rule starts with the words git push. run-hook-tests.sh checks the first half against settings.json for every
+# Bash allow rule, and checks that no allow rule matches the review's examples.
+# The deny list names the protected branches and the force options in their plain prefix spellings, with and
+# without git -C *. A deny rule does not catch the other spellings above; this hook does. The git -C * deny rules
+# over-match in the safe direction: the * lets them refuse any git -C command whose later text reads, for example,
+# push origin main, such as a commit message. That costs a reworded message, never a push.
 #
 # Failing closed for pushes:
 #   When jq or tr is missing, the input is not a JSON object, or a tr call fails, the checks cannot run. The
@@ -105,7 +118,19 @@
 #     push or a bare push would be judged against the wrong repository's branch and config; an explicit
 #     origin <branch> push would not, because its checks read only the command text, apart from the tag
 #     lookup and push.followTags.
-#   - --set-upstream is not pre-allowed by settings.json and reaches the operator's permission prompt.
+#   - --set-upstream is not pre-allowed by settings.json and reaches the operator's permission prompt. Nor is any
+#     git -C form, so a git -C <dir> push that this hook allows still asks the operator.
+#   - A command that starts git -C <dir> (or git with any other global option) and has a subcommand other than push
+#     is out of scope, even when the word push appears later in it: git -C <dir> status push origin, git -C <dir>
+#     stash push. This hook passes those unjudged, so settings.json must never pre-allow a rule that matches them
+#     (see settings.json and this hook, above). run-hook-tests.sh pins both halves: the hook passes them, and no
+#     allow rule in settings.json matches them.
+#   - Code that git itself runs during an allowed push is not examined. A pre-push hook (.git/hooks/pre-push, or
+#     wherever core.hooksPath points), core.sshCommand, a credential helper or remote.origin.receivepack can run
+#     any program while the push runs, and that program could push to a protected branch itself. This hook judges
+#     the command text and the branch and push settings listed above, not the repository's hooks or programs.
+#     With git -C, the repository can be any work tree on disk the caller can name, not only this project, so
+#     the operator's prompt for a git -C push is where an unfamiliar repository is caught.
 
 # ALLOWED: the forms every refusal points back to.
 ALLOWED="Allowed: git push [-u|--set-upstream] origin <branch> for a branch that is not protected; git push origin HEAD while HEAD is on a branch that is not protected; a bare git push on a branch that tracks origin under its own name. Any of these may start with git -C <absolute path of a git work tree>, used once, for a project opened with --add-dir. Protected branches (main, master, staging, development, develop) are never pushed. Merges and other pushes stay with the operator."
