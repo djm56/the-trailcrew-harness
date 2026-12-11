@@ -64,9 +64,19 @@
 # text, spaces included, so an allow rule such as Bash(git -C * push origin:*) also matched
 # git -C <dir> -c core.fsmonitor=<program> status push origin, or git -C <dir> clean -fdx . push origin. This hook
 # does not judge those (push is not the subcommand there), so the rule pre-approved commands nobody checked. The
-# rule for settings.json is therefore: a Bash allow rule holds no * except one trailing :* (or space and *), and a
-# push rule starts with the words git push. run-hook-tests.sh checks the first half against settings.json for every
-# Bash allow rule, and checks that no allow rule matches the review's examples.
+# rule therefore holds in every settings scope Claude Code merges, not only this project's settings.json: the
+# project's .claude/settings.local.json, the user's ~/.claude/settings.json and managed settings too, because an
+# allow rule in any of them pre-approves the command. In each of them:
+#   - a Bash allow rule holds no * except one trailing :* (or space and *);
+#   - there is no bare Bash allow entry (Bash with no parentheses allows every command);
+#   - no Bash allow rule begins Bash(git -. A rule on a git global option, such as Bash(git --no-pager:*) or
+#     Bash(git -c:*), has no mid-* yet matches git --no-pager -c alias.zz=!./p zz push origin, which this hook
+#     leaves unjudged just as it does the git -C examples;
+#   - a push rule starts with the words git push. A git -C <dir> push is never pre-allowed, in any file: it is
+#     answered at the operator's prompt. The obvious rule to add, Bash(git -C * push origin:*), is the one above.
+# run-hook-tests.sh checks the first three against every allow rule in settings.json and, when it exists,
+# settings.local.json (the files in the repository; user and managed settings are outside it and unchecked), and
+# checks that no allow rule matches the review's examples.
 # The deny list names the protected branches and the force options in their plain prefix spellings, with and
 # without git -C *. A deny rule does not catch the other spellings above; this hook does. The git -C * deny rules
 # over-match in the safe direction: the * lets them refuse any git -C command whose later text reads, for example,
@@ -122,9 +132,9 @@
 #     git -C form, so a git -C <dir> push that this hook allows still asks the operator.
 #   - A command that starts git -C <dir> (or git with any other global option) and has a subcommand other than push
 #     is out of scope, even when the word push appears later in it: git -C <dir> status push origin, git -C <dir>
-#     stash push. This hook passes those unjudged, so settings.json must never pre-allow a rule that matches them
-#     (see settings.json and this hook, above). run-hook-tests.sh pins both halves: the hook passes them, and no
-#     allow rule in settings.json matches them.
+#     stash push. This hook passes those unjudged, so no settings file in any scope may pre-allow a rule that
+#     matches them (see settings.json and this hook, above). run-hook-tests.sh pins both halves: the hook passes
+#     them, and no allow rule in settings.json or settings.local.json matches them.
 #   - Code that git itself runs during an allowed push is not examined. A pre-push hook (.git/hooks/pre-push, or
 #     wherever core.hooksPath points), core.sshCommand, a credential helper or remote.origin.receivepack can run
 #     any program while the push runs, and that program could push to a protected branch itself. This hook judges

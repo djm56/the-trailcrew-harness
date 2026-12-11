@@ -158,7 +158,10 @@ B. READ what comes back. Satisfy yourself the step is actually done.
      - `hook` or `permission`: delegate the PROGRESS.md row to the doc writer —
        status `blocked`, Notes = the BLOCKED-BY, CALL and NEEDS lines. Then stop
        and report to the operator. For `permission`, quote the allow rule that
-       would unblock it, for example `"Bash(npm test:*)"`.
+       would unblock it, for example `"Bash(npm test:*)"`. Never suggest a
+       rule with a `*` before its end, a bare `Bash`, or one beginning
+       `Bash(git -`: a `git -C … push` is answered at the prompt, never with an
+       allow rule in any settings file (`push-guard.sh` header says why).
      - `transient`: you may re-issue the step once, unchanged. A second
        `transient` is handled like `permission`. This re-issue is not a fix
        round: it answers no review finding, so it does not count toward the

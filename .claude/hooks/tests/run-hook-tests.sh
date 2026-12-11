@@ -1820,6 +1820,13 @@ for c in "git -C $R_TASK -c core.fsmonitor=/path/to/script status push origin" \
 do
   expect ALLOW "unjudged by the hook, so never pre-allowed: $c" "$PUSH_GUARD" "$(push_at "$R_MAIN" "$c")"
 done
+# NEW (2026-12-11, step 6.3): the same class with a git global option other than -C (step 6.2 review, W2). A rule
+# such as Bash(git --no-pager:*) or Bash(git -c:*) has no mid-* and would still pre-approve these.
+for c in "git --no-pager -c alias.zz=!./p zz push origin" "git -c alias.zz=!./p zz push origin" \
+  "git --no-pager status push origin"
+do
+  expect ALLOW "unjudged by the hook, so never pre-allowed: $c" "$PUSH_GUARD" "$(push_at "$R_MAIN" "$c")"
+done
 rm -f "$PUSH_TMP/lnk"
 
 unset GIT_CEILING_DIRECTORIES
@@ -1830,18 +1837,55 @@ rm -rf "$PUSH_TMP"
 
 # ---------------------------------------------------------------------------------------
 # settings.json allow rules against push-guard's scope (2026-12-11, step 6.1). The hook judges a command only when
-# push is git's subcommand; any other git command passes it unjudged (pinned above). So no allow rule may match a
-# git command whose subcommand is not push unless that command is safe to pre-approve for other reasons. In a Claude
-# Code rule, * matches any text, spaces included, so a * before the end of a rule (Bash(git -C * push origin:*))
-# matches commands with any subcommand. The step 6 review found exactly that. These cases read the real
-# settings.json (SETTINGS_JSON=<path> points them at a copy, for mutation testing) and check two things:
+# push is git's subcommand; any other git command passes it unjudged (pinned above). So an allow rule may match a
+# git command the hook leaves unjudged only when the rule names a fixed subcommand directly after git, such as
+# Bash(git log:*); a rule that can reach any subcommand must never be there. In a Claude Code rule, * matches any
+# text, spaces included, so a * before the end of a rule (Bash(git -C * push origin:*)) matches commands with any
+# subcommand. The step 6 review found exactly that; the step 6.2 review added a bare Bash entry and a rule on a git
+# global option (Bash(git --no-pager:*)), which reach any subcommand with no mid-*. The push-guard.sh header states
+# the rule for every settings scope. These cases read the real settings.json and, when it exists,
+# settings.local.json (SETTINGS_JSON=<path> and SETTINGS_LOCAL_JSON=<path> point them at copies, for mutation
+# testing; user and managed settings live outside the repository and are not read) and check:
 #   1. No Bash allow rule holds a * other than one trailing :* or space-*.
-#   2. Under the prefix reading that (1) makes complete, no allow rule matches the review's examples, and the
+#   2. No allow entry is a bare Bash or a Bash entry not written Bash(<words>).
+#   3. No Bash allow rule begins Bash(git - (a git global option before the subcommand).
+#   4. Under the prefix reading that (1) to (3) make complete, no allow rule matches the reviews' examples, and the
 #      plain pushes the hook judges are still matched (controls).
 # The matcher is a model of Claude Code's documented rule matching, not Claude Code itself: it does not strip the
 # wrappers (timeout, nice and the rest) or the safe environment assignments Claude Code strips first, and it counts
-# a rule with a * before its end as matching every command, which is the safe direction for these checks.
+# a rule with a * before its end, and a bare or malformed Bash entry, as matching every command, which is the safe
+# direction for these checks.
 SETTINGS="${SETTINGS_JSON:-$HOOKS/../settings.json}"
+SETTINGS_LOCAL="${SETTINGS_LOCAL_JSON:-$HOOKS/../settings.local.json}"
+
+# rule_bad_shape <rule>: 0 when <rule> is a Bash entry that is not Bash(<words>): a bare Bash, Bash followed by
+# anything but a parenthesised list, or Bash(...) whose words before an optional trailing :* or space-* are empty.
+# Other tool names that start with the letters Bash, such as BashOutput, are not Bash entries and are not flagged.
+rule_bad_shape() {
+  case "$1" in
+    Bash) return 0 ;;
+    "Bash("*")") rb="${1#Bash(}"; rb="${rb%)}" ;;
+    "Bash("* | "Bash "* | Bash:* | "Bash	"*) return 0 ;;
+    *) return 1 ;;
+  esac
+  case "$rb" in
+    *:\*) rb="${rb%:\*}" ;;
+    *" *") rb="${rb% \*}" ;;
+  esac
+  case "$rb" in
+    *[!" 	"]*) return 1 ;;
+  esac
+  return 0
+}
+
+# rule_git_option <rule>: 0 when <rule> is a Bash(...) rule that begins with git (or a path ending /git) and then a
+# word starting with -, a git global option before the subcommand. Such a rule reaches any subcommand.
+rule_git_option() {
+  case "$1" in
+    "Bash(git -"* | "Bash("*"/git -"*) return 0 ;;
+  esac
+  return 1
+}
 
 # rule_mid_star <rule>: 0 when <rule> is a Bash(...) rule holding a * anywhere but one trailing :* or space-*.
 rule_mid_star() {
@@ -1861,8 +1905,10 @@ rule_mid_star() {
 
 # rule_matches <rule> <command>: 0 when the Bash(...) <rule> matches <command> under the prefix model. A trailing :*
 # or space-* matches the words before it alone or followed by a space and anything; no * means an exact match; any
-# other * counts as matching (see above). A rule that is not Bash(...) never matches.
+# other * counts as matching (see above). A bare or malformed Bash entry (rule_bad_shape) counts as matching every
+# command. Any other rule that is not Bash(...) never matches.
 rule_matches() {
+  rule_bad_shape "$1" && return 0
   case "$1" in
     "Bash("*")") rb="${1#Bash(}"; rb="${rb%)}" ;;
     *) return 1 ;;
@@ -1912,10 +1958,36 @@ check() {
   fi
 }
 
+# scan_rules <predicate>: run <predicate> (rule_mid_star, rule_bad_shape or rule_git_option) on every rule in
+# ALLOW_RULES. Returns 0 when none is flagged; FOUND lists the flagged rules, each in brackets.
+scan_rules() {
+  FOUND=""
+  while IFS= read -r sr; do
+    [ -n "$sr" ] || continue
+    "$1" "$sr" && FOUND="$FOUND [$sr]"
+  done <<SETTINGSALLOW
+$ALLOW_RULES
+SETTINGSALLOW
+  [ -z "$FOUND" ]
+}
+
+# read_local_allow <file>: print the allow rules of the settings.local.json at <file>. Prints nothing and returns 0
+# when the file is absent; returns 1 when it exists but jq cannot read it, so a malformed file is a FAIL, not a skip.
+read_local_allow() {
+  [ -e "$1" ] || return 0
+  jq -r '(.permissions.allow // [])[]' "$1" 2>/dev/null
+}
+
 echo "== settings.json: the allow list is readable"
 ALLOW_RULES="$(jq -r '.permissions.allow[]' "$SETTINGS" 2>/dev/null)"
 [ -n "$ALLOW_RULES" ]
 check "settings.json allow list read from $SETTINGS" $?
+if [ -e "$SETTINGS_LOCAL" ]; then
+  LOCAL_RULES="$(read_local_allow "$SETTINGS_LOCAL")"
+  check "settings.local.json allow list read from $SETTINGS_LOCAL" $?
+  [ -n "$LOCAL_RULES" ] && ALLOW_RULES="$ALLOW_RULES
+$LOCAL_RULES"
+fi
 
 echo "== settings.json: the rule checks themselves (controls)"
 for r in 'Bash(git -C * push origin:*)' 'Bash(git -C * push -u origin:*)' 'Bash(git -C * push)' 'Bash(git -C * push -u)' \
@@ -1936,22 +2008,48 @@ check "prefix rule needs the space after its words" $?
 check "exact rule matches only itself" $?
 rule_matches 'Bash(git -C * push origin:*)' "git -C /proj clean -fdx . push origin"
 check "a * before the end counts as matching (the step 6 rule against its own example)" $?
+for r in 'Bash' 'Bash()' 'Bash(:*)' 'Bash( *)' 'Bash(git push' 'Bash git push' 'Bash:*'; do
+  rule_bad_shape "$r"
+  check "flags a bare or malformed Bash entry: $r" $?
+done
+for r in 'Bash(git push origin:*)' 'Bash(git push)' 'Bash(pwd)' 'BashOutput' 'Read' 'mcp__playwright__*'; do
+  ! rule_bad_shape "$r"
+  check "not a bad Bash shape: $r" $?
+done
+for r in 'Bash(git --no-pager:*)' 'Bash(git -c:*)' 'Bash(git -C /proj push origin:*)' 'Bash(git -P log:*)' \
+  'Bash(/usr/bin/git -C /proj push:*)'
+do
+  rule_git_option "$r"
+  check "flags a rule beginning with a git global option: $r" $?
+done
+for r in 'Bash(git push origin:*)' 'Bash(git log:*)' 'Bash(git push -u)' 'Bash(gitk --all)' 'Read'; do
+  ! rule_git_option "$r"
+  check "not a git global option rule: $r" $?
+done
+rule_matches 'Bash' 'git --no-pager -c alias.zz=!./p zz push origin'
+check "a bare Bash entry counts as matching every command" $?
+rule_matches 'Bash(git --no-pager:*)' 'git --no-pager -c alias.zz=!./p zz push origin'
+check "Bash(git --no-pager:*) matches the non -C example (why rule 3 exists)" $?
 
 echo "== settings.json: no Bash allow rule holds a * before its end"
-MIDSTAR=""
-while IFS= read -r sr; do
-  rule_mid_star "$sr" && MIDSTAR="$MIDSTAR [$sr]"
-done <<SETTINGSALLOW
-$ALLOW_RULES
-SETTINGSALLOW
-[ -z "$MIDSTAR" ]
-check "no allow rule with a * before its end${MIDSTAR:+; found:$MIDSTAR}" $?
+scan_rules rule_mid_star
+check "no allow rule with a * before its end${FOUND:+; found:$FOUND}" $?
+
+echo "== settings.json: no bare or malformed Bash allow entry"
+scan_rules rule_bad_shape
+check "no bare or malformed Bash allow entry${FOUND:+; found:$FOUND}" $?
+
+echo "== settings.json: no Bash allow rule begins with a git global option"
+scan_rules rule_git_option
+check "no allow rule beginning Bash(git -${FOUND:+; found:$FOUND}" $?
 
 echo "== settings.json: no allow rule matches a git command the push guard leaves unjudged"
 for c in "git -C /proj -c core.fsmonitor=/path/to/script status push origin" \
   "git -C /proj -c alias.zz=!./p zz push origin" "git -C /proj clean -fdx . push origin" \
   "git -C /proj -c core.fsmonitor=/path/to/script stash push" "git -C /proj status push origin task/x" \
-  "git -C /proj push origin task/x" "git -C /proj push" "git -C /proj push -u origin task/x"
+  "git -C /proj push origin task/x" "git -C /proj push" "git -C /proj push -u origin task/x" \
+  "git --no-pager -c alias.zz=!./p zz push origin" "git -c alias.zz=!./p zz push origin" \
+  "git --no-pager status push origin"
 do
   ! settings_allow_hit "$c"
   check "not pre-allowed: $c${HIT:+ (matched by $HIT)}" $?
@@ -1969,7 +2067,43 @@ ALLOW_RULES="$ALLOW_RULES
 Bash(git -C * push origin:*)"
 settings_allow_hit "git -C /proj -c alias.zz=!./p zz push origin"
 check "with Bash(git -C * push origin:*) added, the review example is matched" $?
+! scan_rules rule_mid_star
+check "with Bash(git -C * push origin:*) added, the mid-* scan flags it" $?
 ALLOW_RULES="$SAVED_ALLOW_RULES"
+
+echo "== settings.json: a bare Bash and a git global option rule are caught (mutation controls)"
+ALLOW_RULES="$SAVED_ALLOW_RULES
+Bash"
+! scan_rules rule_bad_shape
+check "with a bare Bash added, the shape scan flags it" $?
+settings_allow_hit "git --no-pager -c alias.zz=!./p zz push origin"
+check "with a bare Bash added, the non -C example is matched" $?
+ALLOW_RULES="$SAVED_ALLOW_RULES
+Bash(git --no-pager:*)"
+! scan_rules rule_git_option
+check "with Bash(git --no-pager:*) added, the git option scan flags it" $?
+settings_allow_hit "git --no-pager -c alias.zz=!./p zz push origin"
+check "with Bash(git --no-pager:*) added, the non -C example is matched" $?
+ALLOW_RULES="$SAVED_ALLOW_RULES"
+
+echo "== settings.local.json: its allow rules are read and checked (mutation controls)"
+LOCAL_TMP="$(mktemp -d)"
+read_local_allow "$LOCAL_TMP/absent.json" >/dev/null
+check "an absent settings.local.json is skipped without failing" $?
+printf '%s\n' '{"permissions":{"allow":["Bash(git -C * push origin:*)","Bash(git -c:*)"]}}' >"$LOCAL_TMP/settings.local.json"
+ALLOW_RULES="$SAVED_ALLOW_RULES
+$(read_local_allow "$LOCAL_TMP/settings.local.json")"
+! scan_rules rule_mid_star
+check "a mid-* rule in settings.local.json is flagged" $?
+! scan_rules rule_git_option
+check "a git global option rule in settings.local.json is flagged" $?
+settings_allow_hit "git -C /proj clean -fdx . push origin"
+check "a settings.local.json rule matches the review example" $?
+printf '%s\n' '{"permissions":' >"$LOCAL_TMP/settings.local.json"
+! read_local_allow "$LOCAL_TMP/settings.local.json" >/dev/null
+check "an unreadable settings.local.json is a failure, not a skip" $?
+ALLOW_RULES="$SAVED_ALLOW_RULES"
+rm -rf "$LOCAL_TMP"
 
 # ---------------------------------------------------------------------------------------
 # gh-guard.sh. Every gh call is judged at the caller's tier: write for junior-developer, senior-developer and

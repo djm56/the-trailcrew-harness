@@ -53,7 +53,7 @@ You get **two fix rounds**. Fix and return.
 
 Sort every failure before you react to it.
 1. **Refused by a hook** (the message names `orchestrator-guard`, `qa-guard`, `gh-guard`, `push-guard`, or says *denied by hook*). This is a decision, not an obstacle. Do not retry it, rephrase it, or reach the same effect another way: another command, a script, Edit instead of Write, a different path. Stop that line of work.
-2. **Refused by a permission rule** (not pre-approved, or denied in settings). Same as 1. Do not look for an equivalent command. Report the exact command so the operator can approve it.
+2. **Refused by a permission rule** (not pre-approved, or denied in settings). Same as 1. Do not look for an equivalent command. Report the exact command so the operator can approve it. A `git -C … push` is approved at the prompt, never by an allow rule: NEEDS never suggests a rule with a `*` before its end, a bare `Bash`, or one beginning `Bash(git -` (the `push-guard.sh` header says why).
 3. **Transient error** (network timeout, a tool that crashed, a server that did not answer). You may retry the identical call **once**. A second failure is reported, not retried.
 4. **Missing tool or server** (a tool the brief needs is not available) → `missing-tool`. Do not substitute another tool.
 5. **The brief is ambiguous** on a fact you need and cannot read from the files → `ambiguous-brief`. This covers a call-in missing its trigger, its two step numbers or its fix-round index, and a fix brief that omits its round index: the question goes in the BLOCKED block as `ambiguous-brief`, with the question in NEEDS.
