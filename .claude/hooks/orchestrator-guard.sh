@@ -128,9 +128,16 @@
 #                  included), and so is a cd to such a path. "Names the scratchpad" means a word holding a /scratchpad path
 #                  segment (/scratchpad followed by / or the end of the word), or one holding /tmp/claude-<digits> or
 #                  /private/tmp/claude-<digits> that starts the word or follows a character that cannot be part of a
-#                  path (so --git-dir=/tmp/claude-1/x is caught). A path such as docs/scratchpad.md or scratchpad-notes/x
-#                  is not refused. A relative path into a scratchpad (scratchpad/x with no leading /) is not seen: reaching
-#                  it needs a cd or -C to a folder above it, and that word is refused.
+#                  path (so --git-dir=/tmp/claude-1/x is caught). The match ignores letter case, so /Scratchpad/ and
+#                  /TMP/claude-1/x are refused too (a case-insensitive file system, macOS, would resolve them); on a
+#                  case-sensitive one that over-refuses a folder that merely spells it so. A path such as docs/scratchpad.md
+#                  or scratchpad-notes/x is not refused. A relative path into a scratchpad (scratchpad/x with no leading /)
+#                  is not seen: reaching it needs a cd or -C to a folder above it, and that word is refused.
+#                  Globs: a git or cd word holding an unquoted, unescaped *, ? or [ is refused whatever it matches, because
+#                  the shell would expand it to paths the guard never reads (git -C /tmp/claude-*/-p-one/*/scr*/clone1 log,
+#                  /scratchpa[d]). A quoted glob (git log -- '*.md') reaches git as text and is allowed. The rule is
+#                  word-level: a glob in a word of another command (ls, cat, grep) is unaffected, and a glob that
+#                  an expansion builds ($X, a substitution) is refused by the expansion rules, not this one.
 #                  Reading the clone is done with the file tools (cat, grep, ls). Re-reading a wiki means a fresh clone
 #                  to a new name; no git pull is allowed in the clone.
 #                  Limits of the clone rule: a symlink a subagent plants in the project or the scratchpad, under an
@@ -554,14 +561,23 @@ function longopt(u, full,   n) {
   return (n != "" && index(full, n) == 1)
 }
 
-# scratch_word(s): true when the word s, read unquoted, names the session scratchpad: a /scratchpad path segment
-# (followed by / or the end of the word), or a /tmp/claude-<digits> folder (which covers /private/tmp/claude-) that starts
-# the word or follows a character that cannot be part of a path, as in --git-dir=/tmp/claude-1/x. A path like
+# scratch_word(s): true when the word s, read unquoted and in lower case, names the session scratchpad: a /scratchpad path
+# segment (followed by / or the end of the word), or a /tmp/claude-<digits> folder (which covers /private/tmp/claude-) that
+# starts the word or follows a character that cannot be part of a path, as in --git-dir=/tmp/claude-1/x. A path like
 # docs/scratchpad.md or x/tmp/claude-1 is not the scratchpad. A git or cd that names one is refused (see SCRATCH_MSG).
+# The text is lower-cased first, so /Scratchpad and /TMP/claude-1 are caught on a case-insensitive file system (macOS);
+# on a case-sensitive one that over-refuses a folder that merely spells it so.
 # The patterns are strings, not /regex/ literals, so the slashes need no escape in any awk.
 function scratch_word(s) {
-  s = unq(s)
-  return (s ~ "/scratchpad(/|$)" || s ~ "(^|[^A-Za-z0-9._/-])(/private)?/tmp/claude-[0-9]")
+  s = tolower(unq(s))
+  return (s ~ "/scratchpad(/|$)" || s ~ "(^|[^a-z0-9._/-])(/private)?/tmp/claude-[0-9]")
+}
+
+# globword(s): true when the skeleton word s holds a glob character (*, ? or [) outside any quote and not escaped.
+# Quoted text sits behind marker characters and an escaped character is reduced to a mark, so what is left in the
+# skeleton is what the shell would expand. Index tests, not a bracket expression, so every awk reads it the same way.
+function globword(s) {
+  return (index(s, "*") > 0 || index(s, "?") > 0 || index(s, "[") > 0)
 }
 
 # cmdword(cw): the command name when cw is a plain word (a bare name, [ or [[, or an absolute
@@ -671,8 +687,10 @@ function sed_check(from, last,   m, u, hase, expe, scr, pos1, haspos, pos1dyn, d
 function git_check(from, last,   m, u, q, sub_, ok) {
   # A git argument that names the scratchpad is refused whatever the subcommand, so no git runs in a wiki clone
   # (git -C <clone> log included). See the header.
-  for (q = from; q <= last; q++)
+  for (q = from; q <= last; q++) {
     if (w[q] != "" && scratch_word(w[q])) found(SCRATCH_MSG)
+    if (w[q] != "" && globword(w[q])) found(GLOB_MSG)
+  }
   m = from
   while (m <= last) {
     u = unq(w[m])
@@ -759,7 +777,10 @@ function check_reader(v, from, last,   m, u, np, ok) {
   }
   # cd into the scratchpad would leave the shell where a plain git call reads a wiki clone. See SCRATCH_MSG.
   if (v == "cd") {
-    for (m = from; m <= last; m++) if (w[m] != "" && scratch_word(w[m])) found(SCRATCH_MSG)
+    for (m = from; m <= last; m++) {
+      if (w[m] != "" && scratch_word(w[m])) found(SCRATCH_MSG)
+      if (w[m] != "" && globword(w[m])) found(GLOB_MSG)
+    }
     return
   }
   if (v == "unzip") { unzip_check(from, last); return }
@@ -856,6 +877,7 @@ function check_reader(v, from, last,   m, u, np, ok) {
 
 BEGIN {
   UNZIP_MSG = "`unzip` is allowed only with -l, -p, -t, -v or -Z and plain, unquoted archive names"
+  GLOB_MSG = "a git or cd word holds an unquoted glob character (*, ? or [); the shell would expand it to paths the guard cannot read, such as a scratchpad folder. Write the path out, or quote the pattern"
   SCRATCH_MSG = "a git or cd argument names the scratchpad, where a wiki clone is kept; no git command runs in a clone and cd does not enter the scratchpad, because a subagent can plant the .git/config of a clone. Run the command from the project folder, with a path outside the scratchpad"
   SEDDYN = "`sed` script made with an expansion (a double-quoted or unquoted $); write the script in single quotes"
   SYSPATH = "^(/usr/local/bin|/usr/bin|/bin|/usr/sbin|/sbin|/opt/homebrew/bin)/[A-Za-z][A-Za-z0-9_.+-]*$"

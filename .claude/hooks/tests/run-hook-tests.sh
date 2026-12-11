@@ -950,6 +950,25 @@ expect ALLOW "cd into a project folder named scratchpad.d"                 "$GUA
 expect DENY  "git pull with no path (the subcommand is not a read)" "$GUARD" "$(bash_main "git pull --ff-only")"
 expect ALLOW "control: git -C a project folder is still a read"     "$GUARD" "$(bash_main "git -C /p log --oneline")"
 
+# W3 (step 8.3): a glob or a different letter case can spell a scratchpad path that the segment match does not see.
+# Unquoted glob characters in a git or cd word are refused; the segment match ignores letter case.
+expect_reason "git -C a globbed scratchpad path (* in every folder)"  "$GUARD" "$(bash_main "git -C /tmp/claude-*/-p-one/*/scr*/clone1 log")" "unquoted glob"
+expect_reason "git -C /scratchpa[d] (bracket class)"                  "$GUARD" "$(bash_main "git -C /tmp/x/scratchpa[d]/clone1 log")" "unquoted glob"
+expect_reason "git -C a ? glob"                                       "$GUARD" "$(bash_main "git -C /tmp/claude-?/x log")" "unquoted glob"
+expect_reason "cd into a globbed scratchpad path"                     "$GUARD" "$(bash_main "cd /tmp/claude-*/-p-one && ls")" "unquoted glob"
+expect_reason "git log with an unquoted pathspec glob"                "$GUARD" "$(bash_main "git log -- docs/*.md")" "unquoted glob"
+expect_reason "git log, --git-dir with a glob"                        "$GUARD" "$(bash_main "git --git-dir=/tmp/x*/.git log")" "unquoted glob"
+expect_reason "git -C a path named /Scratchpad/ (letter case)"        "$GUARD" "$(bash_main "git -C /x/Scratchpad/clone1 log")" "names the scratchpad"
+expect_reason "git -C a path under /SCRATCHPAD"                       "$GUARD" "$(bash_main "git -C /x/SCRATCHPAD log")" "names the scratchpad"
+expect_reason "git -C /TMP/claude-1/x (letter case)"                  "$GUARD" "$(bash_main "git -C /TMP/claude-1/x log")" "names the scratchpad"
+expect_reason "git -C /Private/Tmp/claude-1/x (letter case)"          "$GUARD" "$(bash_main "git -C /Private/Tmp/claude-1/x log")" "names the scratchpad"
+expect_reason "cd into /Scratchpad/ (letter case)"                    "$GUARD" "$(bash_main "cd /x/Scratchpad/clone1 && ls")" "names the scratchpad"
+expect ALLOW "a quoted glob reaches git as text (pathspec in single quotes)"  "$GUARD" "$(bash_main "git log -- '*.md'")"
+expect ALLOW "a quoted glob reaches git as text (double quotes)"      "$GUARD" "$(bash_main "git diff HEAD~1 -- \"docs/*.md\"")"
+expect ALLOW "an escaped glob character is not expanded"              "$GUARD" "$(bash_main "git log -- docs/a\\*.md")"
+expect ALLOW "a glob in another command's word (ls) is not judged by the git and cd rule" "$GUARD" "$(bash_main "ls docs/*.md")"
+expect ALLOW "docs/Scratchpad.md is still a file name stem under case folding" "$GUARD" "$(bash_main "git log -- docs/Scratchpad.md")"
+
 rm -rf "/tmp/claude-$$"
 
 # ---------------------------------------------------------------------------------------
