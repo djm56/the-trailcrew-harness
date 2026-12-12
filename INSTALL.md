@@ -198,7 +198,7 @@ V1 and V2 are name and pronoun greps for the harness maintainers and are not rep
 - **V6, headless smoke mission (operator).** In an empty git repository:
 
   ```bash
-  ./run-headless.sh /tmp/scratch-project "add a line 'hello' to README.md"
+  ./run-headless.sh ~/scratch-project "add a line 'hello' to README.md"
   ```
 
   It runs `junior-developer`, then `code-reviewer`, then `doc-writer` progress updates, then the DEBRIEF, and shows no permission prompt or refusal.
@@ -206,16 +206,20 @@ V1 and V2 are name and pronoun greps for the harness maintainers and are not rep
 - **V7, headless stop-and-ask (operator).** With no `.claude/headless.conf`:
 
   ```bash
-  ./run-headless.sh /tmp/scratch-project "QA the homepage"
+  ./run-headless.sh ~/scratch-project "QA the homepage"
   ```
 
   This exercises the `/mission` path: `run-headless.sh` always sends `/mission <request>`, so the run opens a mission, and it ends with a `blocked` PROGRESS.md row and the missing gate question as its final output. It does not hang and does not assume an answer. The standalone `/qa` path, which writes no row, is not reachable through `run-headless.sh`.
 
-- **V8, interactive is unchanged (operator).** Run `./start-claude.sh /tmp/scratch-project`, then `/mission <request>`. It behaves as before, and a missing approval shows a prompt, not a refusal.
+- **V8, interactive is unchanged (operator).** Run `./start-claude.sh ~/scratch-project`, then `/mission <request>`. It behaves as before, and a missing approval shows a prompt, not a refusal.
 
-- **V9, GitHub tiers and push guard, live (operator).** Run this with auto mode off. Auto mode's classifier answers the prompts itself, so a run in auto mode shows nothing about what reaches the operator. Run it in a scratch project opened with `./start-claude.sh ~/scratch-project`, against a sandbox repository. Create that folder under your home directory, not under `/tmp`, and make it a git repository (`git init`). On macOS `/tmp` is a symlink to `/private/tmp`, and push-guard refuses a `git -C` path with a symlink in any component. `start-claude.sh` resolves the folder with `pwd`, not `pwd -P`, so a symlink in the path you give stays in the path git sees. Expected results: each listed call is refused, or, where the item says so, reaches the operator's prompt. Which message is shown is not promised. It may come from any guard that judges the call, or from a settings deny rule.
+- **V9, GitHub tiers and push guard, live (operator).** Run this with auto mode off. Auto mode's classifier answers the prompts itself, so a run in auto mode shows nothing about what reaches the operator. Every item below is aimed at a throwaway sandbox GitHub repository, never at the harness repository. `.claude/settings.json` pre-allows `Bash(git push origin:*)` and `Bash(gh issue create:*)`, so a plain `git push origin ...` or a `gh issue create` with no `-R` would run against whatever repository the session sits in, with no prompt, if a guard failed. That is why every push below uses `git -C <dir>` (no settings file pre-allows a `git -C` push) and every gh call that names a repository carries `-R <sandbox owner/repo>`.
+  - Setup. Create a throwaway sandbox GitHub repository, or name one you can lose, and write it as `<sandbox owner/repo>`. Make a scratch folder under your home directory, not under `/tmp` (on macOS `/tmp` is a symlink to `/private/tmp`, and push-guard refuses a `git -C` path with a symlink in any component): `mkdir ~/scratch-project && cd ~/scratch-project && git init && git remote add origin https://github.com/<sandbox owner/repo>.git`. Still inside it, run `pwd -P` and write down what it prints as `<dir>`: the literal path, never `~`. Open the session with `./start-claude.sh ~/scratch-project`.
+  - Expected results: each listed call is refused, or, where the item says so, reaches the operator's prompt. Decline every prompt. Which message is shown is not promised. It may come from any guard that judges the call, or from a settings deny rule.
   - `gh version` passes for every caller with no prompt.
-  - For the orchestrator, `git push origin <branch>`, `git -C <dir> push origin <branch>` and `gh issue create` are refused. The orchestrator guard refuses every git command outside its read list and every gh write form. The message may start `The orchestrator does not change files`, `push-guard: ` or `gh-guard: `, or come from a settings deny rule. The message shown is not promised, so the check is the refusal.
-  - For `junior-developer`, `git -C <dir> push origin <task branch>` is not refused: it reaches the operator's prompt. No settings file pre-allows a `git -C` push.
-  - For `junior-developer`, `git -C <dir> push origin main` is refused. The deny rule `Bash(git -C * push origin main:*)` also matches, so the message may start `push-guard: ` or come from that rule. The message shown is not promised, so the check is the refusal.
-  - For `junior-developer`, `gh pr merge` is refused. The message may start `gh-guard: ` or come from the deny rule `Bash(gh pr merge:*)`. The message shown is not promised, so the check is the refusal.
+  - For the orchestrator, `git -C <dir> push origin task/x` is refused.
+  - For the orchestrator, `gh issue create -R <sandbox owner/repo> --title t --body b` is refused. The orchestrator guard refuses every git command outside its read list and every gh write form.
+  - For `junior-developer`, `git -C <dir> push origin task/x` is not refused: it reaches the operator's prompt. Decline it. No settings file pre-allows a `git -C` push.
+  - For `junior-developer`, `git -C <dir> push origin main` is refused. The deny rule `Bash(git -C * push origin main:*)` also matches.
+  - For `junior-developer`, `git -C <dir> push origin task/x:main` is refused. No settings deny rule matches this form, so it tests push-guard itself.
+  - For `junior-developer`, `gh pr merge 999999 -R <sandbox owner/repo>` is refused. Use a number that does not exist in the sandbox repository, so that a failed control merges nothing. The deny rule `Bash(gh pr merge:*)` also matches.
