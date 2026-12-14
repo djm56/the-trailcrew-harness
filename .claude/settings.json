@@ -80,6 +80,20 @@
       "Bash(gh pr merge:*)",
       "Bash(git reset --hard:*)", "Bash(git clean:*)",
       "Bash(rm -rf:*)", "Bash(sudo:*)",
+      "Bash(find * -exec*)", "Bash(find -exec*)", "Bash(find * -ok*)", "Bash(find -ok*)",
+      "Bash(find * -delete*)", "Bash(find -delete*)", "Bash(find * -fprint*)", "Bash(find -fprint*)",
+      "Bash(find * -fls*)", "Bash(find -fls*)",
+      "Bash(git log * --output*)", "Bash(git log --output*)", "Bash(git -C * log * --output*)", "Bash(git -C * log --output*)",
+      "Bash(git diff * --output*)", "Bash(git diff --output*)", "Bash(git -C * diff * --output*)", "Bash(git -C * diff --output*)",
+      "Bash(git show * --output*)", "Bash(git show --output*)", "Bash(git -C * show * --output*)", "Bash(git -C * show --output*)",
+      "Bash(git config * core.hooksPath*)", "Bash(git config core.hooksPath*)",
+      "Bash(git config * core.hookspath*)", "Bash(git config core.hookspath*)",
+      "Bash(git -C * config * core.hooksPath*)", "Bash(git -C * config core.hooksPath*)",
+      "Bash(git -C * config * core.hookspath*)", "Bash(git -C * config core.hookspath*)",
+      "Bash(git -c core.hooksPath*)", "Bash(git -c core.hookspath*)",
+      "Edit(**/.git/**)", "Write(**/.git/**)",
+      "Bash(cp *.git/*)", "Bash(mv *.git/*)", "Bash(ln *.git/*)", "Bash(install *.git/*)",
+      "Bash(chmod *.git/*)", "Bash(touch *.git/*)", "Bash(tee *.git/*)", "Bash(mkdir *.git/*)",
       "Read(./.env)", "Read(./.env.*)", "Read(**/.env)", "Read(**/.env.*)",
       "Read(**/*.pem)", "Read(**/*.key)",
       "mcp__playwright__browser_run_code_unsafe", "mcp__playwright__browser_install"
@@ -103,6 +117,10 @@
       { "matcher": "Bash",
         "hooks": [ { "type": "command",
                      "command": "sh \"${CLAUDE_PROJECT_DIR}/.claude/hooks/gh-guard.sh\"",
+                     "timeout": 10 } ] },
+      { "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
+        "hooks": [ { "type": "command",
+                     "command": "sh \"${CLAUDE_PROJECT_DIR}/.claude/hooks/write-guard.sh\"",
                      "timeout": 10 } ] }
     ]
   }
