@@ -82,7 +82,10 @@
 # The deny list names the protected branches and the force options in their plain prefix spellings, with and
 # without git -C *. A deny rule does not catch the other spellings above; this hook does. The git -C * deny rules
 # over-match in the safe direction: the * lets them refuse any git -C command whose later text reads, for example,
-# push origin main, such as a commit message. That costs a reworded message, never a push.
+# push origin main, such as a commit message. That costs a reworded message, never a push. Each of these rules
+# ends in a plain * (Bash(git -C * push origin main*)), not :*, after Claude Code warned about the :* form. The
+# trailing * also matches longer words, so main* refuses a branch named mainline and develop* one named
+# development. That is the safe direction too.
 #
 # Failing closed for pushes:
 #   When jq or tr is missing, the input is not a JSON object, or a tr call fails, the checks cannot run. The
