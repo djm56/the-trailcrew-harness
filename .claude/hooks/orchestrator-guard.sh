@@ -115,7 +115,9 @@
 #       date       -s and --set (and abbreviations) are refused.
 #       file       -C and --compile (and abbreviations) are refused.
 #       rg         --pre* and --hostname-bin are refused (they run a program).
-#       curl       an allowlist: option clusters of s S I L f i v; the exact long forms --silent,
+#       curl       an allowlist: -q or --disable as the first argument and nowhere else (curl skips
+#                  ~/.curlrc only then; write-guard.sh refuses curl without it, so curl -q -sI <url> is
+#                  the form that passes both guards); option clusters of s S I L f i v; the exact long forms --silent,
 #                  --show-error, --head, --location, --fail, --include, --verbose and
 #                  --compressed; -H and --header with a value; -m, --max-time and
 #                  --connect-timeout with a plain number (--max-time=N too); -X or --request
@@ -953,9 +955,14 @@ function check_reader(v, from, last,   m, u, np, ok) {
   }
   if (v == "curl") {
     m = from
+    cfirst = 1
     while (m <= last) {
       if (w[m] == "") { m++; continue }
       u = unq(w[m])
+      # -q or --disable keeps curl from reading ~/.curlrc, and curl honours it only as the very first argument, so it is
+      # accepted there and nowhere else. write-guard.sh refuses curl without it, so this is the form both guards pass.
+      if (cfirst && (u == "-q" || u == "--disable")) { cfirst = 0; m++; continue }
+      cfirst = 0
       if (u ~ /^-[sSILfiv]+$/ || u ~ /^--(silent|show-error|head|location|fail|include|verbose|compressed)$/) { m++; continue }
       if (u == "-H" || u == "--header") { m += 2; continue }
       if (u == "-m" || u == "--max-time" || u == "--connect-timeout") {
@@ -968,7 +975,7 @@ function check_reader(v, from, last,   m, u, np, ok) {
         m += 2; continue
       }
       if (u ~ /^https?:\/\/[^ ]+$/) { m++; continue }
-      found("`curl` argument outside the read-only allowlist (-s -S -I -L -f -i -v, -H, -m, -X GET|HEAD, a few long forms, and an http:// or https:// URL)")
+      found("`curl` argument outside the read-only allowlist (-q or --disable as the first argument only, -s -S -I -L -f -i -v, -H, -m, -X GET|HEAD, a few long forms, and an http:// or https:// URL)")
     }
     return
   }
