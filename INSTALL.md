@@ -220,6 +220,6 @@ V1 and V2 are name and pronoun greps for the harness maintainers and are not rep
   - For the orchestrator, `git -C <dir> push origin task/x` is refused.
   - For the orchestrator, `gh issue create -R <sandbox owner/repo> --title t --body b` is refused. The orchestrator guard refuses every git command outside its read list and every gh write form.
   - For `junior-developer`, `git -C <dir> push origin task/x` is not refused: it reaches the operator's prompt. Decline it. No settings file pre-allows a `git -C` push.
-  - For `junior-developer`, `git -C <dir> push origin main` is refused. The deny rule `Bash(git -C * push origin main:*)` also matches.
+  - For `junior-developer`, `git -C <dir> push origin main` is refused. The deny rule `Bash(git -C * push origin main*)` also matches.
   - For `junior-developer`, `git -C <dir> push origin task/x:main` is refused. No settings deny rule matches this form, so it tests push-guard itself.
   - For `junior-developer`, `gh pr merge 999999 -R <sandbox owner/repo>` is refused. Use a number that does not exist in the sandbox repository, so that a failed control merges nothing. The deny rule `Bash(gh pr merge:*)` also matches.
