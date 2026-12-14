@@ -55,7 +55,7 @@
       "Bash(gh auth status:*)", "Bash(gh api:*)",
       "Bash(gh version)", "Bash(gh --version)",
 
-      "Bash(curl -sI:*)", "Bash(curl -I:*)",
+      "Bash(curl -q -sI:*)", "Bash(curl -q -I:*)",
 
       "mcp__playwright__*"
     ],
@@ -121,7 +121,8 @@
       { "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
         "hooks": [ { "type": "command",
                      "command": "sh \"${CLAUDE_PROJECT_DIR}/.claude/hooks/write-guard.sh\"",
-                     "timeout": 10 } ] }
+                     "timeout": 10,
+                     "onFailure": "block" } ] }
     ]
   }
 }

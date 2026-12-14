@@ -6,10 +6,13 @@
 # pre-allowed git commands run repository hooks (git commit runs pre-commit, git switch and git checkout run
 # post-checkout, git merge and git pull run post-merge, git push runs pre-push), so a hook planted in a repository
 # runs with no prompt. Three holes are closed here, all as refusals:
-#   1. A write into a git directory: any Edit, Write, MultiEdit or NotebookEdit on a path with a .git component
-#      (.git/hooks/*, .git/config, anything inside it), and any Bash command that writes to such a path.
-#   2. Setting core.hooksPath: any git config or git -c that names hooksPath, in any letter case, and any write of
-#      hooksPath into a file.
+#   1. A write into a git directory or a git config file: any Edit, Write, MultiEdit or NotebookEdit on a path with a
+#      .git component (.git/hooks/*, .git/config, anything inside it), or on a git config file outside a repository (a
+#      last component of .gitconfig, a path ending in git/config such as ~/.config/git/config and
+#      $XDG_CONFIG_HOME/git/config, or ending in etc/gitconfig), and any Bash command that writes to such a path.
+#   2. Setting core.hooksPath in a command: any git config or git -c that names hooksPath, in any letter case, and
+#      any command that holds hooksPath and writes a file (a redirect or a write-capable command). Other routes to the
+#      same setting are listed under Known limitations; this guard does not close them.
 #   3. Two actions that write or run things through a command the permission rules allow: find with -exec,
 #      -execdir, -ok, -okdir, -delete, -fprint, -fprint0, -fprintf or -fls, and git with --output (git log, git diff
 #      and git show write the diff to a file).
@@ -51,7 +54,15 @@
 #       physical check above, run on every target and redirect target the scanner collects, whether or not the
 #       command names .git). This holds for commands the scanner could not read in full too: a heredoc, a comment,
 #       a substitution or a subshell in a command that names no .git is read tolerantly (see Design), and every
-#       redirect target in its text is checked.
+#       redirect target in its text is checked. In that tolerant read a # starts a comment only at the start of a
+#       word, and an expansion it cannot read is taken whole up to its closing brace, so the # in ${#x} is not a
+#       comment and does not hide the rest of the command.
+#     - an allowed command is given an option that runs a program or reads a config file the hook cannot see: rg
+#       --pre, --pre-glob and --hostname-bin (and RIPGREP_CONFIG_PATH in the command); sort --compress-program and
+#       its abbreviations; curl -K and --config; git push, fetch or pull with --receive-pack, --upload-pack or
+#       --exec. curl is also refused unless -q (or --disable) is its first argument, because curl reads ~/.curlrc
+#       first and that file can set an output file; the refusal says to write curl -q -sI ... (the settings allow
+#       rules are for curl -q -sI and curl -q -I).
 #     - a git command names hooksPath: any git word equal to config, -c (or -cNAME=VALUE), or --config-env, in a
 #       command that also holds hookspath or core.hooks in any letter case. This covers git config core.hooksPath
 #       x, git config --get core.hooksPath, git -c core.hooksPath=x commit, git -C d config --global core.hookspath
@@ -93,9 +104,13 @@
 #      expansion; a git config or -c key that starts with an expansion; a find action as a word; a word starting
 #      --out; a request for a git directory (--git-dir, --git-path, --git-common-dir, --absolute-git-dir, $GIT_DIR,
 #      $GIT_COMMON_DIR, as in cp x $(git rev-parse --git-path hooks)/y); ANSI-C quoting with a backslash; a brace
-#      expansion ({ then , or .. then }, ignoring nesting, quotes and escapes, as gh-guard.sh does); or a glob that
-#      could match the name .git (a component that starts with . or [ and matches, for example .g*, .[g]it, .gi?,
-#      -o.g*). A glob that starts with * or ? does not match .git in a default shell (no dotglob) and is not read.
+#      expansion ({ then , or .. then }, ignoring nesting, in unquoted text only); or a glob that could match the
+#      name .git (a component that starts with . or [ and matches, for example .g*, .[g]it, .gi?, -o.g*). A group
+#      that follows a word character, a zsh glob group such as .g(i)t or a bash extglob such as .g@(i)t, +( ), ?( ),
+#      *( ) and !( ), is read as any text; an unclosed group counts as a match. A glob that starts with * or ? does
+#      not match .git in a default shell (no dotglob) and is not read. A path that names a git config file
+#      (.gitconfig, git/config, etc/gitconfig) triggers too. The string after env -S is decoded as env decodes it
+#      (\_ is a blank, \t \n \" \\ \$ \# and so on) and its trigger is worked out on the decoded text.
 #      Bracket expressions are matched by hand, never compiled into a regular expression, so no command text can
 #      make the scanner itself fail (an inverted range such as .[z-a] simply matches nothing).
 #   2. Subset. A triggered command must be written in the same small syntax gh-guard.sh reads: words;
@@ -103,8 +118,10 @@
 #      parameters and ${name}; the separators ; & | && || and newline; reserved words; VAR=value prefixes; and the
 #      redirections n> n>> n< n<> n>| n>&m n<&m &> &>>. A here-document or here-string, a # outside quotes, a
 #      backslash outside single quotes, a backtick, $( ), $[ ], ${...} other than ${name}, ( ), { }, an array
-#      subscript before = and a quote left open are refused. The refusal says to put the text in a file (git commit
-#      -F <file>, gh --body-file) or in single quotes. What this costs: a command that names .git (or has a brace
+#      subscript before = and a quote left open are refused. The refusal says what passes: text in single quotes with
+#      no backslash, a message or body in a file (git commit -F <file>, gh --body-file), or the write run as its own
+#      plain command. A brace expansion is looked for in unquoted text only, so an awk program in single quotes
+#      that holds braces and a comma does not trigger. What this costs: a command that names .git (or has a brace
 #      expansion) and also uses a heredoc, comment, substitution, subshell or brace is refused. A command that
 #      triggers on nothing is not refused for its syntax. It is still scanned, tolerantly: ( ) { } read as
 #      separators, a # at the start of a word as a comment (as in the shell), a backslash as an ordinary character,
@@ -146,9 +163,20 @@
 # A refusal prints a permissionDecision "deny" object on stdout, the same reason on stderr, and exits 2, the shape
 # the other guards use. Every reason, the fail-closed ones too, starts with "write-guard: ", added once in deny().
 #
-# Awk. The scanner uses only POSIX awk and runs with LC_ALL=C. It has been run under gawk 5.2.1, mawk, busybox awk
-# and the one-true-awk (BWK awk, original-awk 2023-11-27); the suite takes WG_AWK to run it under another (see
-# tests/run-hook-tests.sh). A different awk that reads the program differently is caught by the OK-line rule.
+# Bounds. Command text must not be able to run the guard past its time limit, because a hook that times out is not a
+# refusal unless the settings entry says "onFailure": "block" (Claude Code reads that key from v2.1.295; with an
+# older Claude Code a timeout lets the call through, so the minimum version is v2.1.295). The entry carries it. The
+# work is also bounded: a command over 32768 bytes is not scanned (it takes the fail-closed path, which refuses it when
+# it could name .git, hooksPath or a protected target and lets plain text through); the glob matcher walks the pattern
+# once (no backtracking); a glob component over 200 characters, or a word of over 40 components, reads as matching;
+# and a command with over 4000 words, 2000 simple commands, 300 glob words, 1000 quoted parts, 500 or 1500 redirects,
+# 40 write targets or 32 cd targets is refused, with a reason that says to run smaller commands. A path through more
+# than 8 symlinks reads as inside .git. The suite runs worst-case inputs under a timeout.
+#
+# Awk. The scanner uses only POSIX awk and runs with LC_ALL=C. The suite runs a block of cases (the refusals and
+# passes for each rule, and the timed worst-case inputs) under gawk 5.2.1, mawk, busybox awk and the one-true-awk (BWK
+# awk, original-awk 2023-11-27, named by WG_ORIGINAL_AWK), and runs the WHOLE suite when an awk is put first on PATH
+# (see tests/run-hook-tests.sh). A different awk that reads the program differently is caught by the OK-line rule.
 #
 # Known limitations (a guard against accidental and casual planting, not a sandbox):
 #   - Text scanning. A path or command word assembled by the shell with no .git text in the command, such as
@@ -162,7 +190,14 @@
 #     which is refused only for the listed command words and runners. The other pre-allowed commands were checked
 #     for a way to write a file: ls, cat, head, tail, wc, grep, rg, diff, stat, date, pwd, which, cut and jq have
 #     none; file -C -m X writes X.mgc (a file that git does not run); find, sort, uniq and tree are covered
-#     above; rg --pre CMD runs a program but writes nothing itself (an exec route like a runner, not closed).
+#     above. The options that make an allowed command run a program or read a config file are refused by word (rg
+#     --pre, --pre-glob, --hostname-bin and RIPGREP_CONFIG_PATH; sort --compress-program; curl -K, --config and a
+#     missing -q; git --receive-pack, --upload-pack and --exec). Not closed: git program settings reached through -c
+#     or the environment (core.pager, core.editor, core.sshCommand, diff.external, GIT_EXTERNAL_DIFF, GIT_SSH_COMMAND,
+#     GIT_EDITOR, GIT_PAGER); the shell's own config for the allowed commands is not read.
+#   - Abbreviations. A long option the guard reads is read for every abbreviation of three characters or more (--o for
+#     --output, --t for --target-directory). An abbreviation that is ambiguous for the command is read as well, which
+#     over-refuses and never under-refuses.
 #   - Symlinks. The physical check follows symlinks that exist when the hook runs. A symlink created earlier in the
 #     same command and then written through (ln -s .git/hooks h; echo x > h/pre-commit) is caught only because ln
 #     names .git. A symlink created from a name that holds no .git text is not seen until it exists. When the
@@ -315,10 +350,15 @@ failsafe() {
   exit 0
 }
 
-# has_git_comp <path>: 0 when some component of path is .git, in any letter case. Pure pattern matching.
+# has_git_comp <path>: 0 when some component of path is .git, or the path is a git config file outside a repository
+# (a last component of .gitconfig, or a path ending in git/config or etc/gitconfig), in any letter case. core.hooksPath
+# set in such a file applies to every repository. Pure pattern matching.
 has_git_comp() {
   case "/$1/" in
     */[.][Gg][Ii][Tt]/*) return 0 ;;
+  esac
+  case "$1" in
+    */[.][Gg][Ii][Tt][Cc][Oo][Nn][Ff][Ii][Gg] | */[Gg][Ii][Tt]/[Cc][Oo][Nn][Ff][Ii][Gg] | */[Ee][Tt][Cc]/[Gg][Ii][Tt][Cc][Oo][Nn][Ff][Ii][Gg]) return 0 ;;
   esac
   return 1
 }
@@ -360,6 +400,8 @@ phys() {
   n=0
   base="$head"
   while [ "$n" -lt 40 ]; do
+    # More than 8 symlink hops is read as inside .git: each hop is a process, and the guard has a time limit.
+    if [ "$n" -gt 8 ]; then printf '%s' '?unreadable'; return 0; fi
     if [ -L "$base" ]; then
       command -v readlink >/dev/null 2>&1 || { printf '%s' '?unreadable'; return 0; }
       lt="$(readlink "$base")"
@@ -492,15 +534,22 @@ function cluster(u, want, others,   i, ch, rest) {
   }
 }
 
-# has_gitcomp0(s): s, split at /, has a component equal to .git (already lower case).
+# has_gitcomp0(s): s, split at /, has a component equal to .git, or names a git config file outside a repository: a last
+# component of .gitconfig, a path ending in git/config (~/.config/git/config, $XDG_CONFIG_HOME/git/config) or in
+# etc/gitconfig. The text is already lower case. The config files matter because core.hooksPath set there applies to
+# every repository.
 function has_gitcomp0(s,   n, t, k) {
   n = split(s, t, "/")
   for (k = 1; k <= n; k++) if (t[k] == ".git") return 1
+  while (n > 0 && t[n] == "") n--
+  if (n >= 1 && t[n] == ".gitconfig") return 1
+  if (n >= 2 && t[n] == "config" && t[n - 1] == "git") return 1
+  if (n >= 2 && t[n] == "gitconfig" && t[n - 1] == "etc") return 1
   return 0
 }
 
-# has_gitcomp(s): s, split at /, has a component equal to .git (any letter case). Text after an = counts too, so
-# of=.git/x and --git-dir=.git are seen, and so does a path attached to a short option (-o.git/x, -sIo.git/x).
+# has_gitcomp(s): s, split at /, names a .git component or a git config file (any letter case). Text after an = counts
+# too, so of=.git/x and --git-dir=.git are seen, and so does a path attached to a short option (-o.git/x, -sIo.git/x).
 function has_gitcomp(s,   e, t) {
   s = tolower(s)
   e = index(s, "=")
@@ -511,11 +560,44 @@ function has_gitcomp(s,   e, t) {
   return 0
 }
 
-# brace_expands(s): true when s holds a { that is followed later by a , or .. and then later by a }. Same test as
-# gh-guard.sh: it does not model the grammar, so it reads more than the shell expands and never less.
-function brace_expands(s) {
+# unquoted(s): s with its single-quoted and double-quoted text removed, and each backslash pair removed, so that a test
+# for a brace expansion reads only text the shell would expand. A double-quoted part that holds a command substitution
+# ($( or a backtick) is kept, since the shell expands what is inside it.
+function unquoted(s,   n, i, ch, st, out, reg) {
+  n = length(s); st = 0; out = ""; reg = ""
+  for (i = 1; i <= n; i++) {
+    # A run of ordinary characters is taken whole (one append, not one per character).
+    if (st == 0 && match(substr(s, i, 512), /^[^\\\047"]+/)) { out = out substr(s, i, RLENGTH); i += RLENGTH - 1; continue }
+    ch = substr(s, i, 1)
+    if (st == 1) { if (ch == "\047") st = 0; continue }
+    if (st == 2) {
+      if (ch == "\"") { st = 0; if (index(reg, "$(") > 0 || index(reg, "`") > 0) out = out reg; reg = ""; continue }
+      if (ch == "\\") { i++; continue }
+      reg = reg ch
+      continue
+    }
+    if (ch == "\\") { i++; continue }
+    if (ch == "\047") { st = 1; continue }
+    if (ch == "\"") { st = 2; reg = ""; continue }
+    out = out ch
+  }
+  if (st == 2) out = out reg
+  return out
+}
+
+# brace_expands(s): true when the unquoted text of s holds a { that is followed later by a , or .. and then later by a
+# }. Same test as gh-guard.sh: it does not model the grammar, so it reads more than the shell expands and never less.
+function brace_expands(s,   p, r) {
+  s = unquoted(s)
   gsub(/\n/, " ", s)
-  return (s ~ /[{].*(,|[.][.]).*[}]/)
+  # Linear: the first { is the best start, the first , or .. after it the best middle, and any } after that ends it. A
+  # single regex for the whole shape is quadratic on a text full of { characters.
+  p = index(s, "{")
+  if (p == 0) return 0
+  s = substr(s, p + 1)
+  if (!match(s, /,|[.][.]/)) return 0
+  r = substr(s, RSTART + RLENGTH)
+  return (index(r, "}") > 0)
 }
 
 # class_end(t): the position of the ] that closes a bracket expression whose text t starts after the [, or 0 when it
@@ -565,69 +647,117 @@ function class_has(cls, ch,   neg, ln, i, a, b, m, tp, e) {
   return neg ? !m : m
 }
 
-# gm(p, s): the glob p matches the whole string s. * is any run, ? one character, [...] a set. No regular expression is
-# built from p, so no pattern can make this fail. The caller bounds the length of p.
-function gm(p, s,   c, e, ch) {
-  if (p == "") return (s == "")
-  c = substr(p, 1, 1)
-  if (c == "*") {
-    if (gm(substr(p, 2), s)) return 1
-    if (s != "" && gm(p, substr(s, 2))) return 1
-    return 0
-  }
-  if (s == "") return 0
-  ch = substr(s, 1, 1)
-  if (c == "?") return gm(substr(p, 2), substr(s, 2))
-  if (c == "[") {
-    e = class_end(substr(p, 2))
-    if (e > 0) {
-      if (class_has(substr(p, 2, e - 1), ch)) return gm(substr(p, e + 2), substr(s, 2))
-      return 0
+# gm(p, s): the glob p matches the whole string s. * is any run, \007 (a group the guard could not read) is any run, ?
+# one character, [...] a set. Matched by walking the pattern once and carrying the set of positions of s still reachable
+# (s is the 4-character name .git, so the set has at most 5 members): work is linear in the length of p, with no
+# backtracking, and no regular expression is built from p. The caller bounds the length of p.
+function gm(p, s,   n, i, k, t, e, ls, cls, cur, nxt, ch) {
+  ls = length(s)
+  for (k = 0; k <= ls; k++) cur[k] = 0
+  cur[0] = 1
+  n = length(p)
+  i = 1
+  while (i <= n) {
+    t = substr(p, i, 1)
+    if (t == "*" || t == "\007") {
+      for (k = 1; k <= ls; k++) if (cur[k - 1]) cur[k] = 1
+      i++
+      continue
     }
+    cls = ""
+    e = 0
+    if (t == "[") e = class_end(substr(p, i + 1))
+    if (e > 0) { cls = substr(p, i + 1, e - 1); i += e + 1 }
+    else i++
+    for (k = 0; k <= ls; k++) nxt[k] = 0
+    for (k = 0; k < ls; k++) {
+      if (!cur[k]) continue
+      ch = substr(s, k + 1, 1)
+      if (t == "?" || (e > 0 && class_has(cls, ch)) || (e == 0 && t == ch)) nxt[k + 1] = 1
+    }
+    for (k = 0; k <= ls; k++) cur[k] = nxt[k]
   }
-  if (c == ch) return gm(substr(p, 2), substr(s, 2))
-  return 0
+  return cur[ls]
 }
 
 # glob_is_name(p, target): true when a component of the glob p could match the name target (".git"). A component
 # that starts with * or ? does not match a name that starts with a dot in a default shell, so it is skipped; one
-# that starts with a literal . or a [ set is tested. A component over 200 characters is read as matching.
-function glob_is_name(p, target,   n, t, k, c) {
+# that starts with a literal . or a [ set or an unreadable group (\007) is tested. A component over 200 characters, or
+# a word with over 40 components, is read as matching.
+function glob_is_name(p, target,   n, t, k, c, f) {
   p = tolower(unq(p))
   n = split(p, t, "/")
+  if (n > 40) return 1
   for (k = 1; k <= n; k++) {
     c = t[k]
-    if (c !~ /[*?\[]/) continue
-    if (substr(c, 1, 1) == "*" || substr(c, 1, 1) == "?") continue
+    if (c !~ /[*?\[]/ && index(c, "\007") == 0) continue
+    f = substr(c, 1, 1)
+    if (f == "*" || f == "?") continue
     if (length(c) > 200) return 1
     if (gm(c, target)) return 1
   }
   return 0
 }
 
-# glob_names_git(): true when a word of the raw command is a glob that could match a .git component. A word that
-# starts with a short option or holds an = is read again from after the option letters and after the first =.
-function glob_names_git(   s, nt, t, k, v, e) {
-  s = lowq(CMDTXT)
-  gsub(/[\001-\006]/, "?", s)
-  nt = split(s, t, /[ \t\n;|&()<>]+/)
-  for (k = 1; k <= nt; k++) {
-    v = t[k]
-    if (v !~ /[*?\[]/) continue
-    if (glob_is_name(v, ".git")) return 1
-    e = index(v, "=")
-    if (e > 0 && glob_is_name(substr(v, e + 1), ".git")) return 1
-    if (sub(/^-[a-z0-9]+/, "", v) && glob_is_name(v, ".git")) return 1
-  }
+# glob_word(v): the word v (quotes already removed, groups already replaced by \007) is a glob that could match the name
+# .git, on its own, after its first =, or after leading short-option letters. At most 300 glob words are read.
+function glob_word(v,   e) {
+  if (v !~ /[*?\[]/ && index(v, "\007") == 0) return 0
+  nglob++
+  if (nglob > 300) found("the command has more than 300 glob words, which is more than the guard will read; run the work in smaller commands")
+  if (glob_is_name(v, ".git")) return 1
+  e = index(v, "=")
+  if (e > 0 && glob_is_name(substr(v, e + 1), ".git")) return 1
+  if (sub(/^-[a-z0-9]+/, "", v) && glob_is_name(v, ".git")) return 1
   return 0
 }
 
-# find_trigger(): the reason the command must be read in full, or "" when it holds nothing the guard looks for. A
-# find action or --output counts only as a word (find -name x-exec does not trigger).
-function find_trigger(   s, tl) {
-  s = joinc(CMDTXT)
-  tl = lowq(CMDTXT)
+# glob_names_git(txt): true when a word of the command text txt is a glob that could match a .git component. Words are
+# cut at blanks and ; | & < >. A ( that follows a word character opens a group (a zsh glob group or a bash extglob,
+# @( ) +( ) ?( ) *( ) !( )), whatever it holds is read as any text, and the operator character before it is dropped, so
+# .g(i)t and .g@(i)t read like .g*t. A group that is never closed cannot be judged and counts as a match. A ( at the
+# start of a word is a subshell and cuts words as before.
+function glob_names_git(txt,   s, n, i, ch, d, w, nt) {
+  s = lowq(txt)
+  gsub(/[\001-\006]/, "?", s)
+  n = length(s); w = ""; d = 0; nt = 0
+  for (i = 1; i <= n; i++) {
+    # A run of word characters is taken whole (one append, not one per character).
+    if (d == 0 && match(substr(s, i, 512), /^[^ \t\n;|&()<>]+/)) { w = w substr(s, i, RLENGTH); i += RLENGTH - 1; continue }
+    ch = substr(s, i, 1)
+    if (d > 0) {
+      if (ch == "(") d++
+      else if (ch == ")") { d--; if (d == 0) w = w "\007" }
+      continue
+    }
+    if (ch == "(" && w != "") {
+      if (w ~ /[@+!?*]$/) w = substr(w, 1, length(w) - 1)
+      d = 1
+      continue
+    }
+    if (ch ~ /[ \t\n;|&()<>]/) {
+      if (w != "") {
+        nt++
+        if (nt > 4000) found("the command has more than 4000 words, which is more than the guard will read; run the work in smaller commands")
+        if (glob_word(w)) return 1
+      }
+      w = ""
+      continue
+    }
+    w = w ch
+  }
+  if (d > 0) return 1
+  if (w != "" && glob_word(w)) return 1
+  return 0
+}
+
+# find_trigger(txt): the reason the command text txt must be read in full, or "" when it holds nothing the guard looks
+# for. A find action or --output counts only as a word (find -name x-exec does not trigger).
+function find_trigger(txt,   s, tl) {
+  s = joinc(txt)
+  tl = lowq(txt)
   if (tl ~ /(^|[^a-z0-9_.-])(-[a-z0-9]+)?\.git($|[^a-z0-9_.-])/) return "it names a .git path"
+  if (tl ~ /(^|[^a-z0-9_.-])(-[a-z0-9]+)?\.gitconfig($|[^a-z0-9_.-])|(^|\/)git\/config($|[^a-z0-9_.-])|(^|\/)etc\/gitconfig($|[^a-z0-9_.-])/) return "it names a git config file"
   if (tl ~ /hookspath|core\.hooks/) return "it names core.hooksPath"
   if (tl ~ /core\.[^ \t]*[$`*?\[{]/) return "it builds a core.* config key from an expansion"
   if (tl ~ /(^|[ \t;|&(])(config|-c)[ \t]+(-[^ \t]+[ \t]+)*[$`]/) return "a git config key comes from an expansion"
@@ -636,7 +766,7 @@ function find_trigger(   s, tl) {
   if (tl ~ /--(absolute-)?git-(dir|path|common-dir)|git_dir|git_common_dir/) return "it asks git for a .git path (--git-dir, --git-path, $GIT_DIR)"
   if (index(s, "$\047") > 0 && index(s, "\\") > 0) return "it has ANSI-C quoting with a backslash, which can spell .git"
   if (brace_expands(s)) return "it has a brace expansion, which can build .git"
-  if (glob_names_git()) return "it has a glob that could match .git"
+  if (glob_names_git(txt)) return "it has a glob that could match .git"
   return ""
 }
 
@@ -645,7 +775,7 @@ function find_trigger(   s, tl) {
 # character as an ordinary one or as a separator) so that its write targets are still collected.
 function refuse(what) {
   if (trig == "") { unread = 1; return }
-  found("the command could plant a hook or write a protected thing (" trig ") and uses syntax the guard does not read (" what "); put the text in a file (git commit -F <file>, gh --body-file) or in single quotes, or run the write as its own plain command")
+  found("the command could plant a hook or write a protected thing (" trig ") and uses syntax the guard does not read (" what "); what passes is text in single quotes with no backslash, a body or message in a file (git commit -F <file>, gh --body-file), or the write run as its own plain command; a program in a file (awk -f prog.awk file) passes when the command line names none of the triggers")
 }
 
 # dollar_len(c, i): the length of the expansion at the $ at c[i] when the guard reads it ($name, $1, the one-character
@@ -654,11 +784,20 @@ function dollar_len(c, i,   nx, rest, q) {
   nx = substr(c, i + 1, 1)
   if (nx ~ /[A-Za-z_0-9?@*!#$-]/) return 2
   if (nx == "{") {
-    rest = substr(c, i + 2)
+    rest = substr(c, i + 2, 260)
     q = index(rest, "}")
     if (q > 0 && substr(rest, 1, q - 1) ~ /^[A-Za-z_][A-Za-z0-9_]*$/) return q + 2
   }
   return 0
+}
+
+# brace_len(c, i): the length to take at an expansion the guard does not read, in a tolerant scan: all of ${...} up to its
+# closing brace when there is one, so that the # in ${#x} is not read as the start of a comment, else 1.
+function brace_len(c, i,   q) {
+  if (substr(c, i + 1, 1) != "{") return 1
+  q = index(substr(c, i + 2, 4096), "}")
+  if (q > 0) return q + 2
+  return 1
 }
 
 # strip_redirs(s): removes the redirections from the skeleton with their targets, and records each output
@@ -667,18 +806,26 @@ function dollar_len(c, i,   nx, rest, q) {
 # recorded. The array is RTG, not RT: RT is a gawk built-in scalar, and using it as an array is a fatal error in gawk.
 # A leading digit is a descriptor only as a whole word (a1>x is the word a1), as in gh-guard.sh.
 function strip_redirs(s,   st, ln, d, m, op, tg) {
-  while (match(s, /[0-9]*(&>>[!|]?|&>[!|]?|>>[!|]?|>&|>[!|]?|<&|<>|<)[ \t]*[^ \t;|&()\n]*/)) {
+  while (match(s, /(&>>[!|]?|&>[!|]?|>>[!|]?|>&|>[!|]?|<&|<>|<)[ \t]*[^ \t;|&()\n]*/)) {
     st = RSTART; ln = RLENGTH
+    nsr++
+    if (nsr > 1500) found("the command has more than 1500 redirects, which is more than the guard will read; run the work in smaller commands")
     m = substr(s, st, ln)
+    # The descriptor digits just before the operator (2>file) belong to the redirect only when they are a whole word; the
+    # digits are looked for backwards from the operator, so a long run of digits is not rescanned from every start.
     d = 0
-    while (substr(s, st + d, 1) ~ /[0-9]/) d++
-    if (d > 0 && st > 1 && substr(s, st - 1, 1) !~ /[ \t;|&\n]/) { st += d; ln -= d; m = substr(m, d + 1) }
-    sub(/^[0-9]+/, "", m)
+    while (st - d > 1 && substr(s, st - d - 1, 1) ~ /[0-9]/) d++
+    if (d > 0 && st - d > 1 && substr(s, st - d - 1, 1) !~ /[ \t;|&\n]/) d = 0
+    if (d > 0) { st -= d; ln += d }
     op = "<"
     if (match(m, /^(&>>[!|]?|&>[!|]?|>>[!|]?|>&|>[!|]?|<&|<>|<)/)) op = substr(m, 1, RLENGTH)
     tg = substr(m, length(op) + 1)
     sub(/^[ \t]+/, "", tg)
-    if (op != "<" && op != "<&" && !(op == ">&" && tg ~ /^([0-9]+|-)$/)) { nrt++; RTG[nrt] = tg }
+    if (op != "<" && op != "<&" && !(op == ">&" && tg ~ /^([0-9]+|-)$/)) {
+      nrt++
+      if (nrt > 500) found("the command has more than 500 output redirects, which is more than the guard will read; run the work in smaller commands")
+      RTG[nrt] = tg
+    }
     s = substr(s, 1, st - 1) " " substr(s, st + ln)
   }
   return s
@@ -692,13 +839,14 @@ function devsink(t) { return (t == "/dev/null" || t == "/dev/stderr" || t == "/d
 function addpath(u) {
   if (index(u, "\n") > 0) found("a write target holds a newline, which the guard cannot read")
   if (u == "" || (u in SEEN)) return
+  if (np >= 40) found("the command names more than 40 write targets, which is more than the guard will check one by one; run the work in smaller commands")
   SEEN[u] = 1; np++; PATHS[np] = u
 }
 
 # wtarget(u, raw): one candidate write target, plain text u and skeleton word raw. Refused when it names a .git
 # component, or when it holds an expansion or glob in a command that names .git (it may expand to a .git path).
 function wtarget(u, raw) {
-  if (has_gitcomp(u)) found("a write-capable command has a target with a .git component (" u "), which could plant a git hook or change .git/config")
+  if (has_gitcomp(u)) found("a write-capable command has a target with a .git component or a git config file name (" u "), which could plant a git hook or set core.hooksPath")
   if (trig != "" && (dynword(raw) || globword(raw)))
     found("a write-capable command has an expansion or glob in a word (" u ") in a command the guard reads in full because " trig ", so the target cannot be read and may be a .git path")
   addpath(u)
@@ -711,11 +859,40 @@ function outtarget(u, raw) {
   wtarget(u, raw)
 }
 
-# enqueue(t): the text t is a command to be read as well (the string after env -S). At most 20 are read.
-function enqueue(t) {
+# envdecode(s): the string env -S would run, with its escapes decoded as env does: \_ is a blank, \t \n \r \f \v the
+# control characters, \" \047 \\ \$ \# the character itself, and \c ends the string. Any other backslash pair is kept.
+function envdecode(s,   out, i, n, ch, nx) {
+  out = ""; n = length(s)
+  for (i = 1; i <= n; i++) {
+    ch = substr(s, i, 1)
+    if (ch != "\\") { out = out ch; continue }
+    i++
+    nx = substr(s, i, 1)
+    if (nx == "_") out = out " "
+    else if (nx == "t") out = out "\t"
+    else if (nx == "n") out = out "\n"
+    else if (nx == "r") out = out "\r"
+    else if (nx == "f") out = out "\f"
+    else if (nx == "v") out = out "\v"
+    else if (nx == "c") break
+    else if (nx == "\"" || nx == "\047" || nx == "\\" || nx == "$" || nx == "#") out = out nx
+    else out = out "\\" nx
+  }
+  return out
+}
+
+# enqueue(t): the text t is a command to be read as well (the string after env -S). It is decoded as env decodes it, and
+# its trigger is worked out on its own text: the outer command may show no .git (env -S cp\_x\_.git/hooks/y) while the
+# string it builds does. At most 20 are read.
+function enqueue(t,   d, tt) {
   nex++
   if (nex > 20) found("too many env -S strings to read")
-  EXQ[nex] = t
+  d = envdecode(t)
+  tt = find_trigger(d)
+  if (trig == "" && tt != "") trig = tt
+  if (lowq(d) ~ /hookspath|core\.hooks/) hp = 1
+  tl0 = tl0 " " lowq(d)
+  EXQ[nex] = d
 }
 
 # rawredirs(): a second pass for a command that holds syntax the scanner does not read, in a command that names no .git.
@@ -725,6 +902,8 @@ function rawredirs(   s, m) {
   s = CMDTXT
   gsub(/[\047"\\]/, "", s)
   while (match(s, />[>!|]*[ \t]*[^ \t;|&()<>\n]+/)) {
+    nrr++
+    if (nrr > 1500) found("the command has more than 1500 redirects, which is more than the guard will read; run the work in smaller commands")
     m = substr(s, RSTART, RLENGTH)
     s = substr(s, RSTART + RLENGTH)
     sub(/^>[>!|]*[ \t]*/, "", m)
@@ -739,20 +918,31 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
   n = length(c)
   sk = ""; st = 0; qt = ""
   for (i = 1; i <= n; i++) {
+    # Runs of ordinary characters are taken whole, one append per run and not one per character, so the work stays
+    # linear in the text and not quadratic (strings are copied on every append in some awks).
+    # The run is looked for in a window of 512 characters, so no append or match copies the rest of the text.
+    if (st == 0 && match(substr(c, i, 512), /^[^\\`#(){}<$\047"]+/)) { sk = sk substr(c, i, RLENGTH); i += RLENGTH - 1; continue }
+    if (st == 1 && match(substr(c, i, 512), /^[^\047]+/)) { qt = qt substr(c, i, RLENGTH); i += RLENGTH - 1; continue }
+    if (st == 2 && match(substr(c, i, 512), /^[^"\\`$]+/)) { qt = qt substr(c, i, RLENGTH); i += RLENGTH - 1; continue }
     ch = substr(c, i, 1)
     nx = substr(c, i + 1, 1)
     if (st == 1) {
       if (ch == "\047") { nq++; QT[nq] = qt; QD[nq] = 0; qt = ""; sk = sk "Q\001" nq "\002"; st = 0 }
       else qt = qt ch
+      if (nq > 1000) found("the command has more than 1000 quoted parts, which is more than the guard will read; run the work in smaller commands")
       continue
     }
     if (st == 2) {
-      if (ch == "\"") { nq++; QT[nq] = qt; QD[nq] = 1; qt = ""; sk = sk "Q\001" nq "\002"; st = 0; continue }
+      if (ch == "\"") {
+        nq++; QT[nq] = qt; QD[nq] = 1; qt = ""; sk = sk "Q\001" nq "\002"; st = 0
+        if (nq > 1000) found("the command has more than 1000 quoted parts, which is more than the guard will read; run the work in smaller commands")
+        continue
+      }
       if (ch == "\\") refuse("a backslash")
       if (ch == "`") refuse("a backtick")
       if (ch == "$") {
         k = dollar_len(c, i)
-        if (k == 0) { refuse("an expansion other than $name, ${name} or a one-character parameter"); k = 1 }
+        if (k == 0) { refuse("an expansion other than $name, ${name} or a one-character parameter"); k = brace_len(c, i) }
         qt = qt substr(c, i, k); i += k - 1
         continue
       }
@@ -775,7 +965,7 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
     if (ch == "<" && nx == "<") refuse("a here-document or here-string")
     if (ch == "$") {
       k = dollar_len(c, i)
-      if (k == 0) { refuse("an expansion other than $name, ${name} or a one-character parameter"); k = 1 }
+      if (k == 0) { refuse("an expansion other than $name, ${name} or a one-character parameter"); k = brace_len(c, i) }
       sk = sk substr(c, i, k); i += k - 1
       continue
     }
@@ -784,7 +974,12 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
     sk = sk ch
   }
   if (st != 0) { refuse("a quote left open"); sk = sk qt }
-  if (sk ~ /[A-Za-z_][A-Za-z0-9_]*\[/) refuse("an array subscript before =")
+  # A [ right after a name character may be an array subscript (a[0]=x). Read by splitting at [, since one regular
+  # expression for a name followed by [ is quadratic on a long word.
+  if (index(sk, "[") > 0) {
+    nsub = split(sk, subparts, "[")
+    for (k = 1; k < nsub; k++) if (substr(subparts[k], length(subparts[k]), 1) ~ /[A-Za-z0-9_]/) { refuse("an array subscript before ="); break }
+  }
   nrt = 0
   sk0 = strip_redirs(sk)
 
@@ -801,11 +996,14 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
   gsub(/&&|\|\|/, "\n", s)
   gsub(/[;|&]/, "\n", s)
   nseg = split(s, seg, "\n")
+  if (nseg > 2000) found("the command has more than 2000 simple commands, which is more than the guard will read; run the work in smaller commands")
 
   for (si = 1; si <= nseg; si++) {
     # Trailing blanks (left by a comment or a removed redirect) would make an empty last word, and the last word is a target.
     sub(/[ \t]+$/, "", seg[si])
     nw = split(seg[si], w, /[ \t]+/)
+    wtot += nw
+    if (wtot > 4000) found("the command has more than 4000 words, which is more than the guard will read; run the work in smaller commands")
     j = 1
     while (j <= nw && w[j] == "") j++
     if (j > nw) continue
@@ -835,7 +1033,10 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
           else if (dynword(w[k]) || globword(w[k])) {
             if (trig != "") found("cd or pushd with an expansion or glob in a command the guard reads in full because " trig ": the directory may be a .git directory, where a relative write plants a hook")
           }
-          else CD[++ncd] = u
+          else {
+            if (ncd >= 32) found("the command changes directory more than 32 times, which is more than the guard will check one by one; run the work in smaller commands")
+            CD[++ncd] = u
+          }
         }
       }
 
@@ -843,7 +1044,7 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
       if (name == "env") {
         for (k = cc + 1; k <= nw; k++) {
           u = unq(w[k])
-          if (longopt(u, "split-string") && length(u) >= 5) {
+          if (longopt(u, "split-string") && length(u) >= 3) {
             e = index(u, "=")
             if (e > 0) enqueue(substr(u, e + 1))
             else if (k < nw) enqueue(unq(w[k + 1]))
@@ -867,7 +1068,7 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
       if (name == "sort" || name == "tree") {
         for (k = cc + 1; k <= nw; k++) {
           u = unq(w[k])
-          if (longopt(u, "output") && length(u) >= 4) {
+          if (longopt(u, "output") && length(u) >= 3) {
             e = index(u, "=")
             if (e > 0) outtarget(substr(u, e + 1), w[k])
             else if (k < nw) outtarget(unq(w[k + 1]), w[k + 1])
@@ -890,10 +1091,41 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
         }
       }
 
+      # Options that make an allowed command run a program or read a config file the hook cannot see are refused by word.
+      # rg --pre CMD runs CMD on every file; --hostname-bin runs a program for the hostname; sort --compress-program runs
+      # a program; curl -K FILE reads options (output=, url) from a file, and curl reads ~/.curlrc, which can set output,
+      # unless -q is its first argument.
+      if (name == "rg") {
+        for (k = cc + 1; k <= nw; k++)
+          if (unq(w[k]) ~ /^--(pre|pre-glob|hostname-bin)(=|$)/)
+            found("rg " unq(w[k]) " runs a program; rg without --pre, --pre-glob and --hostname-bin is allowed")
+      }
+      if (name == "sort") {
+        for (k = cc + 1; k <= nw; k++) {
+          u = unq(w[k])
+          if (longopt(u, "compress-program") && length(u) >= 4)
+            found("sort " u " runs a program; sort without --compress-program is allowed")
+        }
+      }
+      if (name == "curl") {
+        u = (cc + 1 <= nw) ? unq(w[cc + 1]) : ""
+        if (u != "-q" && u != "--disable")
+          found("curl without -q as its first argument reads ~/.curlrc, which can set an output file or run options the hook cannot see; write curl -q -sI ... (-q must come first)")
+        for (k = cc + 1; k <= nw; k++) {
+          u = unq(w[k])
+          cluster(u, "K", "oAbcCdDeEFHmPQrtTuUwxXyYz")
+          if ((CA_FOUND) || (longopt(u, "config") && length(u) >= 6))
+            found("curl " u " reads options from a config file, which can set an output file; curl without -K and --config is allowed")
+        }
+      }
+
       if (name == "git") {
         sub_cfg = 0; sub_c = 0; gsub_w = ""; rd = 0
         for (k = cc + 1; k <= nw; k++) {
           u = unq(w[k])
+          # git push, fetch and pull --receive-pack, --exec and --upload-pack name a program that git runs.
+          if ((longopt(u, "receive-pack") && length(u) >= 6) || (longopt(u, "upload-pack") && length(u) >= 6) || (longopt(u, "exec") && length(u) >= 5))
+            found("git " u " names a program that git runs; git push, fetch and pull without --receive-pack, --exec and --upload-pack are allowed")
           if (u == "--output" || u ~ /^--output=/ || (longopt(u, "output") && length(u) >= 5))
             found("git " u " writes its output to a file; git log, git diff and git show without --output are allowed")
           if (u == "config") sub_cfg = k
@@ -931,6 +1163,18 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
             if (has_gitcomp(unq(w[k]))) found("git " (gsub_w != "" ? gsub_w : "config") " with a .git path (" unq(w[k]) ") would write inside a git directory")
           if (CWDGIT || cdgit) found("git " (gsub_w != "" ? gsub_w : "config") " in a .git directory could write there")
         }
+        # The paths a writing git subcommand is given (checkout-index --prefix=DIR, archive -o FILE, format-patch -o DIR)
+        # are write targets: each goes to the symlink check.
+        if (gsub_w != "") {
+          wrote = 1
+          for (k = cc + 1; k <= nw; k++) {
+            u = unq(w[k])
+            e = index(u, "=")
+            if (u ~ /^--/) { if (e > 0) addpath(substr(u, e + 1)) }
+            else if (u ~ /^-o./) addpath(substr(u, 3))
+            else if (u !~ /^-/) addpath(u)
+          }
+        }
       }
 
       if (name in WRITE) {
@@ -942,7 +1186,7 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
           for (k = cc + 1; k <= nw; k++) {
             u = unq(w[k])
             if (name in TOPT) {
-              if (longopt(u, "target-directory") && length(u) >= 4) {
+              if (longopt(u, "target-directory") && length(u) >= 3) {
                 e = index(u, "=")
                 if (e > 0) wtarget(substr(u, e + 1), w[k])
                 else if (k < nw) wtarget(unq(w[k + 1]), w[k + 1])
@@ -980,7 +1224,11 @@ BEGIN {
   CMDTXT = ""; nl = 0
   while ((getline ln) > 0) { CMDTXT = CMDTXT (nl ? "\n" : "") ln; nl = 1 }
 
-  trig = find_trigger()
+  # The shell part sends a command over 32768 bytes to the fail-closed path before it gets here; this keeps the scanner
+  # itself bounded if it is run on its own.
+  if (length(CMDTXT) > 32768) found("the command is over 32768 bytes, which is more than the guard will read; put the text in a file")
+  nglob = 0; nsr = 0; wtot = 0
+  trig = find_trigger(CMDTXT)
   CWDGIT = (ENVIRON["CWDGIT"] == "1")
   # A call made from inside a .git directory is read in full, as if it had named .git.
   if (trig == "" && CWDGIT) trig = "its working directory is inside a .git directory"
@@ -1022,11 +1270,13 @@ BEGIN {
   if (inside && runner_seen)
     found("a runner (sh, python, awk and the like) in a .git directory could write there; read .git with cat, ls or grep")
   if (trig != "" && runner_seen)
-    found("a runner (sh -c, eval, python, awk, sed, make and the like) in a command the guard reads in full because " trig " can write what the guard cannot read; run the plain command on its own")
+    found("a runner (sh -c, eval, python, awk, sed, make and the like) in a command the guard reads in full because " trig " can write what the guard cannot read; run the plain command on its own. A runner passes when the command names none of these (awk -f prog.awk file passes), so keep the .git path, hooksPath, find action or --output out of the command line that starts a program")
   if (hp && wrote)
     found("a command that names core.hooksPath and also writes a file could set it in a git config file; hooksPath is changed by the operator")
   if (tl0 ~ /git_config/ && (hp || tl0 ~ /alias\./))
     found("a GIT_CONFIG_ variable in a command that names hooksPath or an alias could set it for git; hooksPath is changed by the operator")
+  if (tl0 ~ /ripgrep_config_path/)
+    found("RIPGREP_CONFIG_PATH makes rg read options, including --pre, from a file the hook cannot see; rg without it is allowed")
   if (trig != "" && dyn_cmd)
     found("a command word that is an expansion or glob, in a command the guard reads in full because " trig ", cannot be read; write the command out")
 
@@ -1087,6 +1337,12 @@ CMD="$(printf '%s' "$INPUT" | jq -r '.tool_input.command // empty' 2>/dev/null)"
 
 CWDGIT=0
 in_git "$CWD" && CWDGIT=1
+# Work is bounded so that no command text can run the guard past its time limit (a call whose hook times out is not
+# stopped unless the entry says onFailure block). A command over 32768 bytes is not scanned; it takes the fail-closed
+# path, which refuses it when it could name .git, hooksPath or a protected target, and lets plain text through.
+if [ "${#CMD}" -gt 32768 ]; then
+  failsafe "the command is over 32768 bytes, which is more than the guard will read" "$CMD" dec
+fi
 command -v awk >/dev/null 2>&1 || failsafe "awk not found on PATH" "$CMD" dec
 
 # The command goes in on stdin. LC_ALL=C makes every comparison in the scanner bytewise.
