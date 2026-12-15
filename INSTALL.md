@@ -279,6 +279,6 @@ V1 and V2 are name and pronoun greps for the harness maintainers and are not rep
 
   `git restore --source=<commit> --worktree` changes the working tree only and stages nothing. Do not use `git checkout <commit> -- <hook file>` here: it stages the old content, and a later commit would take that hook back silently.
 
-  Before the next commit, run `git status` and read the change to the hook. A restored file shows as modified against HEAD, so the next commit would carry it. Commit it only when that restore is what you mean to keep.
+  Before the next commit, run `git status` and read the change to the hook. A restored file is an unstaged change against HEAD, and a plain `git commit` does not include it. To keep the fix, run `git add <hook file>`, check `git status` again, and commit. HEAD still holds the broken hook until that commit lands. If you do not commit it, a later `git checkout HEAD -- <hook file>` recovery brings the broken file back. Stage and commit it only when that restore is what you mean to keep.
 
   Check every edit to a hook on a copy with `sh -n` before it lands. Never put an apostrophe inside a hook's single-quoted awk program: two of them balance, so `sh -n` passes and the program is cut in two. The suite now checks for this.
