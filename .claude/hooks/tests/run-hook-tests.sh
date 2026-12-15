@@ -4317,6 +4317,125 @@ expect ALLOW "reading ~-/x passes"                                           "$W
 expect ALLOW "cd ~user then a read passes"                                   "$WGUARD" "$(wg_bash 'cd ~root; cat y' "$TLC3")"
 unset RUN_HOME
 
+echo "== write-guard.sh: ~user on every-word writers, ln, cp -l and pushd; bare ~+ and bare ~ (fix round 2, review 2 S-2, S-3, W-1)"
+# S-3: the ~user refusal on a writer that judges every word (tee, touch, curl -o), on ln, on a cp -l source, and on pushd ~1.
+wg_flip "tee ~user/x (an every-word writer)"                  "$WGBAD" "$TLC3" 'tee ~root/x'
+wg_flip "touch ~user/x (an every-word writer)"                "$WGBAD" "$TLC3" 'touch ~root/x'
+wg_flip "curl -o ~user/x (an every-word writer)"              "$WGBAD" "$TLC3" 'curl -q -o ~root/x http://localhost/'
+wg_flip "ln with a ~user source"                              "$WGBAD" "$TLC3" 'ln ~root/x y'
+wg_flip "ln -s with a ~user link name"                        "$WGBAD" "$TLC3" 'ln -s x ~root/y'
+wg_flip "cp -l with a ~user source"                           "$WGBAD" "$TLC3" 'cp -l ~root/x y'
+wg_flip "pushd ~1 then a write"                               "$WGBAD" "$TLC3" 'pushd ~1; cp x y'
+expect ALLOW "pushd ~1 then a read passes"                    "$WGUARD" "$(wg_bash 'pushd ~1; cat y' "$TLC3")"
+expect ALLOW "cp (no link) with a ~user source and a plain target passes" "$WGUARD" "$(wg_bash 'cp ~root/x y' "$TLC3")"
+# W-1: a read operand of an every-word writer is refused too. dd if=~bob/x of=y is refused: the = ~ rule sees if=~bob/x.
+expect DENY  "dd if=~bob/x of=y (a read operand of an every-word writer) is refused" "$WGUARD" "$(wg_bash 'dd if=~bob/x of=y' "$TLC3")"
+# S-2: bare ~+ is read as . (a relative path against each cd directory); without that arm it is refused as unresolvable.
+wg_mutant tildeplusbare -e '/^    "~+") TF_OUT="." ;;$/d'
+WGPB="$WGM"
+expect ALLOW "bare ~+ is the working directory: cd sub; cp x ~+ passes"          "$WGUARD" "$(wg_bash 'cd sub; cp x ~+' "$TLC3")"
+expect DENY  "bare ~+ arm deleted, the same call is refused as unresolvable"     "$WGPB" "$(wg_bash 'cd sub; cp x ~+' "$TLC3")"
+expect DENY  "bare ~+ after a cd into a link to .git/hooks is judged there"      "$WGUARD" "$(wg_bash 'cd h; cp x ~+' "$TLC3")"
+# S-2: bare ~ in in_git is HOME. A file-tool path ~ with HOME inside .git is refused; without the arm it is ./~ and passes.
+wg_mutant ingitbare -e '/^    "~") ig="\$HOME" ;;$/d'
+WGIB="$WGM"
+RUN_HOME="$WGP/.git/hooks"
+wg_flip_file "file tool path ~ is HOME (HOME is in .git/hooks)" "$WGIB" Write '~' "$TLC3"
+unset RUN_HOME
+
+echo "== write-guard.sh: a tilde after = or : is refused in a write target, link/move source or cd target (fix round 2, review 2 C-2)"
+# The guard does not decide whether the shell expands the tilde (b=~/x yes, --target-directory=~/x and dd of=~/x no).
+# wg_mutant deletes the refusal; each case below must flip.
+wg_mutant eqtilde -e 's/if (raw ~ \/\[=:\]~\/)/if (0)/'
+WGEQ="$WGM"
+wg_flip "cp last word after an = (b=~/x)"                     "$WGEQ" "$TLC3" 'cp x b=~/f'
+wg_flip "cp last word after an = with dots (the review case)" "$WGEQ" "$TLC3" 'cp x b=~/../../p/hl/pre-commit'
+wg_flip "cp --target-directory=~/x"                           "$WGEQ" "$TLC3" 'cp --target-directory=~/x y'
+wg_flip "cp -t with the value after an ="                     "$WGEQ" "$TLC3" 'cp -t d=~/x y'
+wg_flip "mv last word after an ="                             "$WGEQ" "$TLC3" 'mv x of=~/f'
+wg_flip "install --target-directory=~/x"                      "$WGEQ" "$TLC3" 'install --target-directory=~/x y'
+wg_flip "rsync last word after an ="                          "$WGEQ" "$TLC3" 'rsync x b=~/f'
+wg_flip "scp host:~/x (after a colon)"                        "$WGEQ" "$TLC3" 'scp x host:~/f'
+wg_flip "cp last word after a colon (x:~/y)"                  "$WGEQ" "$TLC3" 'cp x a:~/f'
+wg_flip "a tilde after a colon later in the word"             "$WGEQ" "$TLC3" 'cp x a:b:~/f'
+wg_flip "dd of=~/x (every-word writer)"                       "$WGEQ" "$TLC3" 'dd if=x of=~/f'
+wg_flip "tee a=~/x"                                           "$WGEQ" "$TLC3" 'tee a=~/f'
+wg_flip "sort --output=~/x"                                   "$WGEQ" "$TLC3" 'sort --output=~/f x'
+wg_flip "redirect to a=~/x"                                   "$WGEQ" "$TLC3" 'echo x > a=~/f'
+wg_flip "redirect to a:~/x"                                   "$WGEQ" "$TLC3" 'echo x >> a:~/f'
+wg_flip "cp -l with a link source after an ="                 "$WGEQ" "$TLC3" 'cp -l a=~/x y'
+wg_flip "mv with a source after an ="                         "$WGEQ" "$TLC3" 'mv a=~/x y'
+wg_flip "ln with a source after a colon"                      "$WGEQ" "$TLC3" 'ln a:~/x y'
+wg_flip "cd to a word with a tilde after an ="                "$WGEQ" "$TLC3" 'cd a=~/x'
+wg_flip "pushd to a word with a tilde after a colon"          "$WGEQ" "$TLC3" 'pushd a:~/x'
+wg_flip "git checkout-index --prefix=~/x"                     "$WGEQ" "$TLC3" 'git checkout-index --prefix=~/x a'
+# A quoted or escaped ~ after the = is the literal text; a read-only command is not judged.
+expect ALLOW "cp --target-directory='~/x' (a quoted ~ after the =) passes"   "$WGUARD" "$(wg_bash "cp --target-directory='~/x' y" "$TLC3")"
+expect ALLOW "dd of='~/f' as one quoted word passes"                         "$WGUARD" "$(wg_bash "dd if=x 'of=~/f'" "$TLC3")"
+expect ALLOW "cp x b=\\~/f (an escaped ~ after the =) passes"                "$WGUARD" "$(wg_bash 'cp x b=\~/f' "$TLC3")"
+expect ALLOW "cp x a:'~'/f (a quoted ~ after a colon) passes"                "$WGUARD" "$(wg_bash "cp x a:'~'/f" "$TLC3")"
+expect ALLOW "echo a=~/x (a read-only command) passes"                       "$WGUARD" "$(wg_bash 'echo a=~/x' "$TLC3")"
+expect ALLOW "cat a:~/x (a read-only command) passes"                        "$WGUARD" "$(wg_bash 'cat a:~/x' "$TLC3")"
+expect ALLOW "cp x y=z (no tilde) passes"                                    "$WGUARD" "$(wg_bash 'cp x y=z' "$TLC3")"
+expect ALLOW "cd a/b:c (no tilde) passes"                                    "$WGUARD" "$(wg_bash 'cd sub:x' "$TLC3")"
+expect ALLOW "plain cp x ~/f still passes"                                   "$WGUARD" "$(wg_bash 'cp x ~/f' "$TLC3")"
+
+echo "== write-guard.sh: a command that sets HOME, PWD or OLDPWD and uses a ~ word or a cd is refused (fix round 2, review 2 C-1)"
+wg_mutant homenamed -e 's/if (hnamed \&\& (tseen || cdseen))/if (0)/'
+WGHN="$WGM"
+wg_mutant homeunread -e 's/if (unread \&\& CMDTXT ~/if (0 \&\& CMDTXT ~/'
+WGHU="$WGM"
+wg_mutant tildeseen -e 's/return (raw ~ \/(^|\[=:\])~\/)/return 0/'
+WGTS="$WGM"
+wg_mutant cdseen -e 's/cdseen = 1$/cdseen = 0/'
+WGCS="$WGM"
+wg_flip "HOME= then a ~ target"                               "$WGHN" "$TLC3" 'HOME=/tmp/zz; cp x ~/f'
+wg_flip "HOME= pointing into .git/hooks, then ~/pre-commit (the review case)" "$WGHN" "$TLC3" "HOME=$WGP/.git/hooks; cp x ~/pre-commit"
+wg_flip "PWD= then a ~+ target"                               "$WGHN" "$TLC3" 'PWD=/tmp/zz; cp x ~+/f'
+wg_flip "PWD= pointing into .git/hooks, then ~+/pre-commit (the review case)" "$WGHN" "$TLC3" "PWD=$WGP/.git/hooks; cp x ~+/pre-commit"
+wg_flip "HOME= as a prefix of the writing command"            "$WGHN" "$TLC3" 'HOME=/tmp/zz cp x ~/f'
+wg_flip "HOME+= then a ~ target"                              "$WGHN" "$TLC3" 'HOME+=/zz; cp x ~/f'
+wg_flip "export HOME= then a ~ target"                        "$WGHN" "$TLC3" 'export HOME=/tmp/zz; cp x ~/f'
+wg_flip "export with a quoted assignment"                     "$WGHN" "$TLC3" 'export "HOME=/tmp/zz"; cp x ~/f'
+wg_flip "declare -x HOME="                                    "$WGHN" "$TLC3" 'declare -x HOME=/tmp/zz; cp x ~/f'
+wg_flip "typeset HOME="                                       "$WGHN" "$TLC3" 'typeset HOME=/tmp/zz; cp x ~/f'
+wg_flip "local HOME="                                         "$WGHN" "$TLC3" 'local HOME=/tmp/zz; cp x ~/f'
+wg_flip "readonly HOME="                                      "$WGHN" "$TLC3" 'readonly HOME=/tmp/zz; cp x ~/f'
+wg_flip "for HOME in"                                         "$WGHN" "$TLC3" 'for HOME in /tmp/zz; do cp x ~/f; done'
+wg_flip "read HOME"                                           "$WGHN" "$TLC3" 'read HOME; cp x ~/f'
+wg_flip "read -r HOME"                                        "$WGHN" "$TLC3" 'read -r HOME; cp x ~/f'
+wg_flip "printf -v HOME"                                      "$WGHN" "$TLC3" 'printf -v HOME %s /tmp/zz; cp x ~/f'
+wg_flip "printf -vHOME"                                       "$WGHN" "$TLC3" 'printf -vHOME %s /tmp/zz; cp x ~/f'
+wg_flip "unset HOME"                                          "$WGHN" "$TLC3" 'unset HOME; cp x ~/f'
+wg_flip "OLDPWD= then a ~- word (a read, so the ~- refusal does not apply)" "$WGHN" "$TLC3" 'OLDPWD=/tmp/zz; cat ~-/f'
+wg_flip "OLDPWD= then cd -"                                   "$WGHN" "$TLC3" 'OLDPWD=/tmp/zz; cd -'
+wg_flip "HOME= then a redirect to ~/x"                        "$WGHN" "$TLC3" 'HOME=/tmp/zz; echo x > ~/f'
+wg_flip "HOME= then a cd ~"                                   "$WGHN" "$TLC3" 'HOME=/tmp/zz; cd ~; cp x f'
+wg_flip "HOME= then a bare cd"                                "$WGHN" "$TLC3" 'HOME=/tmp/zz; cd; cp x f'
+wg_flip "PWD= then a cd to a plain directory"                 "$WGHN" "$TLC3" 'PWD=/tmp/zz; cd sub; cp x f'
+wg_flip "HOME= then pushd"                                    "$WGHN" "$TLC3" 'HOME=/tmp/zz; pushd sub; cp x f'
+wg_flip "HOME= then a read with a ~ word"                     "$WGHN" "$TLC3" 'HOME=/tmp/zz; cat ~/f'
+wg_flip "a tilde after an = in an assignment, with HOME set"  "$WGHN" "$TLC3" 'HOME=/tmp/zz; x=~/f; cat y'
+# The tilde and cd halves of the rule each flip on their own mutant.
+wg_flip "the tilde word is what makes HOME= refuse (leading ~)"            "$WGTS" "$TLC3" 'HOME=/tmp/zz; cat ~/f'
+wg_flip "the cd is what makes HOME= refuse"                                "$WGCS" "$TLC3" 'HOME=/tmp/zz; cd sub'
+# A command the guard cannot read in full that names HOME, PWD or OLDPWD alongside a ~ is refused.
+wg_flip "command substitution with HOME and ~"                "$WGHU" "$TLC3" 'echo $HOME $(true) ~/f'
+wg_flip "here-string with PWD and ~"                          "$WGHU" "$TLC3" 'cat <<< "$PWD" ~/f'
+# Allow controls: reads with ~, and quoted text that only mentions HOME, PWD or OLDPWD, still pass.
+expect ALLOW "cat ~/x passes"                                                "$WGUARD" "$(wg_bash 'cat ~/x' "$TLC3")"
+expect ALLOW "ls ~+/x passes"                                                "$WGUARD" "$(wg_bash 'ls ~+/x' "$TLC3")"
+expect ALLOW "cd ~ then a read passes (HOME is not set)"                     "$WGUARD" "$(wg_bash 'cd ~; cat x' "$TLC3")"
+expect ALLOW "echo \$HOME ~/x passes (HOME is read, not set)"                "$WGUARD" "$(wg_bash 'echo $HOME ~/x' "$TLC3")"
+expect ALLOW "cp x \"\$HOME/f\" passes (HOME is read, not set)"              "$WGUARD" "$(wg_bash 'cp x "$HOME/f"' "$TLC3")"
+expect ALLOW "git commit -m 'HOME' passes"                                   "$WGUARD" "$(wg_bash "git commit -m 'HOME'" "$TLC3")"
+expect ALLOW "git commit -m 'PWD and OLDPWD' passes"                         "$WGUARD" "$(wg_bash "git commit -m 'PWD and OLDPWD'" "$TLC3")"
+expect ALLOW "git commit -m 'set HOME=x then cd ~/y' passes (quoted text only)" "$WGUARD" "$(wg_bash "git commit -m 'set HOME=x then cd ~/y'" "$TLC3")"
+expect ALLOW "HOME= with no ~ word and no cd passes"                         "$WGUARD" "$(wg_bash 'HOME=/tmp/zz; cp x y' "$TLC3")"
+expect ALLOW "HOMEDIR= with a ~ target passes (another name)"                "$WGUARD" "$(wg_bash 'HOMEDIR=/tmp/zz; cp x ~/f' "$TLC3")"
+expect ALLOW "unread syntax with a ~ and no HOME, PWD or OLDPWD passes"      "$WGUARD" "$(wg_bash 'echo $(true) ~/f' "$TLC3")"
+expect ALLOW "unread syntax with HOME and no ~ passes"                       "$WGUARD" "$(wg_bash 'echo $HOME $(true)' "$TLC3")"
+
 echo "== orchestrator-guard.sh and write-guard.sh on the same curl command (N2): the QA reachability check passes both"
 # wg_cross <orch want> <write want> <command>: the same orchestrator call (no agent_id) through both guards. A Bash call
 # runs only when every hook allows it, so the reachability check needs ALLOW from both.

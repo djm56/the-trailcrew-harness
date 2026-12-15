@@ -278,13 +278,31 @@
 #     its first unquoted slash, or the whole word. When no character of the prefix is quoted or escaped: ~ and ~/x
 #     are HOME; ~+ and ~+/x are the working directory (read as . and ./x, so a cd before it moves them too); any
 #     other prefix (~user, ~-, ~N, ~+N, ~-N) is a folder the guard cannot know, so a write-capable command or
-#     redirect, or a link/move, with such a target or source is refused, and so is a command that writes after a cd
-#     to one (a read, such as cat ~user/x, passes). When any character of the prefix is quoted or escaped (\~/x,
-#     ~\/x, ~'/x', ~"/x", '~'/x, "~"/x) the shell does not expand it and writes ./~..., which the guard reads as
-#     that relative path. A quote after the first unquoted slash (~/'x', ~/"x") leaves the prefix unquoted, so it
-#     is still HOME. A ~ that is not at the start of a word (a=~/x, x:~/y) is not read as a tilde at all. ~+ is
-#     resolved exactly; ~user and ~- are refused because their value (a passwd entry, OLDPWD) is not known to the
-#     guard with certainty. A file-tool path is not shell-expanded: only ~ and ~/ are read there, as HOME.
+#     redirect, or a link/move, with such a target or source is refused (every word of dd, tar, curl, tee and the
+#     other every-word writers is a target, and every word of ln, mv and a cp -l source is a source, so a read operand
+#     such as dd if=~bob/x of=y is refused too), and so is a command that writes after a cd to one. A read by a
+#     command that is not a writer (cat ~user/x) passes. When any character of the prefix is quoted or escaped
+#     (\~/x, ~\/x, ~'/x', ~"/x", '~'/x, "~"/x) the shell does not expand it and writes ./~..., which the guard reads
+#     as that relative path. A quote after the first unquoted slash (~/'x', ~/"x") leaves the prefix unquoted, so it
+#     is still HOME. ~+ is read as the guard sees the working directory, which is the .cwd of the call and the cd
+#     directories before it; it is exact only when the command does not set PWD (see the next two items). A file-tool
+#     path is not shell-expanded: only ~ and ~/ are read there, as HOME.
+#   - A tilde after = or :. The shell expands a tilde after the first = or after a : only in some words (an
+#     assignment-like word such as b=~/x, and not --target-directory=~/x or dd of=~/x, which are passed as text),
+#     and what it does depends on the command and the shell. The guard does not decide. A write target, a link or
+#     move source or a cd or pushd target whose word holds an unquoted ~ right after an = or a : anywhere in it is
+#     refused, for every write-capable command and redirect. A quoted ~ after the = (--opt='~/x') is the literal
+#     text, and passes. A word that merely holds a ~ after an = in a read-only command (echo a=~/x) passes.
+#   - HOME, PWD and OLDPWD. The guard reads ~, ~+ and a cd from its own environment, so a command that sets them first
+#     (HOME=/p/.git/hooks; cp x ~/pre-commit; PWD=/p/.git/hooks; cp x ~+/pre-commit) would be read wrongly. The rule: a
+#     command that names HOME, PWD or OLDPWD as a name it may set (a VAR= or VAR+= prefix or standalone assignment,
+#     export, declare, typeset, local, readonly, let, for VAR in, read VAR, printf -v VAR, unset, or a quoted word that
+#     starts with the assignment) is refused when it also holds a word that starts with an unquoted ~ or has one after
+#     an = or a :, or a cd or pushd (a bare cd too). A write is not needed to refuse; a command that sets those names
+#     and holds no tilde word and no cd passes. A command whose syntax the guard does not read in full (a command
+#     substitution, a group, a here-document) is refused when its text holds the name HOME, PWD or OLDPWD anywhere and
+#     a ~. Not seen: an assignment made by a program the guard does not read (a runner, a sourced file, getopts or
+#     mapfile into the name, declare -n, a quoted eval string that sets it).
 #   - Globs and expansions in write targets are judged only in a command that names .git. cp x */pre-commit in a
 #     repository where a directory is a symlink into .git is not seen.
 #   - A heredoc whose body holds an unbalanced quote, in a command that names no .git, can hide a later redirect from
@@ -1036,9 +1054,32 @@ function addpath(u) {
   SEEN[u] = 1; np++; PATHS[np] = u
 }
 
+# tildeword(raw): the skeleton word raw holds an unquoted ~ at its start, or right after an = or a : anywhere in it. A
+# quoted or escaped ~ is inside a quote marker in the skeleton, so it is not seen here.
+function tildeword(raw) { return (raw ~ /(^|[=:])~/) }
+
+# eqtilde(raw, what): refuses the skeleton word raw when it holds an unquoted ~ right after an = or a : (--opt=~/x,
+# dd of=~/x, b=~/x, x:~/y). Bash expands such a tilde in some words and not in others (an assignment-like word, a
+# word after a colon, a --opt=value word that is not an assignment), and which one it is depends on the command and the
+# shell options. The guard does not decide; it refuses every write target, link or move source and cd target that
+# has one. A quoted ~ after the = (--opt=QUOTED ~/x) is a literal and passes.
+function eqtilde(raw, what) {
+  if (raw ~ /[=:]~/)
+    found(what " (" unq(raw) ") with an unquoted ~ right after an = or a : in the word. The shell may expand that tilde to HOME or to another folder, or may leave it as text, depending on the command, and the guard does not decide which; spell the path out in full, or quote the ~ if it is meant literally")
+}
+
+# homename(u): the unquoted text u of one word names HOME, PWD or OLDPWD as something the command may set: a name with an
+# = or += or [ after it (HOME=x, export HOME=x, PWD[0]=x, a quoted export "HOME=x"), the bare name (for HOME in, read
+# HOME, printf -v HOME, unset HOME, export HOME, local HOME), or printf -vHOME. A quoted word that holds the text
+# (git commit -m QUOTED HOME) is the bare name only when the whole word is the name.
+function homename(u) {
+  return (u ~ /^(HOME|PWD|OLDPWD)(\+?=|\[|$)/ || u ~ /^-v(HOME|PWD|OLDPWD)(\[|$)/ || u ~ /(^|[ \t;&|])(HOME|PWD|OLDPWD)(\+?=|\[)/)
+}
+
 # wtarget(u, raw): one candidate write target, plain text u and skeleton word raw. Refused when it names a .git
 # component, or when it holds an expansion or glob in a command that names .git (it may expand to a .git path).
 function wtarget(u, raw) {
+  eqtilde(raw, "a write-capable command or redirect has a target")
   if (has_gitcomp(u)) found("a write-capable command has a target with a .git component or a git config file name (" u "), which could plant a git hook or set core.hooksPath")
   if (trig != "" && (dynword(raw) || globword(raw)))
     found("a write-capable command has an expansion or glob in a word (" u ") in a command the guard reads in full because " trig ", so the target cannot be read and may be a .git path")
@@ -1068,6 +1109,7 @@ function addsrc(u) {
 # names .git or a git config file, refused when it is an expansion or glob in a command read in full, and sent to the
 # shell for the symlink and hard-link checks.
 function linksrc(cmd, u, raw) {
+  eqtilde(raw, cmd " has a link or move source")
   if (has_gitcomp(u)) {
     if (cmd == "mv") found("mv has a source in a .git directory or a git config file (" u "); moving it changes the git directory, or carries a hard link to a file there out to a name the guard does not read. mv outside .git is allowed")
     found(cmd " makes a link to a source in a .git directory or a git config file (" u "), and a write through that link changes the file git reads or runs; a copy without -l, -s, --link or --symbolic-link (cp .git/HEAD x) is allowed")
@@ -1243,6 +1285,7 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
   # Output redirect targets. Refused when one names .git; any other is recorded for the symlink check.
   for (r = 1; r <= nrt; r++) {
     u = unq(RTG[r])
+    if (tildeword(RTG[r])) tseen = 1
     if (devsink(u)) continue
     wrote = 1
     wtarget(u, RTG[r])
@@ -1261,6 +1304,12 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
     nw = split(seg[si], w, /[ \t]+/)
     wtot += nw
     if (wtot > 4000) found("the command has more than 4000 words, which is more than the guard will read; run the work in smaller commands")
+    # Every word is read for a tilde and for a name the command may set (HOME, PWD, OLDPWD), before the assignment and
+    # keyword skipping below, so VAR=x prefixes, export, declare, for, read and printf -v are all seen. See the end of BEGIN.
+    for (i3 = 1; i3 <= nw; i3++) {
+      if (tildeword(w[i3])) tseen = 1
+      if (w[i3] != "" && homename(unq(w[i3]))) hnamed = 1
+    }
     j = 1
     while (j <= nw && w[j] == "") j++
     if (j > nw) continue
@@ -1295,9 +1344,11 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
       # eval with plain words (eval cd link) runs them in this shell, so a cd among them is read too; a quoted eval
       # string is one word and is not read (a known limitation).
       if ((cc == j || cend > j) && (name == "cd" || name == "pushd")) {
+        cdseen = 1
         for (k = cc + 1; k <= nw; k++) {
           u = unq(w[k])
           if (u ~ /^-/) continue
+          eqtilde(w[k], "a cd or pushd has a target")
           # Each cd target goes to the shell on one line, and is split into lines there.
           if (index(u, "\n") > 0) found("a cd or pushd target holds a newline, which the guard cannot read")
           if (has_gitcomp(u)) cdgit = 1
@@ -1439,6 +1490,7 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
         if (gsub_w != "") {
           wrote = 1
           for (k = cc + 1; k <= nw; k++) {
+            eqtilde(w[k], "a git subcommand that writes a path has a path word")
             u = unq(w[k])
             e = index(u, "=")
             if (u ~ /^--/) { if (e > 0) addpath(substr(u, e + 1)) }
@@ -1558,10 +1610,24 @@ BEGIN {
 
   wrote = 0; nq = 0; np = 0; ns = 0; ncd = 0; nex = 0; nrt = 0
   unread = 0; runner_seen = 0; cdgit = 0; dyn_cmd = 0
+  hnamed = 0; tseen = 0; cdseen = 0
 
   scan(CMDTXT)
   for (qi = 1; qi <= nex; qi++) scan(EXQ[qi])
   if (unread && trig == "") rawredirs()
+
+  # HOME, PWD and OLDPWD. The guard reads a leading ~ (HOME), ~+ (PWD) and a cd from its own environment, and the
+  # command may set those first (HOME=/p/.git/hooks; cp x ~/pre-commit). The rule: a command that names HOME, PWD or
+  # OLDPWD as a name it may set (see homename; any route the scanner sees: a VAR= prefix or a standalone assignment,
+  # export, declare, typeset, local, readonly, for VAR in, read VAR, printf -v VAR, unset) is refused when it also holds
+  # a word that starts with an unquoted ~ or has one after an = or a :, or a cd or pushd. A command the guard could not
+  # read in full (unread: a command substitution, a here-document, a group and the like) is refused when its text names
+  # HOME, PWD or OLDPWD at all and holds a ~. Quoted text that only mentions HOME (git commit -m QUOTED HOME) is not a
+  # name the command sets, and passes.
+  if (hnamed && (tseen || cdseen))
+    found("the command sets or unsets HOME, PWD or OLDPWD (a VAR= assignment, export, declare, for, read, printf -v, unset) and also uses a ~ word or a cd or pushd; the guard reads ~, ~+ and cd from its own environment, so it cannot tell where the tilde or the cd leads. Run the assignment as its own command, or spell the paths out in full")
+  if (unread && CMDTXT ~ /(HOME|PWD|OLDPWD)/ && index(CMDTXT, "~") > 0)
+    found("the command uses syntax the guard does not read in full and names HOME, PWD or OLDPWD alongside a ~; the guard cannot tell whether HOME or PWD is set before the tilde is expanded. Spell the path out in full")
 
   inside = (CWDGIT || cdgit)
   if (inside && wrote)
@@ -1689,7 +1755,7 @@ tilde_fix() {
 }
 
 # The reason given for a target or source that starts with a tilde prefix the guard cannot resolve.
-TILDE_WHY="starts with a tilde prefix the guard cannot resolve (~user, ~- or a directory-stack ~N: the shell expands it to a folder the guard does not know); spell the path out in full"
+TILDE_WHY="starts with a tilde prefix the guard cannot resolve (~user, ~- or a directory-stack ~N: the shell expands it to a folder the guard does not know); spell the path out in full, or quote it if a file literally named ~... is meant (for example '~foo')"
 CD_TILDE=""
 
 OLDIFS="$IFS"
