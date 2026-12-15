@@ -4,8 +4,8 @@
 # Usage:
 #   tests/harness-run/run-tests.sh
 #
-# Needs bash, git and jq. No network and no real claude: fake-bin/claude is put first
-# on PATH, so the runs never reach the real CLI. Each case works in its own folder
+# Needs bash, git, jq, ps and awk. No network and no real claude: fake-bin/claude is put
+# first on PATH, so the runs never reach the real CLI. Each case works in its own folder
 # under a mktemp directory, removed on exit. The existing hook tests are not run here;
 # run .claude/hooks/tests/run-hook-tests.sh separately.
 #
@@ -75,8 +75,9 @@ expect_false() {
 # new_case
 # Makes a fresh case: a run folder, a temp git repo on branch task/t1/main as PROJECT,
 # and a brief that contains a marker string the tests check never reaches argv.
-# Sets CASE_DIR, RUN_DIR, RUN_ABS, PROJECT, PROJECT_ABS, BRIEF, ARGV, OUT, ERR, and
-# exports the fake-claude and FLEET variables. Puts fake-bin first on PATH.
+# Sets CASE_N, CASE_DIR, RUN_DIR, RUN_ABS, PROJECT, PROJECT_ABS, BRIEF, ARGV, OUT, ERR, and
+# exports the fake-claude and FLEET variables. Puts fake-bin first on PATH. Clears the
+# fake-claude variables a previous case may have left set.
 new_case() {
   CASE_N=$((CASE_N + 1))
   CASE_DIR="$WORK/case$CASE_N"
@@ -95,7 +96,7 @@ new_case() {
   PROJECT_ABS="$(cd "$PROJECT" && pwd)"
   export FAKE_CLAUDE_ARGV="$ARGV"
   export FAKE_CLAUDE_SCENARIO=done
-  unset FAKE_CLAUDE_SESSION
+  unset FAKE_CLAUDE_SESSION FAKE_CLAUDE_RESUME_SESSION FAKE_CLAUDE_PLANT_FILE FAKE_CLAUDE_PLANT_TARGET
   export FLEET_RUN_DIR="$RUN_DIR"
   export FLEET_SLOT="nexus-harness-alpha"
   export PATH="$FAKE_BIN:$BASE_PATH"
@@ -167,6 +168,14 @@ argv_absent() {
   [ ! -e "$ARGV" ]
 }
 
+# prompt_is TEXT
+# Succeeds when the prompt claude received (the argument after -p) is exactly TEXT,
+# newlines and all.
+prompt_is() {
+  printf '%s' "$1" > "$CASE_DIR/expected.prompt"
+  cmp -s "$CASE_DIR/expected.prompt" "$ARGV.prompt"
+}
+
 # has_event_kind KIND
 # Succeeds when OUT holds at least one event line of KIND.
 has_event_kind() {
@@ -177,6 +186,133 @@ has_event_kind() {
 # Prints one field of the case's state.json.
 state_field() {
   jq -r "$1" "$RUN_DIR/state.json"
+}
+
+# state_snapshot
+# Copies the case's state.json aside, so state_unchanged can compare later.
+state_snapshot() {
+  cp "$RUN_DIR/state.json" "$CASE_DIR/state.before"
+}
+
+# state_unchanged
+# Succeeds when state.json is byte-for-byte what state_snapshot saved.
+state_unchanged() {
+  cmp -s "$CASE_DIR/state.before" "$RUN_DIR/state.json"
+}
+
+# log_has TEXT
+# Succeeds when harness-run.log holds TEXT.
+log_has() {
+  grep -Fq -- "$1" "$RUN_DIR/harness-run.log"
+}
+
+# out_has TEXT
+# Succeeds when TEXT appears on stdout, stderr or in the log.
+out_has() {
+  grep -Fq -- "$1" "$OUT" "$ERR" "$RUN_DIR/harness-run.log"
+}
+
+# has_note_event
+# Succeeds when stdout holds a note event.
+has_note_event() {
+  has_event_kind note
+}
+
+# wait_for_file PATH
+# Waits up to about ten seconds for PATH to exist and be non-empty.
+wait_for_file() {
+  local i=0
+  while [ ! -s "$1" ] && [ "$i" -lt 100 ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  [ -s "$1" ]
+}
+
+# pid_gone PID
+# Waits up to about five seconds for PID to exit. Succeeds when it has gone.
+pid_gone() {
+  local i=0
+  while kill -0 "$1" 2>/dev/null && [ "$i" -lt 50 ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  ! kill -0 "$1" 2>/dev/null
+}
+
+# block_case TASK_ID
+# Runs the case's task to a routine block (question "Use the registry?", session
+# sess-blocked-1 unless FAKE_CLAUDE_SESSION is already set), then clears the argv record.
+block_case() {
+  export FAKE_CLAUDE_SCENARIO=blocked_routine
+  export FAKE_CLAUDE_SESSION="${FAKE_CLAUDE_SESSION:-sess-blocked-1}"
+  run_hr "$PROJECT" "$BRIEF" "$1"
+  rm -f "$ARGV" "$ARGV.prompt"
+  unset FAKE_CLAUDE_SESSION
+  export FAKE_CLAUDE_SCENARIO=done
+}
+
+# answer_case NAME TEXT
+# Blocks a fresh task, then resumes it with TEXT as a donovan answer. Checks the prompt is
+# exactly the answer and that nothing in it ran. @DIR@ in TEXT stands for the case folder.
+answer_case() {
+  local text
+  new_case
+  block_case TASK-ARGV-$CASE_N
+  text="${2//@DIR@/$CASE_DIR}"
+  write_answer donovan "$text"
+  run_hr "$PROJECT" "$BRIEF" TASK-ARGV-$CASE_N --answer-file "$ANSWER_FILE"
+  expect_eq "$1: resume ends done" done "$(last_field '.status')"
+  expect_true "$1: the prompt holds the answer exactly" prompt_is "FLEET ANSWER (source: donovan): $text"
+  expect_true "$1: nothing in the answer ran" test ! -e "$CASE_DIR/pwned"
+}
+
+# refusal_case STATUS REASON
+# Writes a state.json for TASK-SAME with STATUS, then starts a fresh run for it. Expects a
+# failed final line with REASON, no claude start and an unchanged state.json.
+refusal_case() {
+  new_case
+  printf '{"task_id":"TASK-SAME","session_id":"sess-x","status":"%s","question":"","gate_class":"","reason":""}\n' "$1" > "$RUN_DIR/state.json"
+  state_snapshot
+  run_hr "$PROJECT" "$BRIEF" TASK-SAME
+  expect_eq "fresh run on $1: exit 1" 1 "$RC"
+  expect_eq "fresh run on $1: failed" failed "$(last_field '.status')"
+  expect_eq "fresh run on $1: reason" "$2" "$(last_field '.reason')"
+  expect_true "fresh run on $1: claude never invoked" argv_absent
+  expect_true "fresh run on $1: state.json unchanged" state_unchanged
+}
+
+# unknown_gate_case GATE
+# Stores a blocked state whose gate_class is GATE ("" for none), then resumes it with an
+# answerer answer. Expects the answer to be refused as human_required, without claude and
+# without a state change.
+unknown_gate_case() {
+  new_case
+  printf '{"task_id":"TASK-G","session_id":"sess-g","status":"blocked","question":"Q?","gate_class":"%s","reason":""}\n' "$1" > "$RUN_DIR/state.json"
+  state_snapshot
+  write_answer answerer "Go ahead."
+  run_hr "$PROJECT" "$BRIEF" TASK-G --answer-file "$ANSWER_FILE"
+  expect_eq "stored gate [$1]: answerer refused, exit 0" 0 "$RC"
+  expect_eq "stored gate [$1]: blocked again" blocked "$(last_field '.status')"
+  expect_eq "stored gate [$1]: gate reads human_required" human_required "$(last_field '.gate_class')"
+  expect_true "stored gate [$1]: claude never invoked" argv_absent
+  expect_true "stored gate [$1]: state.json unchanged" state_unchanged
+}
+
+# symlink_case NAME
+# Plants a symlink named NAME in the run folder, pointing at a file outside it that holds
+# "keep". A fresh run must refuse before writing, and the outside file must stay "keep".
+symlink_case() {
+  new_case
+  printf 'keep\n' > "$CASE_DIR/outside-$CASE_N"
+  ln -s "$CASE_DIR/outside-$CASE_N" "$RUN_DIR/$1"
+  run_hr "$PROJECT" "$BRIEF" TASK-LINK-$CASE_N
+  expect_eq "symlink $1: exit 1" 1 "$RC"
+  expect_eq "symlink $1: failed" failed "$(last_field '.status')"
+  expect_eq "symlink $1: reason" "refusing to write through a symlink in FLEET_RUN_DIR" "$(last_field '.reason')"
+  expect_true "symlink $1: stdout holds one final line, last" stdout_one_final_last
+  expect_eq "symlink $1: target not written" keep "$(cat "$CASE_DIR/outside-$CASE_N")"
+  expect_true "symlink $1: claude never invoked" argv_absent
 }
 
 # make_link_dir DIR SKIP_NAME
@@ -239,6 +375,8 @@ expect_eq "blocked routine: gate_class" routine "$(last_field '.gate_class')"
 expect_eq "blocked routine: session id" sess-blocked-1 "$(last_field '.session_id')"
 expect_true "blocked routine: exactly one final line, last" stdout_one_final_last
 expect_eq "blocked routine: state.json status" blocked "$(state_field '.status')"
+expect_eq "blocked routine: state.json question" "Use the registry?" "$(state_field '.question')"
+expect_eq "blocked routine: state.json session" sess-blocked-1 "$(state_field '.session_id')"
 
 new_case
 export FAKE_CLAUDE_SCENARIO=blocked_human
@@ -294,6 +432,7 @@ echo "== fresh run on a blocked task"
 new_case
 export FAKE_CLAUDE_SCENARIO=blocked_routine FAKE_CLAUDE_SESSION=sess-blocked-1
 run_hr "$PROJECT" "$BRIEF" TASK-REP-1
+state_snapshot
 rm -f "$ARGV"
 run_hr "$PROJECT" "$BRIEF" TASK-REP-1
 expect_eq "fresh run on blocked task: exit 0" 0 "$RC"
@@ -301,6 +440,44 @@ expect_eq "fresh run on blocked task: same blocked status" blocked "$(last_field
 expect_eq "fresh run on blocked task: same question" "Use the registry?" "$(last_field '.question')"
 expect_eq "fresh run on blocked task: same gate_class" routine "$(last_field '.gate_class')"
 expect_true "fresh run on blocked task: claude never invoked" argv_absent
+expect_true "fresh run on blocked task: state.json unchanged" state_unchanged
+
+echo "== fresh run on a task state already rules out"
+
+refusal_case running "task is already running or was interrupted; resume it with an answer, or clear FLEET_RUN_DIR/state.json by hand"
+refusal_case done "task is already done; clear FLEET_RUN_DIR/state.json by hand to run it again"
+refusal_case failed "task is already failed; clear FLEET_RUN_DIR/state.json by hand to run it again"
+
+new_case
+printf 'not json at all\n' > "$RUN_DIR/state.json"
+state_snapshot
+run_hr "$PROJECT" "$BRIEF" TASK-CORRUPT-1
+expect_eq "corrupt state.json: exit 1" 1 "$RC"
+expect_eq "corrupt state.json: reason" "state.json in the run folder is not valid JSON" "$(last_field '.reason')"
+expect_true "corrupt state.json: file left as it was" state_unchanged
+expect_true "corrupt state.json: claude never invoked" argv_absent
+
+new_case
+export FAKE_CLAUDE_SCENARIO=blocked_routine FAKE_CLAUDE_SESSION=sess-other-1
+run_hr "$PROJECT" "$BRIEF" TASK-A
+state_snapshot
+rm -f "$ARGV"
+run_hr "$PROJECT" "$BRIEF" TASK-B
+expect_eq "other task blocked: fresh run refused, exit 1" 1 "$RC"
+expect_eq "other task blocked: reason names the other task" \
+  "run folder holds task TASK-A, which is blocked; clear FLEET_RUN_DIR/state.json by hand to run TASK-B here" \
+  "$(last_field '.reason')"
+expect_eq "other task blocked: final session id is not the other task's" "" "$(last_field '.session_id')"
+expect_true "other task blocked: claude never invoked" argv_absent
+expect_true "other task blocked: state.json unchanged" state_unchanged
+
+new_case
+export FAKE_CLAUDE_SCENARIO=done
+run_hr "$PROJECT" "$BRIEF" TASK-A
+run_hr "$PROJECT" "$BRIEF" TASK-B
+expect_eq "other task done: fresh run starts, exit 0" 0 "$RC"
+expect_eq "other task done: fresh run ends done" done "$(last_field '.status')"
+expect_eq "other task done: state now holds TASK-B" TASK-B "$(state_field '.task_id')"
 
 echo "== resume"
 
@@ -324,6 +501,11 @@ expect_true "resume donovan: permission mode acceptEdits" argv_pair --permission
 expect_true "resume donovan: system prompt passed again" argv_has_text "Follow the Fleet Runs subsection"
 expect_true "resume donovan: stdout is JSON Lines" stdout_all_json
 expect_true "resume donovan: exactly one final line, last" stdout_one_final_last
+expect_eq "resume donovan: state.json status" done "$(state_field '.status')"
+expect_eq "resume donovan: state.json question cleared" "" "$(state_field '.question')"
+expect_eq "resume donovan: state.json gate cleared" "" "$(state_field '.gate_class')"
+expect_true "resume donovan: answer logged with its source and time" \
+  log_has "answer from donovan (answered_at 2026-12-15T12:05:00Z): Use the existing registry class."
 
 new_case
 run_hr "$PROJECT" "$BRIEF" TASK-NONE-1
@@ -337,6 +519,7 @@ expect_true "resume with nothing blocked: claude never invoked" argv_absent
 new_case
 export FAKE_CLAUDE_SCENARIO=blocked_human FAKE_CLAUDE_SESSION=sess-hum-1
 run_hr "$PROJECT" "$BRIEF" TASK-HUM-1
+state_snapshot
 rm -f "$ARGV"
 export FAKE_CLAUDE_SCENARIO=done
 write_answer answerer "Go ahead and ship."
@@ -346,6 +529,20 @@ expect_eq "answerer on human_required: blocked again" blocked "$(last_field '.st
 expect_eq "answerer on human_required: same question" "Ship to production?" "$(last_field '.question')"
 expect_eq "answerer on human_required: gate stays human_required" human_required "$(last_field '.gate_class')"
 expect_true "answerer on human_required: claude never invoked" argv_absent
+expect_true "answerer on human_required: state.json unchanged" state_unchanged
+expect_true "answerer on human_required: refused answer still logged with source and text" \
+  log_has "answer from answerer (answered_at 2026-12-15T12:05:00Z): Go ahead and ship."
+
+new_case
+export FAKE_CLAUDE_SCENARIO=blocked_human FAKE_CLAUDE_SESSION=sess-hum-2
+run_hr "$PROJECT" "$BRIEF" TASK-HUM-2
+rm -f "$ARGV"
+export FAKE_CLAUDE_SCENARIO=done
+write_answer donovan "Ship it."
+run_hr "$PROJECT" "$BRIEF" TASK-HUM-2 --answer-file "$ANSWER_FILE"
+expect_eq "donovan clears human_required: exit 0" 0 "$RC"
+expect_eq "donovan clears human_required: run done" done "$(last_field '.status')"
+expect_true "donovan clears human_required: claude invoked" test -e "$ARGV"
 
 new_case
 export FAKE_CLAUDE_SCENARIO=blocked_routine FAKE_CLAUDE_SESSION=sess-rt-1
@@ -357,6 +554,142 @@ run_hr "$PROJECT" "$BRIEF" TASK-RT-1 --answer-file "$ANSWER_FILE"
 expect_eq "answerer on routine: exit 0" 0 "$RC"
 expect_eq "answerer on routine: run done" done "$(last_field '.status')"
 expect_true "answerer on routine: claude invoked" test -e "$ARGV"
+
+unknown_gate_case ""
+unknown_gate_case "maybe"
+
+echo "== resume: state through a failed or killed run"
+
+new_case
+export FAKE_CLAUDE_SCENARIO=blocked_routine FAKE_CLAUDE_SESSION=sess-rf-1
+run_hr "$PROJECT" "$BRIEF" TASK-RF-1
+rm -f "$ARGV"
+export FAKE_CLAUDE_SCENARIO=resume_exit
+unset FAKE_CLAUDE_SESSION
+write_answer donovan "Use the registry class."
+run_hr "$PROJECT" "$BRIEF" TASK-RF-1 --answer-file "$ANSWER_FILE"
+expect_eq "failed resume: exit 1" 1 "$RC"
+expect_eq "failed resume: final status failed" failed "$(last_field '.status')"
+expect_eq "failed resume: reason" "claude produced no result line (exit code 7)" "$(last_field '.reason')"
+expect_eq "failed resume: state returns to blocked" blocked "$(state_field '.status')"
+expect_eq "failed resume: question kept" "Use the registry?" "$(state_field '.question')"
+expect_eq "failed resume: gate kept" routine "$(state_field '.gate_class')"
+expect_eq "failed resume: session kept" sess-rf-1 "$(state_field '.session_id')"
+expect_eq "failed resume: reason recorded" "claude produced no result line (exit code 7)" "$(state_field '.reason')"
+rm -f "$ARGV"
+export FAKE_CLAUDE_SCENARIO=done
+run_hr "$PROJECT" "$BRIEF" TASK-RF-1 --answer-file "$ANSWER_FILE"
+expect_eq "retry after failed resume: exit 0" 0 "$RC"
+expect_eq "retry after failed resume: done" done "$(last_field '.status')"
+expect_true "retry after failed resume: resumes the same session" argv_pair --resume sess-rf-1
+expect_eq "retry after failed resume: state done" done "$(state_field '.status')"
+
+new_case
+export FAKE_CLAUDE_SCENARIO=blocked_routine FAKE_CLAUDE_SESSION=sess-kr-1
+run_hr "$PROJECT" "$BRIEF" TASK-KR-1
+rm -f "$ARGV"
+export FAKE_CLAUDE_SCENARIO=sleep
+unset FAKE_CLAUDE_SESSION
+write_answer donovan "Use the registry class."
+"$HR" "$PROJECT" "$BRIEF" TASK-KR-1 --answer-file "$ANSWER_FILE" > "$OUT" 2> "$ERR" &
+HPID=$!
+wait_for_file "$ARGV"
+kill -TERM "$HPID" 2>/dev/null
+wait "$HPID"
+RC=$?
+expect_eq "killed resume: exit 1" 1 "$RC"
+expect_eq "killed resume: final status failed" failed "$(last_field '.status')"
+expect_eq "killed resume: reason killed" killed "$(last_field '.reason')"
+expect_eq "killed resume: state returns to blocked" blocked "$(state_field '.status')"
+expect_eq "killed resume: question kept" "Use the registry?" "$(state_field '.question')"
+expect_eq "killed resume: gate kept" routine "$(state_field '.gate_class')"
+expect_eq "killed resume: session kept" sess-kr-1 "$(state_field '.session_id')"
+expect_eq "killed resume: reason recorded" killed "$(state_field '.reason')"
+rm -f "$ARGV"
+export FAKE_CLAUDE_SCENARIO=done
+run_hr "$PROJECT" "$BRIEF" TASK-KR-1 --answer-file "$ANSWER_FILE"
+expect_eq "retry after killed resume: done" done "$(last_field '.status')"
+expect_true "retry after killed resume: resumes the same session" argv_pair --resume sess-kr-1
+
+new_case
+export FAKE_CLAUDE_SCENARIO=blocked_routine FAKE_CLAUDE_SESSION=sess-sc-old
+run_hr "$PROJECT" "$BRIEF" TASK-SC-1
+rm -f "$ARGV"
+export FAKE_CLAUDE_SCENARIO=blocked_routine FAKE_CLAUDE_RESUME_SESSION=sess-sc-new
+unset FAKE_CLAUDE_SESSION
+write_answer donovan "Use the registry."
+run_hr "$PROJECT" "$BRIEF" TASK-SC-1 --answer-file "$ANSWER_FILE"
+expect_eq "session changes on resume: blocked again, exit 0" 0 "$RC"
+expect_eq "session changes on resume: final line carries the new session" sess-sc-new "$(last_field '.session_id')"
+expect_eq "session changes on resume: state stores the new session" sess-sc-new "$(state_field '.session_id')"
+expect_eq "session changes on resume: question kept on the new block" "Use the registry?" "$(state_field '.question')"
+rm -f "$ARGV"
+export FAKE_CLAUDE_SCENARIO=done
+unset FAKE_CLAUDE_RESUME_SESSION
+run_hr "$PROJECT" "$BRIEF" TASK-SC-1 --answer-file "$ANSWER_FILE"
+expect_true "session changes on resume: next resume uses the new session" argv_pair --resume sess-sc-new
+expect_eq "session changes on resume: then done" done "$(last_field '.status')"
+
+new_case
+printf '{"task_id":"TASK-INT","session_id":"","status":"running","question":"","gate_class":"","reason":""}\n' > "$RUN_DIR/state.json"
+state_snapshot
+write_answer donovan "Anything."
+run_hr "$PROJECT" "$BRIEF" TASK-INT --answer-file "$ANSWER_FILE"
+expect_eq "running with no question: resume refused" "nothing to resume" "$(last_field '.reason')"
+expect_true "running with no question: state.json unchanged" state_unchanged
+
+new_case
+printf '{"task_id":"TASK-RR","session_id":"sess-rr-1","status":"running","question":"Use the registry?","gate_class":"routine","reason":""}\n' > "$RUN_DIR/state.json"
+export FAKE_CLAUDE_SCENARIO=done
+write_answer donovan "Use the registry."
+run_hr "$PROJECT" "$BRIEF" TASK-RR --answer-file "$ANSWER_FILE"
+expect_eq "interrupted resume: a resume with an answer continues, exit 0" 0 "$RC"
+expect_true "interrupted resume: resumes the stored session" argv_pair --resume sess-rr-1
+expect_eq "interrupted resume: done" done "$(last_field '.status')"
+
+new_case
+printf '{"task_id":"TASK-OTH","session_id":"sess-o","status":"blocked","question":"Q?","gate_class":"routine","reason":""}\n' > "$RUN_DIR/state.json"
+state_snapshot
+write_answer donovan "Anything."
+run_hr "$PROJECT" "$BRIEF" TASK-OTHER --answer-file "$ANSWER_FILE"
+expect_eq "resume for another task: nothing to resume" "nothing to resume" "$(last_field '.reason')"
+expect_true "resume for another task: state.json unchanged" state_unchanged
+
+echo "== argv safety of the answer text"
+
+answer_case "answer with quotes and a backslash" 'He said "hi" and '"'"'bye'"'"' \ end'
+answer_case "answer with a newline" "$(printf 'line one\nline two')"
+answer_case "answer that starts with a dash" "--help"
+answer_case "answer with a command substitution" '$(touch "@DIR@/pwned")'
+answer_case "answer with backticks" '`touch "@DIR@/pwned"`'
+
+echo "== relative paths and paths with spaces"
+
+new_case
+(cd "$CASE_DIR" && "$HR" project brief.md TASK-REL-1 > "$OUT" 2> "$ERR")
+RC=$?
+expect_eq "relative PROJECT_DIR and BRIEF_FILE: exit 0" 0 "$RC"
+expect_eq "relative PROJECT_DIR and BRIEF_FILE: done" done "$(last_field '.status')"
+expect_true "relative BRIEF_FILE: brief copied" cmp -s "$BRIEF" "$RUN_DIR/brief.md"
+expect_true "relative PROJECT_DIR: the absolute path reaches claude" argv_pair --add-dir "$PROJECT_ABS"
+
+new_case
+block_case TASK-REL-2
+write_answer donovan "Use the existing registry class."
+rm -f "$ARGV"
+(cd "$CASE_DIR" && "$HR" project brief.md TASK-REL-2 --answer-file answer.json > "$OUT" 2> "$ERR")
+RC=$?
+expect_eq "relative --answer-file: exit 0" 0 "$RC"
+expect_eq "relative --answer-file: done" done "$(last_field '.status')"
+expect_true "relative --answer-file: the answer reaches claude" prompt_is \
+  "FLEET ANSWER (source: donovan): Use the existing registry class."
+
+new_case
+BRIEF="$CASE_DIR/my brief.md"
+printf 'SPACED-BRIEF do the thing\n' > "$BRIEF"
+run_hr "$PROJECT" "$BRIEF" TASK-SP-1
+expect_eq "brief path with spaces: done" done "$(last_field '.status')"
+expect_true "brief path with spaces: brief copied" cmp -s "$BRIEF" "$RUN_DIR/brief.md"
 
 echo "== usage errors (exit 2, no final line)"
 
@@ -454,17 +787,72 @@ else
 fi
 chmod 755 "$RUN_DIR"
 
+echo "== symlinks in the run folder"
+
+symlink_case claude-stream.jsonl
+symlink_case harness-run.log
+symlink_case state.json
+symlink_case state.json.tmp
+symlink_case brief.md
+
+echo "== git: the branch is read from files, never from git"
+
+new_case
+SHA=$(git -C "$PROJECT" rev-parse HEAD)
+printf '%s\n' "$SHA" > "$PROJECT/.git/HEAD"
+export FAKE_CLAUDE_SCENARIO=done
+run_hr "$PROJECT" "$BRIEF" TASK-DET-1
+expect_eq "detached HEAD on FLEET-DONE: exit 0" 0 "$RC"
+expect_eq "detached HEAD on FLEET-DONE: done" done "$(last_field '.status')"
+expect_eq "detached HEAD on FLEET-DONE: branch is empty" "" "$(last_field '.branch')"
+expect_true "detached HEAD on FLEET-DONE: a note event says so" has_note_event
+
+new_case
+PLAIN="$CASE_DIR/plain"
+mkdir -p "$PLAIN"
+run_hr "$PLAIN" "$BRIEF" TASK-NG-1
+expect_eq "non-git PROJECT_DIR on FLEET-DONE: exit 0" 0 "$RC"
+expect_eq "non-git PROJECT_DIR on FLEET-DONE: done" done "$(last_field '.status')"
+expect_eq "non-git PROJECT_DIR on FLEET-DONE: branch is empty" "" "$(last_field '.branch')"
+expect_true "non-git PROJECT_DIR on FLEET-DONE: a note event says so" has_note_event
+
+new_case
+git -C "$PROJECT" worktree add -q -b task/t2/wt "$CASE_DIR/wt"
+export FAKE_CLAUDE_SCENARIO=done
+run_hr "$CASE_DIR/wt" "$BRIEF" TASK-WT-1
+expect_eq "worktree PROJECT_DIR: done" done "$(last_field '.status')"
+expect_eq "worktree PROJECT_DIR: branch read through the .git file" task/t2/wt "$(last_field '.branch')"
+
+new_case
+git -C "$PROJECT" worktree add -q -b task/t2/wt "$CASE_DIR/wt"
+mkdir -p "$CASE_DIR/evil.git"
+printf 'ref: refs/heads/evil\n' > "$CASE_DIR/evil.git/HEAD"
+export FAKE_CLAUDE_SCENARIO=plant_gitdir
+export FAKE_CLAUDE_PLANT_FILE="$CASE_DIR/wt/.git"
+export FAKE_CLAUDE_PLANT_TARGET="$CASE_DIR/evil.git"
+run_hr "$CASE_DIR/wt" "$BRIEF" TASK-PLANT-1
+expect_eq "planted gitdir outside the common dir: exit 0" 0 "$RC"
+expect_eq "planted gitdir outside the common dir: done" done "$(last_field '.status')"
+expect_eq "planted gitdir outside the common dir: branch empty" "" "$(last_field '.branch')"
+expect_true "planted gitdir outside the common dir: a note event says so" has_note_event
+
+new_case
+git -C "$PROJECT" worktree add -q -b task/t2/wt "$CASE_DIR/wt"
+git -C "$PROJECT" worktree add -q -b task/t3/other "$CASE_DIR/wt3"
+export FAKE_CLAUDE_SCENARIO=plant_gitdir
+export FAKE_CLAUDE_PLANT_FILE="$CASE_DIR/wt/.git"
+export FAKE_CLAUDE_PLANT_TARGET="$PROJECT_ABS/.git/worktrees/wt3"
+run_hr "$CASE_DIR/wt" "$BRIEF" TASK-PLANT-2
+expect_eq "planted gitdir naming another worktree: exit 0" 0 "$RC"
+expect_eq "planted gitdir naming another worktree: branch empty" "" "$(last_field '.branch')"
+
 echo "== signals"
 
 new_case
 export FAKE_CLAUDE_SCENARIO=sleep
 "$HR" "$PROJECT" "$BRIEF" TASK-SIG-1 > "$OUT" 2> "$ERR" &
 HPID=$!
-i=0
-while [ ! -s "$ARGV" ] && [ "$i" -lt 100 ]; do
-  sleep 0.1
-  i=$((i + 1))
-done
+wait_for_file "$ARGV"
 kill -TERM "$HPID" 2>/dev/null
 wait "$HPID"
 RC=$?
@@ -473,6 +861,45 @@ expect_eq "SIGTERM: failed final line" failed "$(last_field '.status')"
 expect_eq "SIGTERM: reason killed" killed "$(last_field '.reason')"
 expect_true "SIGTERM: stdout is JSON Lines" stdout_all_json
 expect_true "SIGTERM: exactly one final line, last" stdout_one_final_last
+expect_eq "SIGTERM on a fresh run: state.json failed" failed "$(state_field '.status')"
+
+new_case
+export FAKE_CLAUDE_SCENARIO=sleep_child
+"$HR" "$PROJECT" "$BRIEF" TASK-SIG-2 > "$OUT" 2> "$ERR" &
+HPID=$!
+wait_for_file "$ARGV.child"
+CPID=$(cat "$ARGV.child")
+kill -TERM "$HPID" 2>/dev/null
+wait "$HPID"
+RC=$?
+expect_eq "SIGTERM with a child: exit 1" 1 "$RC"
+expect_eq "SIGTERM with a child: failed final line" failed "$(last_field '.status')"
+expect_true "SIGTERM reaches claude's child: the child is gone" pid_gone "$CPID"
+
+new_case
+export FAKE_CLAUDE_SCENARIO=sleep
+set -m
+"$HR" "$PROJECT" "$BRIEF" TASK-SIG-3 > "$OUT" 2> "$ERR" &
+HPID=$!
+set +m
+wait_for_file "$ARGV"
+kill -INT "$HPID" 2>/dev/null
+wait "$HPID"
+RC=$?
+expect_eq "SIGINT: exit 1" 1 "$RC"
+expect_eq "SIGINT: failed final line" failed "$(last_field '.status')"
+expect_eq "SIGINT: reason killed" killed "$(last_field '.reason')"
+expect_true "SIGINT: exactly one final line, last" stdout_one_final_last
+
+echo "== secrets"
+
+new_case
+export FLEET_ASANA_TOKEN=SECRET-TOKEN-4417
+export FAKE_CLAUDE_SCENARIO=done
+run_hr "$PROJECT" "$BRIEF" TASK-SEC-1
+expect_eq "secret in the environment: run still done" done "$(last_field '.status')"
+expect_false "secret in the environment: never on stdout, stderr or the log" out_has "SECRET-TOKEN-4417"
+unset FLEET_ASANA_TOKEN
 
 echo
 echo "passed: $PASS  failed: $FAIL"

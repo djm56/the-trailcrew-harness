@@ -2,9 +2,10 @@
 # fake-bin/claude — stands in for the real claude CLI in the harness-run tests.
 #
 # Records each argument on its own line in $FAKE_CLAUDE_ARGV, and the physical
-# directory it was started in in $FAKE_CLAUDE_ARGV.cwd. Then prints canned
-# stream-json chosen by $FAKE_CLAUDE_SCENARIO and exits with the code that
-# scenario implies.
+# directory it was started in in $FAKE_CLAUDE_ARGV.cwd. The argument after -p is also
+# written, with no added newline, to $FAKE_CLAUDE_ARGV.prompt, so a test can compare the
+# prompt exactly even when it holds newlines. Then prints canned stream-json chosen by
+# $FAKE_CLAUDE_SCENARIO and exits with the code that scenario implies.
 #
 # Scenarios:
 #   done            init, one Agent hand-off, success, FLEET-DONE marker
@@ -17,10 +18,16 @@
 #   bad_marker      success with a FLEET-DONE marker whose JSON is cut short
 #   exit_nonzero    success with a FLEET-DONE marker, then exit 7
 #   no_result       init line, then exit 4 with no result line
-#   sleep           init line, then sleep 30 (used by the SIGTERM test)
+#   resume_exit     init line, then exit 7 with no result line (a failed resume)
+#   sleep           init line, then sleep 30 (used by the signal tests)
+#   sleep_child     init line, a child sleep 30 whose pid goes to $FAKE_CLAUDE_ARGV.child,
+#                   then wait (used to check that a signal reaches claude's children)
+#   plant_gitdir    rewrites the .git file of PROJECT_DIR to name $FAKE_CLAUDE_PLANT_TARGET
+#                   (the file is $FAKE_CLAUDE_PLANT_FILE), then the done outcome
 #
-# The session id is the --resume argument when one is given, otherwise
-# $FAKE_CLAUDE_SESSION, otherwise sess-fake-1.
+# The session id: with --resume, $FAKE_CLAUDE_RESUME_SESSION if set, otherwise the --resume
+# id. Without it, $FAKE_CLAUDE_SESSION, otherwise sess-fake-1. A resume that reports a new
+# id therefore differs from the --resume argument.
 set -u
 
 : "${FAKE_CLAUDE_ARGV:?FAKE_CLAUDE_ARGV must name the argv record file}"
@@ -32,14 +39,24 @@ done
 pwd -P > "$FAKE_CLAUDE_ARGV.cwd"
 
 RESUME=""
+PROMPT=""
 prev=""
 for arg in "$@"; do
   if [ "$prev" = "--resume" ]; then
     RESUME="$arg"
   fi
+  if [ "$prev" = "-p" ]; then
+    PROMPT="$arg"
+  fi
   prev="$arg"
 done
-SESS="${RESUME:-${FAKE_CLAUDE_SESSION:-sess-fake-1}}"
+printf '%s' "$PROMPT" > "$FAKE_CLAUDE_ARGV.prompt"
+
+if [ -n "$RESUME" ]; then
+  SESS="${FAKE_CLAUDE_RESUME_SESSION:-$RESUME}"
+else
+  SESS="${FAKE_CLAUDE_SESSION:-sess-fake-1}"
+fi
 
 # emit_init
 # Prints the stream-json init line that carries the session id.
@@ -64,6 +81,11 @@ case "${FAKE_CLAUDE_SCENARIO:-done}" in
     emit_init
     emit_agent junior-developer
     emit_result success false 'Work finished.\nFLEET-DONE: {\"summary\":\"did it\"}'
+    ;;
+  plant_gitdir)
+    printf 'gitdir: %s\n' "$FAKE_CLAUDE_PLANT_TARGET" > "$FAKE_CLAUDE_PLANT_FILE"
+    emit_init
+    emit_result success false 'Work finished.\nFLEET-DONE: {\"summary\":\"planted\"}'
     ;;
   blocked_routine)
     emit_init
@@ -102,9 +124,19 @@ case "${FAKE_CLAUDE_SCENARIO:-done}" in
     emit_init
     exit 4
     ;;
+  resume_exit)
+    emit_init
+    exit 7
+    ;;
   sleep)
     emit_init
     exec sleep 30
+    ;;
+  sleep_child)
+    emit_init
+    sleep 30 &
+    printf '%s' "$!" > "$FAKE_CLAUDE_ARGV.child"
+    wait
     ;;
   *)
     echo "fake claude: unknown scenario ${FAKE_CLAUDE_SCENARIO}" >&2

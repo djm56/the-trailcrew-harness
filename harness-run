@@ -32,10 +32,22 @@
 #
 # Files written, all in FLEET_RUN_DIR:
 #   claude-stream.jsonl  raw stream-json from each claude run, appended
-#   harness-run.log      human-readable log, appended
-#   state.json           task_id, session_id, status, question, gate_class;
-#                        rewritten after each run
+#   harness-run.log      human-readable log, appended. Every answer is logged here with
+#                        its source, answered_at and text, refused answers included.
+#   state.json           task_id, session_id, status, question, gate_class and reason.
+#                        Rewritten at each change of status. Through a resume, the
+#                        question, gate_class and session_id stay in it, so a resume that
+#                        fails or is killed returns to blocked and can be retried.
 #   brief.md             copy of BRIEF_FILE, written on a fresh run
+#   Any of these that is a symlink stops the run before anything is written through it.
+#
+# Fresh runs and resumes against an existing state.json:
+#   - same task, blocked: a fresh run repeats the blocked answer; a resume continues it.
+#   - same task, running: a fresh run is refused; a resume continues only if the state
+#     holds an open question (an interrupted resume).
+#   - same task, done or failed: a fresh run is refused, and so is a resume.
+#   - another task, blocked or running: a fresh run is refused.
+#   - another task, any other status, or no state.json: a fresh run starts.
 #
 # Permissions:
 #   Never uses --dangerously-skip-permissions or bypassPermissions. Runs use
@@ -45,13 +57,29 @@
 #   script makes .claude/hooks/*.sh executable, which can change file modes in the
 #   harness checkout.
 #
+# Git:
+#   The script never runs git and never executes anything from PROJECT_DIR. The task
+#   branch is read from the HEAD file of PROJECT_DIR's git folder, and only when the
+#   .git entry still names the folder it named before claude started.
+#
 # Limitations:
 #   - Progress events are written after claude exits, read from its stream. They
 #     are not live.
-#   - SIGTERM stops the claude process this script started, not any children that
-#     process spawned.
+#   - Claude runs in its own process group (job control, bash 3.2 has no setsid).
+#     SIGTERM and SIGINT signal that group and every process under claude that is
+#     still a child of a process being signalled. A process that has left both, for
+#     example one that reparented and changed group, is not reached, and a child that
+#     ignores SIGTERM keeps running.
+#   - A SIGKILL of this script cannot be caught. state.json then stays running with
+#     its question and session, and a resume with an answer can retry it.
+#   - A signal that arrives before the run folder is set up, or before state.json
+#     says running, ends the run as failed and leaves state.json as it was.
+#   - The symlink refusal is a check made before each write. It is not a lock: a link
+#     planted between the check and the write is not caught. This is a known limit.
+#   - Claude's stdin is /dev/null, so a prompt cannot wait on a terminal.
 #
-# Requirements: bash 3.2 compatible, jq and claude on PATH.
+# Requirements: bash 3.2 compatible, jq and claude on PATH. ps and awk for process
+# cleanup (both ship with macOS).
 set -u
 
 # Harness root: the folder this script sits in. claude runs from here so that
@@ -74,6 +102,7 @@ ANSWER_ABS=""
 HAVE_ANSWER=0
 SOURCE=""
 ANSWER=""
+ANSWERED_AT=""
 HAVE_JQ=0
 SLOT="unset"
 RUN_ABS=""
@@ -86,6 +115,12 @@ CHILD_PID=""
 CLAUDE_RC=0
 RUN_BEFORE=0
 FINAL_EMITTED=0
+LAUNCHING=0
+PENDING_SIGNAL=""
+STATE_MOVED=0
+RESUMING=0
+GIT_DIR0=""
+BRANCH_OUT=""
 ST_EXISTS=0
 ST_TASK=""
 ST_SESSION=""
@@ -104,10 +139,11 @@ now() {
 # Writes a human-readable line to stderr and, once the run folder is known, appends it
 # to harness-run.log.
 # Args: MESSAGE, the text to record.
-# Side effects: writes to stderr; appends to LOG when RUN_ABS is set. A failed append is ignored.
+# Side effects: writes to stderr; appends to LOG when RUN_ABS is set and LOG is not a
+# symlink. A symlinked LOG is skipped, not written through. A failed append is ignored.
 say() {
   echo "harness-run: $1" >&2
-  if [ -n "$RUN_ABS" ]; then
+  if [ -n "$RUN_ABS" ] && [ ! -L "$LOG" ]; then
     printf '%s %s\n' "$(now)" "$1" >> "$LOG" 2>/dev/null
   fi
 }
@@ -148,7 +184,8 @@ emit_final() {
 
 # final_done BRANCH SUMMARY
 # Emits the final line for a finished run.
-# Args: BRANCH, the task branch PROJECT_DIR is on. SUMMARY, the text from the FLEET-DONE marker.
+# Args: BRANCH, the task branch read from HEAD, or "" when it could not be read safely.
+# SUMMARY, the text from the FLEET-DONE marker.
 # Side effects: writes to stdout via emit_final. Uses TASK_ID and SESSION_ID.
 final_done() {
   local line
@@ -193,23 +230,44 @@ emit_event() {
   say "$2"
 }
 
-# write_state STATUS QUESTION GATE_CLASS
-# Rewrites state.json with the task's latest status, so a later run can find a blocked task.
-# Args: STATUS, the last status. QUESTION, the open question, or "". GATE_CLASS, routine,
-# human_required, or "".
-# Side effects: writes state.json through a temporary file in FLEET_RUN_DIR. Uses TASK_ID and
-# SESSION_ID. A failed write is reported as a warning and the run goes on.
+# check_links
+# Refuses to go on when a file the run writes to is a symlink. A symlink planted in
+# FLEET_RUN_DIR would send the write, made as the dispatcher's user and outside claude's
+# sandbox, to wherever the link points. This is a check, not a lock: a link planted
+# between this check and the write is not caught.
+# Side effects: does nothing while every target is clean, and does nothing before RUN_ABS
+# is set. Otherwise ends the run as failed, writing a failed final line and no state.
+check_links() {
+  if [ -z "$RUN_ABS" ]; then
+    return 0
+  fi
+  if [ -L "$STREAM" ] || [ -L "$LOG" ] || [ -L "$STATE" ] || [ -L "$STATE.tmp" ] || [ -L "$BRIEF_RUN" ]; then
+    end_failed "refusing to write through a symlink in FLEET_RUN_DIR"
+  fi
+}
+
+# write_state STATUS QUESTION GATE_CLASS SESSION REASON
+# Rewrites state.json with the task's latest status.
+# Args: STATUS, the status. QUESTION, the open question, or "". GATE_CLASS, routine,
+# human_required, or "". SESSION, the session id to resume later, or "". REASON, the
+# failure reason, or "".
+# Side effects: writes state.json through a temporary file in FLEET_RUN_DIR, after
+# check_links. A failed write is reported as a warning and the run goes on.
 write_state() {
-  if ! jq -n --arg task_id "$TASK_ID" --arg session_id "$SESSION_ID" --arg status "$1" \
-      --arg question "$2" --arg gate_class "$3" \
-      '{task_id: $task_id, session_id: $session_id, status: $status, question: $question, gate_class: $gate_class}' \
+  local new_status="$1" question="$2" gate="$3" session="$4" reason="$5"
+  check_links
+  if ! jq -n --arg task_id "$TASK_ID" --arg session_id "$session" --arg status "$new_status" \
+      --arg question "$question" --arg gate_class "$gate" --arg reason "$reason" \
+      '{task_id: $task_id, session_id: $session_id, status: $status, question: $question, gate_class: $gate_class, reason: $reason}' \
       > "$STATE.tmp" 2>/dev/null || ! mv -f "$STATE.tmp" "$STATE" 2>/dev/null; then
     say "warning: could not write state.json"
   fi
 }
 
 # read_state
-# Loads state.json into the ST_* globals. A missing file leaves ST_EXISTS at 0.
+# Loads state.json into the ST_* globals. A missing file leaves ST_EXISTS at 0. A stored
+# gate_class other than routine is read as human_required, so a missing or unknown gate
+# never opens the answerer path.
 # Side effects: reads STATE. Ends the run with a failed final line if the file is not valid
 # JSON, without overwriting it.
 read_state() {
@@ -231,11 +289,15 @@ read_state() {
   ST_STATUS=$(jq -r '.status // ""' "$STATE")
   ST_QUESTION=$(jq -r '.question // ""' "$STATE")
   ST_GATE=$(jq -r '.gate_class // ""' "$STATE")
+  case "$ST_GATE" in
+    routine|human_required) ;;
+    *) ST_GATE="human_required" ;;
+  esac
 }
 
 # end_failed REASON
 # Ends the run as failed without touching state.json. Used when the state file itself
-# cannot be trusted, or when there is nothing to resume.
+# cannot be trusted, when there is nothing to resume, or when a run is refused.
 # Args: REASON, one sentence.
 # Side effects: writes a failed final line; exits the script with status 1.
 end_failed() {
@@ -245,25 +307,69 @@ end_failed() {
 }
 
 # fail_run REASON
-# Records a failed run in state.json, then ends it as failed.
+# Ends a run as failed. Once the run has marked state.json running, the state is written
+# too: a fresh run becomes failed, and a resume returns to blocked with the same question,
+# gate and session, so the answer can be retried. Before that point state.json is left alone.
 # Args: REASON, one sentence.
-# Side effects: rewrites state.json; writes a failed final line; exits the script with status 1.
+# Side effects: may rewrite state.json; writes a failed final line; exits the script with status 1.
 fail_run() {
-  write_state failed "" ""
+  if [ "$STATE_MOVED" = 1 ]; then
+    if [ "$RESUMING" = 1 ]; then
+      write_state blocked "$ST_QUESTION" "$ST_GATE" "$ST_SESSION" "$1"
+    else
+      write_state failed "" "" "$SESSION_ID" "$1"
+    fi
+  fi
   end_failed "$1"
 }
 
-# on_signal SIGNAL_NAME
-# Handles SIGTERM and SIGINT. It stops the claude child and ends the run as killed.
-# Args: SIGNAL_NAME, the name of the trapped signal, for the log.
-# Side effects: signals and waits for the claude child, rewrites state.json, writes a
-# failed final line, and exits the script with status 1.
-on_signal() {
-  say "received $1; stopping the claude run"
+# child_pids PID
+# Prints the pids whose parent is PID, one per line.
+# Args: PID, the parent process id.
+# Side effects: runs ps. Output is empty if ps fails.
+child_pids() {
+  ps -A -o pid= -o ppid= 2>/dev/null | awk -v p="$1" '$2 == p { print $1 }'
+}
+
+# kill_tree PID
+# Sends SIGTERM to PID and to every descendant it has now. Descendants are listed before
+# anything is signalled, so a child is still found under its parent.
+# Args: PID, the root of the process tree to stop.
+# Side effects: sends signals to live processes.
+kill_tree() {
+  local kid
+  for kid in $(child_pids "$1"); do
+    kill_tree "$kid"
+  done
+  kill -TERM "$1" 2>/dev/null
+}
+
+# stop_child
+# Stops the claude run: its process tree, then its process group, then reaps it.
+# Side effects: sends SIGTERM to claude's processes; waits for claude to exit; clears CHILD_PID.
+stop_child() {
   if [ -n "$CHILD_PID" ]; then
-    kill -TERM "$CHILD_PID" 2>/dev/null
+    kill_tree "$CHILD_PID"
+    kill -TERM -- "-$CHILD_PID" 2>/dev/null
     wait "$CHILD_PID" 2>/dev/null
+    CHILD_PID=""
   fi
+}
+
+# on_signal SIGNAL_NAME
+# Handles SIGTERM and SIGINT. While claude is being started it only records the signal, so
+# that run_claude can act on it once CHILD_PID is known. Otherwise it stops claude, then
+# ends the run as killed.
+# Args: SIGNAL_NAME, the name of the trapped signal, for the log.
+# Side effects: may set PENDING_SIGNAL; otherwise stops claude, may rewrite state.json,
+# writes a failed final line, and exits the script with status 1.
+on_signal() {
+  if [ "$LAUNCHING" = 1 ]; then
+    PENDING_SIGNAL="$1"
+    return 0
+  fi
+  say "received $1; stopping the claude run"
+  stop_child
   if [ "$FINAL_EMITTED" = 0 ]; then
     fail_run "killed"
   fi
@@ -367,7 +473,8 @@ preflight() {
 
 # validate_answer
 # Checks the answer file's JSON: source must be answerer or donovan, and answer a
-# non-blank string. Sets SOURCE and ANSWER from it.
+# non-blank string. Sets SOURCE, ANSWER and ANSWERED_AT from it. The answer is read as data
+# and is never evaluated.
 # Side effects: reads ANSWER_ABS. Exits with status 2 if the file does not pass.
 validate_answer() {
   if ! jq -e 'type == "object" and (.source == "answerer" or .source == "donovan") and ((.answer | type) == "string") and (.answer | test("\\S"))' \
@@ -376,6 +483,7 @@ validate_answer() {
   fi
   SOURCE=$(jq -r '.source' "$ANSWER_ABS")
   ANSWER=$(jq -r '.answer' "$ANSWER_ABS")
+  ANSWERED_AT=$(jq -r '.answered_at // ""' "$ANSWER_ABS")
 }
 
 # make_hooks_executable
@@ -389,15 +497,91 @@ make_hooks_executable() {
   done
 }
 
+# physical_path PATH
+# Prints the physical path of an existing directory, with links resolved.
+# Args: PATH, a directory.
+# Returns: prints the path on stdout; prints nothing if PATH is not a directory.
+# Side effects: none.
+physical_path() {
+  (cd -P -- "$1" 2>/dev/null && pwd -P)
+}
+
+# worktree_gitdir
+# Prints the physical path of the git folder PROJECT_DIR uses: the .git folder itself, or
+# the folder a .git file's gitdir line names. Reads files only; never runs git. A .git
+# that is a symlink counts as none.
+# Returns: prints the path on stdout, or nothing when there is no usable git folder.
+# Side effects: none.
+worktree_gitdir() {
+  local dotgit="$PROJECT_ABS/.git" line rel dir
+  if [ -L "$dotgit" ]; then
+    return 0
+  fi
+  if [ -d "$dotgit" ]; then
+    physical_path "$dotgit"
+    return 0
+  fi
+  if [ -f "$dotgit" ]; then
+    IFS= read -r line < "$dotgit"
+    case "$line" in
+      "gitdir: "*) rel="${line#gitdir: }" ;;
+      *) return 0 ;;
+    esac
+    case "$rel" in
+      /*) dir="$rel" ;;
+      *) dir="$PROJECT_ABS/$rel" ;;
+    esac
+    physical_path "$dir"
+  fi
+}
+
+# common_dir GITDIR
+# Prints the physical path of the common git folder for GITDIR: the folder named in its
+# commondir file, or GITDIR itself when there is no commondir file.
+# Args: GITDIR, a physical git folder.
+# Returns: prints the path on stdout, or nothing if the commondir names no folder.
+# Side effects: none.
+common_dir() {
+  local g="$1" rel
+  if [ -f "$g/commondir" ]; then
+    IFS= read -r rel < "$g/commondir"
+    case "$rel" in
+      /*) ;;
+      *) rel="$g/$rel" ;;
+    esac
+    physical_path "$rel"
+  else
+    printf '%s\n' "$g"
+  fi
+}
+
 # run_claude PROMPT SESSION_ID
-# Starts one claude run in the background and waits for it, so a trapped signal can stop it.
+# Starts one claude run in its own process group and waits for it, so a trapped signal can
+# stop it. The run gets stdin from /dev/null.
 # Args: PROMPT, the -p prompt. SESSION_ID, the session to resume, or "" for a fresh run.
 # Side effects: appends the stream to claude-stream.jsonl and stderr to harness-run.log.
-# Sets CHILD_PID, RUN_BEFORE (lines already in the stream) and CLAUDE_RC (exit code).
-# Never passes the brief text on the command line.
+# Records GIT_DIR0, the git folder PROJECT_DIR named before claude started (empty when it
+# named none inside its common folder). Sets CHILD_PID, RUN_BEFORE (lines already in the
+# stream) and CLAUDE_RC (exit code). Never passes the brief text on the command line.
 run_claude() {
   local prompt="$1"
   local resume="$2"
+  local common
+
+  check_links
+
+  GIT_DIR0=$(worktree_gitdir)
+  if [ -n "$GIT_DIR0" ]; then
+    common=$(common_dir "$GIT_DIR0")
+    if [ -z "$common" ]; then
+      GIT_DIR0=""
+    else
+      case "$GIT_DIR0/" in
+        "$common/"*) ;;
+        *) GIT_DIR0="" ;;
+      esac
+    fi
+  fi
 
   # The prompt follows -p directly, so the variadic --add-dir cannot take it as a directory.
   if [ -n "$resume" ]; then
@@ -413,8 +597,18 @@ run_claude() {
     --permission-prompts none
 
   RUN_BEFORE=$(wc -l < "$STREAM" | tr -d ' ')
-  claude "$@" >> "$STREAM" 2>> "$LOG" &
+
+  # Job control gives the background claude its own process group, whose id is its pid.
+  # LAUNCHING makes a signal that lands before CHILD_PID is set wait for it, so that
+  # claude is never left running with no one to stop it.
+  set -m
+  LAUNCHING=1
+  claude "$@" < /dev/null >> "$STREAM" 2>> "$LOG" &
   CHILD_PID=$!
+  LAUNCHING=0
+  if [ -n "$PENDING_SIGNAL" ]; then
+    on_signal "$PENDING_SIGNAL"
+  fi
   wait "$CHILD_PID"
   CLAUDE_RC=$?
   CHILD_PID=""
@@ -427,19 +621,57 @@ segment() {
   tail -n "+$((RUN_BEFORE + 1))" "$STREAM"
 }
 
+# read_branch
+# Sets BRANCH_OUT to the task branch PROJECT_DIR is on, read from the HEAD file of its git
+# folder. It accepts only ref: refs/heads/NAME with a name of safe characters, and only when
+# the .git entry still names the folder recorded in GIT_DIR0 before claude started. Anything
+# else leaves BRANCH_OUT empty and emits a note event.
+# Side effects: emits note events on stdout, stderr and in the log. Reads files only.
+read_branch() {
+  local g head name
+  BRANCH_OUT=""
+  if [ -z "$GIT_DIR0" ]; then
+    emit_event note "PROJECT_DIR is not a git worktree, or its git folder is outside its common folder; branch left empty"
+    return 0
+  fi
+  g=$(worktree_gitdir)
+  if [ "$g" != "$GIT_DIR0" ]; then
+    emit_event note "PROJECT_DIR's git folder changed during the run; branch left empty"
+    return 0
+  fi
+  head=""
+  if [ -f "$g/HEAD" ]; then
+    IFS= read -r head < "$g/HEAD"
+  fi
+  case "$head" in
+    "ref: refs/heads/"?*) name="${head#ref: refs/heads/}" ;;
+    *)
+      emit_event note "PROJECT_DIR's HEAD is not a branch (detached or unreadable); branch left empty"
+      return 0
+      ;;
+  esac
+  case "$name" in
+    *[!A-Za-z0-9._/-]*|*..*|/*|*/)
+      emit_event note "PROJECT_DIR's branch name has unsafe characters; branch left empty"
+      return 0
+      ;;
+  esac
+  BRANCH_OUT="$name"
+}
+
 # analyse_and_finish
 # Reads what this run's claude call wrote, emits its progress events, decides the outcome,
 # and ends the run. Every path ends the script.
 # Outcome rules:
 #   - no result line, an error result, or a non-zero exit: failed, naming the cause;
-#   - success with a FLEET-DONE marker: done, with the branch from PROJECT_DIR;
+#   - success with a FLEET-DONE marker: done, with the branch read by read_branch (empty if unreadable);
 #   - success with a FLEET-STOP marker: blocked, with gate_class fail-safe to human_required;
 #   - success with no usable marker: failed, "no fleet marker in the final output".
 # Side effects: writes progress events and one final line to stdout; rewrites state.json;
-# may run git against PROJECT_DIR (read only); exits the script.
+# reads files in PROJECT_DIR's git folder; exits the script.
 analyse_and_finish() {
   local init_session result_json result_sub result_err result_session result_text
-  local marker payload parsed branch summary question gate ts
+  local marker payload parsed summary question gate ts
 
   init_session=$(segment | jq -Rr 'fromjson? | select(type == "object" and .type == "system" and .subtype == "init") | .session_id // empty' | head -n 1)
   result_json=$(segment | jq -Rc 'fromjson? | select(type == "object" and .type == "result")' | tail -n 1)
@@ -498,14 +730,11 @@ analyse_and_finish() {
 
   case "$marker" in
     FLEET-DONE:*)
-      branch=$(git -C "$PROJECT_ABS" rev-parse --abbrev-ref HEAD 2>/dev/null)
-      if [ -z "$branch" ] || [ "$branch" = "HEAD" ]; then
-        fail_run "could not read a task branch from PROJECT_DIR (detached HEAD or not a git repository)"
-      fi
+      read_branch
       summary=$(printf '%s\n' "$parsed" | jq -r '.summary // ""')
-      write_state done "" ""
-      final_done "$branch" "$summary"
-      say "run done on branch $branch"
+      write_state done "" "" "$SESSION_ID" ""
+      final_done "$BRANCH_OUT" "$summary"
+      say "run done on branch ${BRANCH_OUT:-none}"
       exit 0
       ;;
     FLEET-STOP:*)
@@ -516,7 +745,7 @@ analyse_and_finish() {
         routine|human_required) ;;
         *) gate="human_required" ;;
       esac
-      write_state blocked "$question" "$gate"
+      write_state blocked "$question" "$gate" "$SESSION_ID" ""
       say "run blocked: $question"
       final_blocked "$question" "$gate"
       exit 0
@@ -526,20 +755,43 @@ analyse_and_finish() {
 }
 
 # fresh_run
-# Starts a new run of the brief. If state.json already shows this task blocked, it repeats
-# that blocked answer and does not start claude.
+# Starts a new run of the brief, unless state.json rules it out (see the header). A task
+# blocked on this run folder has its blocked answer repeated and claude is not started.
 # Side effects: may copy the brief into the run folder, rewrites state.json, runs claude,
 # and ends the script.
 fresh_run() {
-  if [ "$ST_EXISTS" = 1 ] && [ "$ST_STATUS" = "blocked" ] && [ "$ST_TASK" = "$TASK_ID" ]; then
+  if [ "$ST_EXISTS" = 1 ] && [ "$ST_TASK" = "$TASK_ID" ]; then
     SESSION_ID="$ST_SESSION"
-    emit_event progress "task $TASK_ID is already blocked; claude not started"
-    final_blocked "$ST_QUESTION" "$ST_GATE"
-    exit 0
+    case "$ST_STATUS" in
+      blocked)
+        emit_event progress "task $TASK_ID is already blocked; claude not started"
+        final_blocked "$ST_QUESTION" "$ST_GATE"
+        exit 0
+        ;;
+      running)
+        end_failed "task is already running or was interrupted; resume it with an answer, or clear FLEET_RUN_DIR/state.json by hand"
+        ;;
+      done|failed)
+        end_failed "task is already $ST_STATUS; clear FLEET_RUN_DIR/state.json by hand to run it again"
+        ;;
+      *)
+        end_failed "state.json holds this task with an unknown status"
+        ;;
+    esac
+  fi
+  if [ "$ST_EXISTS" = 1 ]; then
+    case "$ST_STATUS" in
+      blocked|running)
+        # The other task's session is not reported on this run's final line.
+        SESSION_ID=""
+        end_failed "run folder holds task $ST_TASK, which is $ST_STATUS; clear FLEET_RUN_DIR/state.json by hand to run $TASK_ID here"
+        ;;
+    esac
   fi
 
   emit_event progress "harness-run started for task $TASK_ID"
 
+  check_links
   if [ "$BRIEF_ABS" -ef "$BRIEF_RUN" ]; then
     :
   elif ! cp "$BRIEF_ABS" "$BRIEF_RUN"; then
@@ -547,43 +799,72 @@ fresh_run() {
   fi
 
   SESSION_ID=""
-  write_state running "" ""
+  STATE_MOVED=1
+  write_state running "" "" "" ""
   run_claude "/mission Read the brief at $BRIEF_RUN and carry it out. The project directory is $PROJECT_ABS." ""
   analyse_and_finish
 }
 
 # resume_run
-# Resumes a blocked task with an answer. A human_required block is never cleared by an
-# answerer, so that case is repeated without starting claude.
-# Side effects: rewrites state.json, runs claude with --resume, and ends the script.
+# Resumes a task with an answer. It continues when state.json holds an open question for
+# this task: a blocked task, or an interrupted resume (running with a question). The
+# answer is logged, source and text included, before anything else. An answerer never
+# clears a gate other than routine, so that case is repeated without starting claude.
+# Side effects: logs the answer, rewrites state.json, runs claude with --resume, and ends
+# the script. A failed or killed resume leaves state.json blocked with the same question,
+# gate and session (see fail_run).
 resume_run() {
-  if [ "$ST_EXISTS" != 1 ] || [ "$ST_STATUS" != "blocked" ] || [ "$ST_TASK" != "$TASK_ID" ]; then
+  local resumable=0
+  if [ "$ST_EXISTS" = 1 ] && [ "$ST_TASK" = "$TASK_ID" ]; then
+    case "$ST_STATUS" in
+      blocked) resumable=1 ;;
+      running)
+        if [ -n "$ST_QUESTION" ]; then
+          resumable=1
+        fi
+        ;;
+    esac
+  fi
+  if [ "$resumable" != 1 ]; then
+    SESSION_ID=""
     end_failed "nothing to resume"
   fi
-  if [ "$SOURCE" = "answerer" ] && [ "$ST_GATE" = "human_required" ]; then
+
+  say "answer from $SOURCE (answered_at $ANSWERED_AT): $ANSWER"
+
+  if [ "$SOURCE" = "answerer" ] && [ "$ST_GATE" != "routine" ]; then
     SESSION_ID="$ST_SESSION"
-    emit_event progress "an answerer cannot clear a human_required gate; claude not started"
-    final_blocked "$ST_QUESTION" "human_required"
+    emit_event progress "an answerer cannot clear a $ST_GATE gate; claude not started"
+    final_blocked "$ST_QUESTION" "$ST_GATE"
     exit 0
   fi
   if [ -z "$ST_SESSION" ]; then
-    fail_run "the blocked run has no session id to resume"
+    SESSION_ID=""
+    end_failed "the blocked run has no session id to resume"
   fi
 
   SESSION_ID="$ST_SESSION"
+  RESUMING=1
   emit_event progress "resuming task $TASK_ID with an answer from $SOURCE"
-  write_state running "" ""
+  STATE_MOVED=1
+  write_state running "$ST_QUESTION" "$ST_GATE" "$ST_SESSION" ""
   run_claude "FLEET ANSWER (source: $SOURCE): $ANSWER" "$SESSION_ID"
   analyse_and_finish
 }
 
 # main ARGS...
-# Runs the harness: parse and check the arguments, preflight, set up the run folder, then
-# either a fresh run or a resume.
+# Runs the harness: parse and check the arguments, install the signal traps, preflight,
+# set up the run folder, then either a fresh run or a resume.
 # Args: the command-line arguments, passed through.
 # Side effects: see the functions it calls. Exits the script.
 main() {
   parse_args "$@"
+
+  # The traps go in as soon as the arguments are known, so a signal from here on ends
+  # the run with a failed final line.
+  trap 'on_signal TERM' TERM
+  trap 'on_signal INT' INT
+
   preflight
 
   RUN_ABS="$(cd -- "$FLEET_RUN_DIR" && pwd)"
@@ -593,6 +874,7 @@ main() {
   BRIEF_RUN="$RUN_ABS/brief.md"
   SLOT="${FLEET_SLOT:-unset}"
 
+  check_links
   if [ "$HAVE_ANSWER" = 1 ]; then
     validate_answer
   fi
@@ -602,9 +884,6 @@ main() {
 
   # claude runs from the harness root, so /mission and the agent definitions resolve.
   cd "$SCRIPT_DIR" || end_failed "could not enter the harness folder $SCRIPT_DIR"
-
-  trap 'on_signal TERM' TERM
-  trap 'on_signal INT' INT
 
   read_state
   if [ "$HAVE_ANSWER" = 1 ]; then
