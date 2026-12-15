@@ -147,6 +147,12 @@
 #     the command text and the branch and push settings listed above, not the repository's hooks or programs.
 #     With git -C, the repository can be any work tree on disk the caller can name, not only this project, so
 #     the operator's prompt for a git -C push is where an unfamiliar repository is caught.
+#   - Pre-push hooks. git push runs the pre-push hook of the repository (.git/hooks/pre-push, or the file that
+#     core.hooksPath names) outside every guard. That hook can run any program, a push to a protected branch
+#     included, and this hook does not see it. write-guard.sh refuses planting a hook by any route it reads: an Edit,
+#     Write or Bash write into a .git path, a hard link or symlink into .git, and a command that sets core.hooksPath.
+#     Its known limitations are listed in the header of write-guard.sh and are not repeated here. A hook already in
+#     place is not refused by either guard.
 
 # ALLOWED: the forms every refusal points back to.
 ALLOWED="Allowed: git push [-u|--set-upstream] origin <branch> for a branch that is not protected; git push origin HEAD while HEAD is on a branch that is not protected; a bare git push on a branch that tracks origin under its own name. Any of these may start with git -C <absolute path of a git work tree>, used once, for a project opened with --add-dir. Protected branches (main, master, staging, development, develop) are never pushed. Merges and other pushes stay with the operator."

@@ -2,8 +2,8 @@
 #
 # run-hook-tests.sh
 #
-# Feeds sample hook JSON to orchestrator-guard.sh, qa-guard.sh, push-guard.sh and gh-guard.sh and checks each
-# result: ALLOW (exit 0, nothing on stdout) or DENY (exit 2, a permissionDecision "deny" on stdout).
+# Feeds sample hook JSON to orchestrator-guard.sh, qa-guard.sh, push-guard.sh, gh-guard.sh and write-guard.sh and
+# checks each result: ALLOW (exit 0, nothing on stdout) or DENY (exit 2, a permissionDecision "deny" on stdout).
 #
 # Run from anywhere:   sh .claude/hooks/tests/run-hook-tests.sh
 # Needs jq (the hooks need it too). Uses throwaway folders from mktemp, so it never touches
@@ -16,10 +16,17 @@
 #
 # ORCH_GUARD=<path> runs the orchestrator cases against that file instead of the real guard. It is
 # how a mutated copy of the guard is tested: the cases that refuse the deleted rule must flip.
-# PUSH_GUARD=<path> does the same for the push-guard cases.
+# PUSH_GUARD=<path> does the same for the push-guard cases. WRITE_GUARD=<path> does the same for the real write-guard
+# cases; the write-guard mutation controls build their own mutated copies of write-guard.sh in a temp folder.
 # TRAILCREW_GH_RULES_LIB=<path> is read by orchestrator-guard.sh as the shared gh rules file (lib/gh-rules.awk).
 # The suite sets it only for the gh-rules-missing cases, through RUN_GH_LIB, and passes an empty value everywhere
 # else so the real lib is used. Nothing outside this suite should set it.
+#
+# The scanner in write-guard.sh runs under whatever awk is first on PATH. The write-guard section also runs a block of
+# cases under each awk found here (gawk, mawk, busybox, and the one-true-awk named by WG_ORIGINAL_AWK), including the
+# worst-case timing cases. To run the WHOLE suite under another awk, put a directory holding a symlink named awk to that
+# awk first on PATH (for busybox the link must be named awk, so busybox picks the applet); the other guards then use
+# that awk too.
 #
 # Orchestrator Bash cases come in pairs: DENY cases for a refusal rule, and ALLOW cases for the same
 # parse shapes with a listed reader, so a parser bug cannot hide behind a blanket refusal.
@@ -47,10 +54,14 @@ RUN_PATH=""
 # RUN_GH_LIB: the gh rules file the orchestrator guard loads (TRAILCREW_GH_RULES_LIB). Empty means the real
 # lib next to the guard. Always passed, so an ambient value in the caller's environment cannot leak in.
 RUN_GH_LIB=""
+# RUN_TMO_CMD: when non-empty, the hook under test runs under this command prefix (a timeout and its limit). A hook that
+# overruns the limit exits 124, which is neither ALLOW nor DENY, so the case fails. Set only by the worst-case timing
+# cases; empty everywhere else.
+RUN_TMO_CMD=""
 
 # run <hook> <json> -> sets OUT, RC and RESULT (ALLOW | DENY | ERROR)
 run() {
-  OUT="$(printf '%s' "$2" | HOME="${RUN_HOME-$HOME}" PATH="${RUN_PATH:-$PATH}" TRAILCREW_GH_RULES_LIB="$RUN_GH_LIB" "$SH" "$1" 2>/dev/null)"
+  OUT="$(printf '%s' "$2" | HOME="${RUN_HOME-$HOME}" PATH="${RUN_PATH:-$PATH}" TRAILCREW_GH_RULES_LIB="$RUN_GH_LIB" $RUN_TMO_CMD "$SH" "$1" 2>/dev/null)"
   RC=$?
   if [ -z "$OUT" ] && [ "$RC" -eq 0 ]; then
     RESULT=ALLOW
@@ -3026,6 +3037,1918 @@ expect_raw ALLOW "no jq: a continuation with no gh in it"                       
 expect_raw DENY  "no jq: a plain newline still breaks a word (echo x, newline, gh)" "$GHGUARD" '{"tool_name":"Bash","tool_input":{"command":"echo x'"${BS}"'ngh pr view 1"}}'
 RUN_PATH=""
 rm -rf "$GHNOJQ4"
+
+# ---------------------------------------------------------------------------------------
+echo "== write-guard.sh: fixtures"
+# A throwaway repository: .git/hooks, a plain src folder and .github, plus symlinks into .git that carry no .git text:
+#   link  -> .git/hooks (absolute)       rel  -> .git/hooks (relative)
+#   link2 -> .git                        dang -> .git/hooks/pre-push (a file that does not exist yet)
+WGROOT="$(mktemp -d)"
+WGP="$WGROOT/repo"
+mkdir -p "$WGP/.git/hooks" "$WGP/src" "$WGP/.github/workflows" "$WGP/foo.git"
+printf 'ref: refs/heads/main\n' > "$WGP/.git/HEAD"
+ln -s "$WGP/.git/hooks" "$WGP/link"
+ln -s ".git/hooks" "$WGP/rel"
+ln -s "$WGP/.git" "$WGP/link2"
+ln -s "$WGP/.git/hooks/pre-push" "$WGP/dang"
+# Hard links, which name no .git and are not symlinks: hl-config is the same file as .git/config, and hl-hook the same file
+# as .git/hooks/pre-rebase (a hook that exists). A write through either changes the file in .git.
+printf '[core]\n' > "$WGP/.git/config"
+printf '#!/bin/sh\n' > "$WGP/.git/hooks/pre-rebase"
+ln "$WGP/.git/config" "$WGP/hl-config"
+ln "$WGP/.git/hooks/pre-rebase" "$WGP/hl-hook"
+# A chain of 8 symlinks that ends at src (chain0 -> chain1 -> ... -> chain7 -> src), and one symlink to src (onehop),
+# for the whole-command symlink budget (senior fix round 2, W-1).
+ln -s src "$WGP/chain7"
+wgi=6
+while [ "$wgi" -ge 0 ]; do ln -s "chain$((wgi + 1))" "$WGP/chain$wgi"; wgi=$((wgi - 1)); done
+ln -s src "$WGP/onehop"
+WGUARD="${WRITE_GUARD:-$HOOKS/write-guard.sh}"
+
+# JSON builders. cwd is the working directory of the call. The _sub forms are a specialist (agent_id and agent_type set).
+wg_bash()     { jq -n -c --arg c "$1" --arg d "$2" '{hook_event_name:"PreToolUse", tool_name:"Bash", cwd:$d, tool_input:{command:$c}}'; }
+wg_bash_sub() { jq -n -c --arg c "$1" --arg d "$2" '{hook_event_name:"PreToolUse", tool_name:"Bash", cwd:$d, agent_id:"a1", agent_type:"junior-developer", tool_input:{command:$c}}'; }
+wg_file()     { jq -n -c --arg t "$1" --arg p "$2" --arg d "$3" '{hook_event_name:"PreToolUse", tool_name:$t, cwd:$d, tool_input:{file_path:$p, content:"x"}}'; }
+wg_file_sub() { jq -n -c --arg t "$1" --arg p "$2" --arg d "$3" '{hook_event_name:"PreToolUse", tool_name:$t, cwd:$d, agent_id:"a1", agent_type:"doc-writer", tool_input:{file_path:$p, content:"x"}}'; }
+wg_nb()       { jq -n -c --arg p "$1" --arg d "$2" '{hook_event_name:"PreToolUse", tool_name:"NotebookEdit", cwd:$d, tool_input:{notebook_path:$p, new_source:"x"}}'; }
+
+# wg_both <ALLOW|DENY> <cwd> <command>: the command as the orchestrator, then as a specialist. The guard reads neither
+# agent_type nor agent_id, so the two must agree.
+wg_both() {
+  expect "$1" "write-guard, orchestrator, cwd ${2#$WGROOT/}: $3" "$WGUARD" "$(wg_bash "$3" "$2")"
+  expect "$1" "write-guard, specialist, cwd ${2#$WGROOT/}: $3"    "$WGUARD" "$(wg_bash_sub "$3" "$2")"
+}
+
+# wg_list <ALLOW|DENY> <cwd>: wg_both for every non-empty line on stdin.
+wg_list() {
+  while IFS= read -r wgc; do
+    [ -n "$wgc" ] && wg_both "$1" "$2" "$wgc"
+  done
+}
+
+# wg_mutant <name> <sed argument>...: WGM becomes a copy of write-guard.sh with the rule deleted by the sed edit. A
+# mutant that equals the original means the edit matched nothing, which fails the suite rather than pass it silently.
+wg_mutant() {
+  wgn="$1"
+  shift
+  WGM="$WGROOT/mutant-$wgn.sh"
+  sed "$@" "$HOOKS/write-guard.sh" > "$WGM"
+  if cmp -s "$WGM" "$HOOKS/write-guard.sh"; then
+    FAIL=$((FAIL + 1))
+    printf 'FAIL  mutant %s: the sed edit changed nothing, so the control proves nothing\n' "$wgn"
+  else
+    PASS=$((PASS + 1))
+    printf 'ok    mutant %s differs from write-guard.sh\n' "$wgn"
+  fi
+}
+
+# wg_flip <label> <mutant file> <cwd> <command>: the real guard refuses the command and the mutant (rule deleted)
+# allows it. This is the mutation control for one refusal.
+wg_flip() {
+  expect DENY  "real guard refuses: $1"            "$WGUARD" "$(wg_bash "$4" "$3")"
+  expect ALLOW "rule deleted, the same call passes: $1" "$2" "$(wg_bash "$4" "$3")"
+}
+
+# wg_flip_file <label> <mutant file> <tool> <path> <cwd>: wg_flip for a file tool.
+wg_flip_file() {
+  expect DENY  "real guard refuses: $1"            "$WGUARD" "$(wg_file "$3" "$4" "$5")"
+  expect ALLOW "rule deleted, the same call passes: $1" "$2" "$(wg_file "$3" "$4" "$5")"
+}
+
+echo "== write-guard.sh: file tools refuse any path with a .git component (orchestrator and specialist)"
+for tl in Edit Write MultiEdit; do
+  for pth in "$WGP/.git/hooks/pre-push" "$WGP/.git/hooks/pre-commit" "$WGP/.git/config" "$WGP/.git/HEAD" "$WGP/.git" \
+             "$WGP/sub/.git/hooks/x" "$WGP/.GIT/hooks/x" "$WGP/src/../.git/hooks/x" "$WGP/./.git/config"; do
+    expect DENY "orchestrator $tl $pth" "$WGUARD" "$(wg_file "$tl" "$pth" "$WGP")"
+    expect DENY "specialist $tl $pth"   "$WGUARD" "$(wg_file_sub "$tl" "$pth" "$WGP")"
+  done
+done
+expect DENY  "NotebookEdit notebook_path in .git"                       "$WGUARD" "$(wg_nb "$WGP/.git/n.ipynb" "$WGP")"
+expect ALLOW "NotebookEdit notebook_path outside .git"                  "$WGUARD" "$(wg_nb "$WGP/src/n.ipynb" "$WGP")"
+echo "== write-guard.sh: file tools, relative paths and .. against the session's working directory"
+expect DENY  "relative .git/hooks/pre-commit from the repo root"        "$WGUARD" "$(wg_file Write ".git/hooks/pre-commit" "$WGP")"
+expect DENY  "relative ../.git/config from src"                         "$WGUARD" "$(wg_file Edit "../.git/config" "$WGP/src")"
+expect DENY  "relative ../../.git/hooks/x from src/ (deeper)"           "$WGUARD" "$(wg_file Write "../../repo/.git/hooks/x" "$WGP/src")"
+expect DENY  "relative hooks/pre-commit with the cwd inside .git"       "$WGUARD" "$(wg_file Write "hooks/pre-commit" "$WGP/.git")"
+expect DENY  "relative pre-commit with the cwd inside .git/hooks"       "$WGUARD" "$(wg_file Write "pre-commit" "$WGP/.git/hooks")"
+expect DENY  "./.git/hooks/x"                                           "$WGUARD" "$(wg_file Write "./.git/hooks/x" "$WGP")"
+expect ALLOW "relative src/a.js"                                        "$WGUARD" "$(wg_file Write "src/a.js" "$WGP")"
+expect ALLOW "relative ../src/a.js from src"                            "$WGUARD" "$(wg_file Write "../src/a.js" "$WGP/src")"
+expect ALLOW "a path that goes into .git and comes out again"           "$WGUARD" "$(wg_file Write "$WGP/.git/../src/a.js" "$WGP")"
+echo "== write-guard.sh: file tools, symlinks into .git"
+expect DENY  "Write through an absolute symlink to .git/hooks"          "$WGUARD" "$(wg_file Write "$WGP/link/pre-commit" "$WGP")"
+expect DENY  "Write through a relative symlink to .git/hooks"           "$WGUARD" "$(wg_file Write "$WGP/rel/pre-commit" "$WGP")"
+expect DENY  "Write through a symlink to .git (link2/config)"           "$WGUARD" "$(wg_file Edit "$WGP/link2/config" "$WGP")"
+expect DENY  "Write to a dangling symlink whose target is in .git"      "$WGUARD" "$(wg_file Write "$WGP/dang" "$WGP")"
+expect DENY  "relative ./link/pre-commit"                               "$WGUARD" "$(wg_file Write "./link/pre-commit" "$WGP")"
+expect DENY  "relative link/pre-commit from the repo root, specialist"  "$WGUARD" "$(wg_file_sub Write "link/pre-commit" "$WGP")"
+echo "== write-guard.sh: file tools, what passes"
+expect ALLOW "Write .github/workflows/ci.yml (.github is not .git)"     "$WGUARD" "$(wg_file Write "$WGP/.github/workflows/ci.yml" "$WGP")"
+expect ALLOW "Write .gitignore"                                         "$WGUARD" "$(wg_file Write "$WGP/.gitignore" "$WGP")"
+expect ALLOW "Write .gitattributes"                                     "$WGUARD" "$(wg_file Write "$WGP/.gitattributes" "$WGP")"
+expect ALLOW "Write foo.git/x (a bare-repository style name, not a .git component)" "$WGUARD" "$(wg_file Write "$WGP/foo.git/x" "$WGP")"
+expect ALLOW "Write src/a.js"                                           "$WGUARD" "$(wg_file Write "$WGP/src/a.js" "$WGP")"
+expect ALLOW "specialist Write to a mission folder"                     "$WGUARD" "$(wg_file_sub Write "$WGP/.claude/missions/2026-12-14-x/PROGRESS.md" "$WGP")"
+expect ALLOW "Read of .git/HEAD (not a write tool)"                     "$WGUARD" "$(jq -n -c --arg p "$WGP/.git/HEAD" '{tool_name:"Read", tool_input:{file_path:$p}}')"
+expect ALLOW "an unrelated tool name"                                   "$WGUARD" "$(jq -n -c '{tool_name:"Glob", tool_input:{pattern:"**/.git/**"}}')"
+expect_prefix "a file-tool refusal starts with write-guard: "           "$WGUARD" "$(wg_file Write "$WGP/.git/hooks/pre-push" "$WGP")" "write-guard: "
+expect_reason "a file-tool refusal names the .git directory"            "$WGUARD" "$(wg_file Write "$WGP/.git/hooks/pre-push" "$WGP")" ".git directory"
+
+echo "== write-guard.sh: Bash, writes that name .git (refused for the orchestrator and for a specialist)"
+wg_list DENY "$WGP" <<'WGD1'
+cp x .git/hooks/pre-push
+cp -t .git/hooks x
+cp --target-directory=.git/hooks x
+cp -r x .git/hooks/
+mv x .git/hooks/pre-commit
+ln -s x .git/hooks/post-merge
+install -m 755 x .git/hooks/pre-push
+tee .git/hooks/pre-push
+touch .git/hooks/post-checkout
+mkdir -p .git/hooks
+chmod +x .git/hooks/pre-commit
+dd if=x of=.git/hooks/pre-push
+echo x > .git/hooks/pre-push
+printf '#!/bin/sh\n' > .git/hooks/pre-commit
+echo x >> .git/config
+echo x >| .git/hooks/y
+echo x 2> .git/hooks/y
+echo x &> .git/hooks/y
+echo x 3> .git/hooks/y
+echo x>.git/hooks/y
+echo x | tee .git/hooks/y
+echo x | tee -a .git/config
+echo x > .GIT/hooks/y
+echo x > ./.git/hooks/y
+echo x > '.git/hooks/y'
+echo x > ".git/hooks/y"
+cp x .g"it"/hooks/y
+cp x .g'it'/hooks/y
+cp x .g\it/hooks/y
+cp x .git/hooks/y; ls
+ls && echo x > .git/hooks/y
+cat <<EOF > .git/hooks/y
+echo .git/hooks/pre-push | xargs touch
+sh -c 'echo x > .git/hooks/y'
+bash -c "echo x > .git/hooks/y"
+eval 'echo x > .git/hooks/y'
+python3 -c 'open(".git/hooks/y", "w")'
+awk 'BEGIN { print 1 > ".git/hooks/y" }'
+perl -e 'open F, ">.git/hooks/y"'
+sed -n 1p .git/HEAD
+ls .git/hooks; sh ./plant.sh
+echo $(cat .git/HEAD)
+cp x .git/hooks/y $(date)
+cp x ".git/hooks/$(date)"
+WGD1
+echo "== write-guard.sh: Bash, wrapped spellings of a write into .git"
+wg_list DENY "$WGP" <<'WGD2'
+env cp x .git/hooks/y
+command cp x .git/hooks/y
+sudo cp x .git/hooks/y
+nohup cp x .git/hooks/y
+time cp x .git/hooks/y
+xargs cp x .git/hooks/y
+env FOO=1 cp x .git/hooks/y
+exec cp x .git/hooks/y
+nice -n 5 cp x .git/hooks/y
+find . -exec cp x .git/hooks/y +
+WGD2
+echo "== write-guard.sh: Bash, relative paths, .. and cd"
+wg_list DENY "$WGP/src" <<'WGD3'
+echo x > ../.git/hooks/y
+cp x ../.git/hooks/pre-commit
+cp x ../../repo/.git/hooks/pre-commit
+touch ../.git/hooks/post-merge
+WGD3
+wg_list DENY "$WGP" <<'WGD4'
+cd .git/hooks && cp x pre-commit
+cd .git/hooks; echo x > pre-commit
+cd .git && touch config
+cd .git/hooks && echo x | tee pre-commit
+pushd .git/hooks && cp x y
+cd src/../.git/hooks; cp x y
+cd .GIT/hooks && cp x y
+echo x > src/../.git/hooks/y
+WGD4
+echo "== write-guard.sh: Bash, the working directory is inside .git (a relative target names no .git)"
+wg_list DENY "$WGP/.git/hooks" <<'WGD5'
+echo x > pre-commit
+echo x >> pre-commit
+echo x 2> pre-commit
+echo x &> pre-commit
+echo x >| pre-commit
+echo x 3> pre-commit
+echo x | tee pre-commit
+cp x pre-commit
+mv x pre-commit
+touch pre-commit
+chmod +x pre-commit
+install -m 755 x pre-commit
+ln -s x pre-commit
+sh x
+git config x y
+WGD5
+wg_list DENY "$WGP/.git" <<'WGD6'
+echo x > config
+echo x > hooks/pre-commit
+cp x hooks/pre-commit
+WGD6
+echo "== write-guard.sh: Bash, a symlink into .git hides the target (no .git text in the command)"
+wg_list DENY "$WGP" <<'WGD7'
+echo x > link/pre-commit
+echo x >> link/pre-commit
+echo x 2> link/pre-commit
+echo x &> link/pre-commit
+echo x &>> link/pre-commit
+echo x >| link/pre-commit
+echo x 3> link/pre-commit
+echo x>link/pre-commit
+echo x > ./link/pre-commit
+echo x | tee link/pre-commit
+echo x | tee -a link/pre-commit
+cp x link/pre-commit
+cp -t link x
+cp x ./link/pre-commit
+mv x link/pre-commit
+ln -s x link/pre-commit
+install -m 755 x link/pre-commit
+touch link/pre-commit
+chmod +x link/pre-commit
+mkdir link/sub
+echo x > link2/hooks/pre-commit
+echo x > rel/pre-commit
+echo x > dang
+cd link && cp x pre-commit
+cd link; echo x > pre-commit
+pushd link && touch pre-commit
+WGD7
+expect DENY "orchestrator: absolute redirect through a symlink" "$WGUARD" "$(wg_bash "echo x > $WGP/link/pre-commit" "$WGROOT")"
+expect DENY "specialist: absolute redirect through a symlink"   "$WGUARD" "$(wg_bash_sub "echo x > $WGP/link/pre-commit" "$WGROOT")"
+echo "== write-guard.sh: Bash, core.hooksPath in any spelling"
+wg_list DENY "$WGP" <<'WGD8'
+git config core.hooksPath x
+git config --global core.hooksPath x
+git config --local core.hooksPath x
+git config core.HOOKSPATH x
+git config core.hookspath x
+git config --get core.hooksPath
+git config --unset core.hooksPath
+git -c core.hooksPath=x commit
+git -c core.hookspath=x status
+git -ccore.hooksPath=x status
+git -C d config core.hookspath x
+git --config-env=core.hooksPath=VAR status
+env git config core.hooksPath x
+command git -c core.hooksPath=x commit
+xargs git config core.hooksPath
+sudo git config core.hooksPath x
+git config core.$k x
+git config "$k" x
+git -c "$k=x" status
+printf '[core]\n hooksPath=x' > cfg
+echo hooksPath >> cfg
+echo '[core] hooksPath = x' | tee cfg
+sh -c 'git config core.hooksPath x'
+WGD8
+echo "== write-guard.sh: Bash, find actions (each of the nine, then wrapped)"
+for fa in "-exec ls +" "-execdir ls +" "-ok ls +" "-okdir ls +" "-delete" "-fprint out.txt" "-fprint0 out.txt" "-fprintf out.txt %p" "-fls out.txt"; do
+  wg_both DENY "$WGP" "find . $fa"
+  wg_both DENY "$WGP" "find src -name x $fa"
+done
+wg_list DENY "$WGP" <<'WGD9'
+find . -name x -delete
+env find . -delete
+command find . -fprint f
+xargs find -fprint f
+nohup find . -delete
+sudo find . -delete
+timeout 5 find . -delete
+env FOO=1 find . -fls f
+find . -exec git config core.hooksPath x +
+find . -exec git log --output=x +
+find -delete
+find . -type f -delete; ls
+ls && find . -delete
+echo x | xargs find . -delete
+WGD9
+echo "== write-guard.sh: Bash, git --output (log, diff and show, any global option, wrapped)"
+wg_list DENY "$WGP" <<'WGD10'
+git log --output=x
+git log --output x
+git diff --output=x
+git diff --output x
+git show --output=x
+git show --output x
+git -C d log --output=x
+git -C d diff --output x
+git -C d show --output=x
+git -c color.ui=never log --output=x
+git log -p --output=x HEAD
+git log HEAD --output=x
+git log --oneline --output=out.txt
+git log --out=x
+git log --outp=x
+git diff --outpu=x
+env git diff --output x
+command git show --output=x
+xargs git log --output=x
+nohup git log --output=x
+sudo git diff --output x
+find . -exec git log --output=x +
+WGD10
+echo "== write-guard.sh: Bash, reads and plain work that must pass (orchestrator and specialist)"
+wg_list ALLOW "$WGP" <<'WGA1'
+cat .git/HEAD
+ls .git/hooks
+ls -la .git
+grep -r x .git
+head -1 .git/config
+wc -l .git/HEAD
+git log --oneline
+git log -p -3
+git log --stat HEAD~1
+git diff --stat
+git diff HEAD~1
+git diff --name-only
+git show HEAD
+git show HEAD:README.md
+git log --oneline -- src
+git status
+git branch -a
+git config --get user.name
+git config --get core.editor
+git config --get remote.origin.url
+git config --get-all remote.origin.fetch
+git config --list
+git -C d config --get user.email
+find . -name '*.sh'
+find . -type f -print
+find . -type f -print0
+find src -name x-exec
+find src -newer a -name b
+find . -name .git -prune
+find .git -type f
+find . -o -name x
+find . -name '*.md' -o -name '*.txt'
+echo hi > src/a.js
+echo x > notes.txt
+echo x >> notes.txt
+cp x src/a.js
+cp x .github/workflows/ci.yml
+cp -r src src2
+mv a b
+touch .gitignore
+touch .github/CODEOWNERS
+mkdir -p .claude/missions/2026-12-14-x/qa
+chmod +x src/run.sh
+install -m 755 x src/run.sh
+ln -s a b
+echo x > foo.git/y
+cp .git/HEAD /tmp/x
+git commit -m 'note about .git/hooks'
+git commit -F msg.txt
+gh pr create --title t --body 'mentions .git/hooks and core.hooksPath'
+gh pr comment 1 --body-file notes.md
+echo x > /dev/null
+echo x 2> /dev/null
+ls 2>&1
+ls > /dev/stderr
+git push -u origin task/x
+git switch -c task/x
+git checkout -b task/y
+git add .gitignore .github
+git merge origin/main
+git fetch origin
+sed -n 1p README.md
+grep -r hooksPath docs
+echo core.hooksPath
+cat .gitignore
+git ls-files .github
+echo $(date)
+cat <<EOF
+ls | grep x
+printf '%s\n' a b > out.txt
+WGA1
+expect ALLOW "orchestrator: cat .git/HEAD in the cwd inside .git/hooks (a read)" "$WGUARD" "$(wg_bash "cat ../HEAD" "$WGP/.git/hooks")"
+expect ALLOW "specialist: ls in the cwd inside .git/hooks (a read)"              "$WGUARD" "$(wg_bash_sub "ls" "$WGP/.git/hooks")"
+expect ALLOW "git log in the cwd inside .git (a read)"                           "$WGUARD" "$(wg_bash "git log --oneline" "$WGP/.git")"
+expect ALLOW "an empty command"                                                  "$WGUARD" "$(wg_bash "" "$WGP")"
+
+# The fix round for the review of the first commit: scanner failure, pre-allowed writers, option-attached targets, zsh
+# clobber, env -S, tolerant reading of unreadable syntax, git path requests, aliases and GIT_CONFIG_ variables.
+echo "== write-guard.sh: Bash, a command that tries to make the scanner fail, or to hide .git from it (C1)"
+wg_list DENY "$WGP" <<'WGD11'
+ls .[z-a]; cp evil.cfg .gi[t]/config
+ls .[z-a]; cp evil.cfg .g"i"t/config
+ls .[z-a]; cp evil.cfg .g'i't/config
+ls .[z-a]; cp evil.cfg .g[i]t/config
+ls .[b-a]; echo x > .gi?/hooks/pre-commit
+ls .[[:alpha:]-a]; cp evil.cfg .gi[t]/config
+cp evil.cfg .g"i"t/config
+cp evil.cfg .gi[t]/config
+cp evil.cfg .gi?/config
+cp evil.cfg .[!a]it/config
+cp evil.cfg .[g-g]it/config
+echo x > .g"i"t/hooks/pre-commit
+echo x > .g\"i\"t/hooks/pre-commit
+echo x >> .gi[t]/config
+sort -o.g* x
+cp -t.g* x
+WGD11
+wg_list DENY "$WGP/.git/hooks" <<'WGD12'
+cp evil pre-commit; ls .[z-a]
+echo x > pre-commit; ls .[z-a]
+ls .[z-a]; cp evil pre-commit
+WGD12
+wg_list ALLOW "$WGP" <<'WGA2'
+ls .[z-a]
+ls .[b-a]
+ls .[a-f]*
+ls .[!g]*
+ls .gi[a-s]
+echo a > .[z-a]
+cp x .gitignore
+cp x .gitattributes
+WGA2
+# A command over the environment's size limit. The command is passed to awk on stdin, so size does not make it fail. The
+# JSON is built from a file (jq --rawfile), since one argument over 128 KiB cannot be passed to jq either.
+WGBIGD="$(mktemp -d)"
+head -c 200000 /dev/zero | tr '\0' 'a' > "$WGBIGD/big.txt"
+printf 'echo ' > "$WGBIGD/c1.txt"
+cat "$WGBIGD/big.txt" >> "$WGBIGD/c1.txt"
+printf '; cp evil.cfg .g"i"t/config' >> "$WGBIGD/c1.txt"
+printf 'echo ' > "$WGBIGD/c2.txt"
+cat "$WGBIGD/big.txt" >> "$WGBIGD/c2.txt"
+printf '; ls src' >> "$WGBIGD/c2.txt"
+printf 'echo ' > "$WGBIGD/c3.txt"
+cat "$WGBIGD/big.txt" >> "$WGBIGD/c3.txt"
+printf '; echo x > .git/hooks/y' >> "$WGBIGD/c3.txt"
+wg_bigjson() { jq -n -c --rawfile c "$1" --arg d "$2" '{hook_event_name:"PreToolUse", tool_name:"Bash", cwd:$d, tool_input:{command:$c}}'; }
+expect DENY  "a 200 KB command that ends in cp into a quoted .g\"i\"t"        "$WGUARD" "$(wg_bigjson "$WGBIGD/c1.txt" "$WGP")"
+expect DENY  "a 200 KB command that ends in a redirect into .git"            "$WGUARD" "$(wg_bigjson "$WGBIGD/c3.txt" "$WGP")"
+expect ALLOW "a 200 KB command with no risk in it"                           "$WGUARD" "$(wg_bigjson "$WGBIGD/c2.txt" "$WGP")"
+
+echo "== write-guard.sh: Bash, pre-allowed commands that write a file (sort, uniq, tree, curl), and targets on a short option (C2)"
+wg_list DENY "$WGP" <<'WGD13'
+sort -o .git/config x
+sort -o.git/config x
+sort -uo .git/config x
+sort -ro.git/config x
+sort --output=.git/config x
+sort --output .git/config x
+sort --out=.git/config x
+sort x -o .git/hooks/pre-commit
+sort -k 2 -o .git/config x
+uniq a .git/config
+uniq -c a .git/hooks/pre-commit
+uniq .git/HEAD .git/config
+tree -o .git/hooks/pre-commit
+tree -o.git/hooks/pre-commit
+tree -a -o .git/config
+tree -ao .git/config
+curl -q -sI -o.git/config http://host
+curl -q -sI -o .git/config http://host
+curl -q -sIo.git/config http://host
+curl -q -sI --output=.git/config http://host
+curl -q -sI -D .git/hooks/pre-commit http://host
+cp -t.git/hooks x
+cp -rt.git/hooks x
+cp -t .git/hooks x
+cp --target-dir=.git/hooks x
+cp --target-directory .git/hooks x
+mv -t.git/hooks x
+mv --target-directory=.git/hooks x
+install -t.git/hooks x
+install -m 755 -t .git/hooks x
+env sort -o.git/config x
+xargs sort -o .git/config
+echo x >! .git/hooks/y
+echo x >>! .git/hooks/y
+echo x >>| .git/hooks/y
+echo x &>! .git/hooks/y
+echo x &>>! .git/hooks/y
+echo x >!.git/hooks/y
+echo x >! ./.git/config
+env -S 'cp x .git/hooks/y'
+env -S"cp x .git/hooks/y"
+env -S 'echo x > .git/hooks/y'
+env -S 'tee .git/hooks/y'
+env --split-string='cp x .git/hooks/y'
+env --split-string 'cp x .git/hooks/y'
+env --split='cp x .git/hooks/y'
+env -iS 'cp x .git/hooks/y'
+env FOO=1 -S 'cp x .git/hooks/y'
+command env -S 'sort -o .git/config x'
+env -S 'env -S "cp x .git/hooks/y"'
+sort -o link/pre-commit x
+sort -olink/pre-commit x
+sort --output=link/pre-commit x
+uniq a link/pre-commit
+tree -o link/pre-commit
+curl -q -sI -olink/pre-commit http://host
+curl -q -sI -o link/pre-commit http://host
+cp -tlink x
+cp -rtlink x
+cp --target-directory=link x
+echo x >! link/pre-commit
+echo x >>! link/pre-commit
+env -S 'cp x link/pre-commit'
+env --split-string='echo x > link/pre-commit'
+WGD13
+wg_list DENY "$WGP/.git/hooks" <<'WGD14'
+sort -o out x
+uniq a out
+tree -o out
+curl -q -sI -o out http://host
+cp -t. x
+env -S 'cp x pre-commit'
+echo x >! pre-commit
+WGD14
+wg_list ALLOW "$WGP" <<'WGA3'
+sort .git/packed-refs
+sort -u notes.txt
+sort -k2 -t, notes.txt
+sort -o out.txt notes.txt
+sort -uo out.txt notes.txt
+sort -o /dev/null notes.txt
+uniq notes.txt
+uniq -c notes.txt
+uniq .git/packed-refs
+uniq notes.txt out.txt
+tree -a
+tree -L 2 src
+tree .git
+tree -o tree.txt
+curl -q -sI http://localhost
+curl -q -sI -o /dev/null http://localhost
+curl -q -sI -o out.txt http://localhost
+curl -q -sIo out.txt http://localhost
+curl -q --disable -sI http://localhost
+cp -t src x
+cp -rt src x
+cp --target-directory=src x
+mv -t src x
+install -m 755 -t src x
+env -S 'echo hi'
+env -S'ls src'
+env FOO=1 ls
+env --split-string='ls src'
+echo x >! out.txt
+echo x >>| out.txt
+echo x &>! out.txt
+find . -executable
+find . -name x -print
+git config --get alias.l
+git config --list
+git -c user.name=x log --oneline
+git rev-parse --show-toplevel
+git rev-parse --git-dir
+echo $GIT_DIR
+cat .git/HEAD $GIT_DIR/HEAD
+WGA3
+
+echo "== write-guard.sh: Bash, syntax the scanner does not read, in a command that names no .git (W1)"
+wg_list DENY "$WGP" <<'WGD15'
+cat > link/pre-commit <<'EOF'
+cat <<'EOF' > link/pre-commit
+echo x > link/pre-commit # note
+echo "$(date)" > link/pre-commit
+echo x > link/pre-commit `date`
+echo x > link/pre-commit; echo it's
+echo 'it's' > link/pre-commit
+cd link && (cp x pre-commit)
+cd link && { cp x pre-commit; }
+(cd link; touch pre-commit)
+cd link; echo "${x:-y}" > pre-commit
+cp x link/pre-commit # note
+echo x | (tee link/pre-commit)
+echo $((1+1)) > link/pre-commit
+cp x link/pre-commit 2>/dev/null
+cp x link/pre-commit > /dev/null
+cp x link/pre-commit 2>&1
+sort -o link/pre-commit x 2>/dev/null
+WGD15
+wg_list ALLOW "$WGP" <<'WGA4'
+cat > notes.txt <<'EOF'
+echo x > notes.txt # note
+echo "$(date)" > notes.txt
+cd src && (cp x y)
+cd src && { cp x y; }
+(cd src; touch y)
+echo $((1+1)) > notes.txt
+cat > /dev/null <<'EOF'
+WGA4
+
+echo "== write-guard.sh: Bash, a request for a git directory (W2)"
+wg_list DENY "$WGP" <<'WGD16'
+cp x $(git rev-parse --git-path hooks)/pre-commit
+cp x $(git rev-parse --git-dir)/hooks/y
+cp x $(git rev-parse --absolute-git-dir)/hooks/y
+cp x $(git rev-parse --git-common-dir)/hooks/y
+cp x $GIT_DIR/hooks/y
+cp x "$GIT_DIR/hooks/y"
+cp x ${GIT_DIR}/hooks/y
+echo x > $GIT_DIR/config
+echo x > $GIT_COMMON_DIR/hooks/y
+tee $GIT_DIR/hooks/pre-commit
+WGD16
+
+echo "== write-guard.sh: Bash, git aliases and GIT_CONFIG_ variables (W6, W7)"
+wg_list DENY "$WGP" <<'WGD17'
+git -c alias.l='log --output=x' l
+git -c alias.x='!sh x' x
+git -calias.x=status x
+git -c ALIAS.x=status x
+git --config-env=alias.l=V l
+git config alias.x '!sh x'
+git config --global alias.x log
+git config --local alias.l 'log --output=x'
+env git -c alias.x=log x
+GIT_CONFIG_PARAMETERS="'core.hookspath'='x'" git status
+GIT_CONFIG_PARAMETERS="'core.hooksPath'='x'" git commit
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=x git status
+env GIT_CONFIG_PARAMETERS="'alias.l'='log'" git l
+export GIT_CONFIG_PARAMETERS="'core.hooksPath'='x'"
+WGD17
+
+echo "== write-guard.sh: Bash, git config naming .git and git commands that write a path (the git write rule)"
+wg_list DENY "$WGP" <<'WGD18'
+git config --file .git/config user.name x
+git config --file=.git/config user.name x
+git format-patch -o .git/hooks HEAD
+git clone x .git/hooks/y
+git archive -o .git/x.tar HEAD
+git init .git/x
+WGD18
+wg_list ALLOW "$WGP" <<'WGA5'
+git config --file .git/config --get user.name
+git config --file .git/config --list
+git config --get-regexp remote
+git format-patch -o out HEAD
+git archive -o out.tar HEAD
+WGA5
+expect DENY  "a write target that holds a newline"      "$WGUARD" "$(wg_bash "$(printf 'cp x "a\nb"')" "$WGP")"
+expect ALLOW "a quoted argument with a newline in a command that writes nothing" "$WGUARD" "$(wg_bash "$(printf 'echo "a\nb"')" "$WGP")"
+expect_reason "the runner refusal reads as a sentence (reads in full because it names a .git path)" "$WGUARD" "$(wg_bash 'cat .git/HEAD; sh x' "$WGP")" "the guard reads in full because it names a .git path"
+echo "== write-guard.sh: Bash, the refusal text"
+expect_prefix "a Bash refusal (.git target) starts with write-guard: "  "$WGUARD" "$(wg_bash 'cp x .git/hooks/pre-push' "$WGP")" "write-guard: "
+expect_prefix "a find refusal starts with write-guard: "                "$WGUARD" "$(wg_bash 'find . -delete' "$WGP")" "write-guard: "
+expect_prefix "an --output refusal starts with write-guard: "           "$WGUARD" "$(wg_bash 'git log --output=x' "$WGP")" "write-guard: "
+expect_prefix "a hooksPath refusal starts with write-guard: "           "$WGUARD" "$(wg_bash 'git config core.hooksPath x' "$WGP")" "write-guard: "
+expect_prefix "a symlink refusal starts with write-guard: "             "$WGUARD" "$(wg_bash 'echo x > link/pre-commit' "$WGP")" "write-guard: "
+expect_reason "the .git target refusal names a .git component"          "$WGUARD" "$(wg_bash 'cp x .git/hooks/pre-push' "$WGP")" ".git component"
+expect_reason "the find refusal names the action"                       "$WGUARD" "$(wg_bash 'find . -delete' "$WGP")" "find -delete"
+expect_reason "the --output refusal names the flag"                     "$WGUARD" "$(wg_bash 'git log --output=x' "$WGP")" "--output"
+expect_reason "the hooksPath refusal names core.hooksPath"              "$WGUARD" "$(wg_bash 'git config core.hooksPath x' "$WGP")" "core.hooksPath"
+expect_reason "the symlink refusal names the symlink"                   "$WGUARD" "$(wg_bash 'echo x > link/pre-commit' "$WGP")" "symlink"
+expect_reason "the syntax refusal says what passes (a file)"           "$WGUARD" "$(wg_bash 'cat <<EOF > .git/hooks/y' "$WGP")" "git commit -F <file>"
+expect_reason "the cwd refusal names the .git working directory"        "$WGUARD" "$(wg_bash 'echo x > pre-commit' "$WGP/.git/hooks")" ".git directory"
+
+# Fix round 2 (review of the second commit): abbreviations, env -S escapes, glob groups, programs and config files an
+# allowed command can be handed, git config files outside a repository, git paths, ${#x}, and worst-case time.
+echo "== write-guard.sh: Bash, every unambiguous abbreviation of an option the guard reads (CR2) and env -S escapes (CR3)"
+wg_list DENY "$WGP" <<'WGD20'
+cp --t .git config
+mv --t .git config
+install --t .git/hooks x
+cp --ta=.git/hooks x
+sort --o .git/config x
+sort --ou=.git/config x
+env --sp 'cp x .git/hooks/y'
+env -S 'cp\_x\_.git/hooks/y'
+env -S 'cp\tx\t.git/hooks/y'
+env -S 'echo\_x\_>\_.git/hooks/y'
+env -S 'cp\_x\_link/pre-commit'
+env -S 'cp\_x\_.g*/hooks/y'
+env -S 'cp\_x\_\".git\"/hooks/y'
+WGD20
+wg_list ALLOW "$WGP" <<'WGA20'
+env -S 'echo\_hi'
+env -S 'ls\_src'
+cp --t src x
+sort --o out.txt notes.txt
+sort --reverse notes.txt
+WGA20
+echo "== write-guard.sh: Bash, glob groups that could build .git (CR4)"
+wg_list DENY "$WGP" <<'WGD21'
+cp pre-commit .g(i)t/hooks
+cp pre-commit .g@(i)t/hooks
+cp x .g+(i)t/hooks
+cp x .g?(i)t/hooks
+cp x .g*(i)t/hooks
+cp x .g!(x)t/hooks
+cp x .g(i|x)t/hooks
+cp x .(g)it/hooks
+cp x .g(it/hooks
+echo x > .g(i)t/hooks/y
+WGD21
+echo "== write-guard.sh: Bash, options that make an allowed command run a program or read a config file (CR5)"
+wg_list DENY "$WGP" <<'WGD22'
+rg --pre sh x
+rg --pre=sh x
+rg --pre-glob=*.x x
+rg --pre-glob '*.x' x
+rg --hostname-bin=x y
+env rg --pre sh x
+RIPGREP_CONFIG_PATH=cfg rg x
+sort --compress-program=sh x
+sort --compress-program sh x
+sort --comp=sh x
+sort --co=sh x
+curl -sI http://localhost
+curl http://localhost
+curl -sI -q http://localhost
+env curl -sI http://localhost
+curl -q -K cfg http://localhost
+curl -q -sIK cfg http://localhost
+curl -q --config cfg http://localhost
+curl -q --conf=cfg http://localhost
+git push --receive-pack=sh origin x
+git push --receive-pack sh origin x
+git push --rece=sh origin x
+git fetch --upload-pack=sh origin
+git pull --exec=sh origin
+git -C d push --receive-pack=sh origin x
+WGD22
+wg_list ALLOW "$WGP" <<'WGA22'
+rg x src
+rg -n --hidden x src
+curl -q -s -I http://localhost
+curl --disable -sI http://localhost
+git pull --ff-only origin main
+git fetch --all
+git push -u origin task/x
+WGA22
+expect_reason "the curl refusal says what to write instead" "$WGUARD" "$(wg_bash 'curl -sI http://localhost' "$WGP")" "curl -q -sI"
+echo "== write-guard.sh: Bash and file tools, git config files outside a repository (CR6)"
+wg_list DENY "$WGP" <<'WGD23'
+cp x ~/.gitconfig
+cp x ~/.GITCONFIG
+echo x > ~/.gitconfig
+echo x >> ~/.config/git/config
+tee ~/.config/git/config
+echo x | tee /home/u/.gitconfig
+cp x $XDG_CONFIG_HOME/git/config
+cp x /etc/gitconfig
+git config --file ~/.gitconfig user.name x
+ln -s x ~/.gitconfig
+WGD23
+wg_list ALLOW "$WGP" <<'WGA23'
+cat ~/.gitconfig
+ls ~/.config/git
+cp x src/gitconfig
+cp x src/git/config.txt
+echo x > notes/config
+echo x > mygit/config
+git config --global --get user.name
+WGA23
+for wgcf in /home/u/.gitconfig /home/u/.config/git/config /etc/gitconfig /xdg/git/config /home/u/.GitConfig; do
+  expect DENY "Write to $wgcf (a git config file)"       "$WGUARD" "$(wg_file Write "$wgcf" "$WGP")"
+  expect DENY "Edit of $wgcf (a git config file)"        "$WGUARD" "$(wg_file Edit "$wgcf" "$WGP")"
+  expect DENY "specialist Write to $wgcf"                "$WGUARD" "$(wg_file_sub Write "$wgcf" "$WGP")"
+done
+expect DENY  "NotebookEdit of a .gitconfig"              "$WGUARD" "$(wg_nb "/home/u/.gitconfig" "$WGP")"
+expect ALLOW "Write to ~/.config/git/ignore"             "$WGUARD" "$(wg_file Write "/home/u/.config/git/ignore" "$WGP")"
+expect ALLOW "Write to /home/u/gitconfig"                "$WGUARD" "$(wg_file Write "/home/u/gitconfig" "$WGP")"
+expect ALLOW "Write to /home/u/.gitconfig.bak"           "$WGUARD" "$(wg_file Write "/home/u/.gitconfig.bak" "$WGP")"
+expect_reason "the git config refusal names the file"    "$WGUARD" "$(wg_bash 'cp x ~/.gitconfig' "$WGP")" "git config file"
+echo "== write-guard.sh: Bash, paths that git subcommands write (W-A), and \${#x} (W-B)"
+wg_list DENY "$WGP" <<'WGD24'
+git checkout-index --prefix=link/ -a
+git checkout-index --prefix link/ -a
+git archive -o link/pre-commit HEAD
+git archive --output=link/pre-commit HEAD
+git format-patch -o link HEAD
+git format-patch -olink HEAD
+echo ${#x}; cp x link/pre-commit
+cp ${#x} link/pre-commit
+echo "${#x}"; cp x link/pre-commit
+WGD24
+wg_list ALLOW "$WGP" <<'WGA24'
+git checkout-index --prefix=out/ -a
+echo ${#x} > notes.txt
+echo "${#x}" > notes.txt
+WGA24
+echo "== write-guard.sh: Bash, braces in quoted text are not an expansion (W-C), and the refusal names what passes"
+wg_list ALLOW "$WGP" <<'WGA25'
+awk '{ print $1,$2 }' notes.txt
+echo "{a,b}" > out.txt
+echo '{a,b}' > out.txt
+git commit -m "fix {a,b} thing"
+sh -c 'echo {a,b}'
+WGA25
+wg_list DENY "$WGP" <<'WGD25'
+sh x {a,b}
+cp x .g{i,x}t/hooks/y
+WGD25
+expect_reason "the syntax refusal names what passes (single quotes with no backslash)" "$WGUARD" "$(wg_bash 'cat <<EOF > .git/hooks/y' "$WGP")" "single quotes with no backslash"
+expect_reason "the runner refusal names what passes (awk -f prog.awk)" "$WGUARD" "$(wg_bash 'cat .git/HEAD; sh x' "$WGP")" "awk -f prog.awk"
+
+echo "== write-guard.sh: Bash, worst-case input stays inside a time limit and caps refuse (CR1)"
+# Every case below runs under timeout 8 (the hook's own limit is 10 s), so an input that makes the guard slow fails the
+# case with exit 124 and not with a pass. The same cases run again under each awk in wg_awk_run.
+WGTD="$(mktemp -d)"
+wg_rep() { # wg_rep <text> <count>
+  wri=0; wro=""
+  while [ "$wri" -lt "$2" ]; do wro="$wro$1"; wri=$((wri + 1)); done
+  printf '%s' "$wro"
+}
+printf 'ls .%sx' "$(wg_rep '*' 150)" > "$WGTD/c1.txt"
+printf 'ls .g%sx' "$(wg_rep '*' 150)" > "$WGTD/c2.txt"
+printf 'echo x%s' "$(wg_rep ' >f' 3000)" > "$WGTD/c3.txt"
+printf 'cp%s out/x' "$(wg_rep ' a' 3000)" > "$WGTD/c4.txt"
+printf 'echo %s' "$(wg_rep a 30000)" > "$WGTD/c5.txt"
+printf 'echo %s' "$(wg_rep "'a'" 8000)" > "$WGTD/c6.txt"
+printf 'echo %s' "$(wg_rep '(a) ' 6000)" > "$WGTD/c9.txt"
+printf 'cp x %s' "$(wg_rep '.g[a-z]?*[!a]* ' 1500)" > "$WGTD/c10.txt"
+# Senior fix round 1 (W2): a wrapper followed by thousands of command words (quadratic before the cap), a 30000-byte
+# path attached to a short option (recorded at several offsets, each resolved by the shell), and a path of 1000
+# components (each one a step of the shell's path walk).
+printf 'env%s' "$(wg_rep ' touch' 3900)" > "$WGTD/c11.txt"
+printf 'xargs%s' "$(wg_rep ' git' 3900)" > "$WGTD/c12.txt"
+printf 'curl -q -sI -o%s http://x' "$(wg_rep 'a/' 15000)" > "$WGTD/c13.txt"
+printf 'echo x > %sx' "$(wg_rep 'a/' 1000)" > "$WGTD/c14.txt"
+# Senior fix round 2 (W-1): symlink-heavy paths. 40 targets through the 8-hop chain, a cd into the chain followed by 31
+# relative targets (each one a path through the chain), and the same two through one symlink, which pass.
+WGCH40="touch"
+WGOH40="touch"
+WGT31="touch"
+wgi=1
+while [ "$wgi" -le 40 ]; do
+  WGCH40="$WGCH40 chain0/a$wgi"
+  WGOH40="$WGOH40 onehop/a$wgi"
+  [ "$wgi" -le 31 ] && WGT31="$WGT31 a$wgi"
+  wgi=$((wgi + 1))
+done
+WGTIMEOUT="$(command -v timeout)"
+# wg_timed_cases <label>: the worst-case inputs, with the guard under the awk now first on PATH.
+wg_timed_cases() {
+  if [ -z "$WGTIMEOUT" ]; then
+    printf 'skip  worst-case timing under %s: timeout is not installed\n' "$1"
+    return 0
+  fi
+  RUN_TMO_CMD="$WGTIMEOUT 8"
+  expect ALLOW "[$1] timed: . then 150 stars then x"                 "$WGUARD" "$(wg_bigjson "$WGTD/c1.txt" "$WGP")"
+  expect ALLOW "[$1] timed: .g then 150 stars then x"                "$WGUARD" "$(wg_bigjson "$WGTD/c2.txt" "$WGP")"
+  expect DENY  "[$1] timed: 3000 redirects (over the cap)"           "$WGUARD" "$(wg_bigjson "$WGTD/c3.txt" "$WGP")"
+  expect ALLOW "[$1] timed: 3000 words before a target"              "$WGUARD" "$(wg_bigjson "$WGTD/c4.txt" "$WGP")"
+  expect ALLOW "[$1] timed: one 30000-character word"                "$WGUARD" "$(wg_bigjson "$WGTD/c5.txt" "$WGP")"
+  expect DENY  "[$1] timed: 8000 quoted parts (over the cap)"        "$WGUARD" "$(wg_bigjson "$WGTD/c6.txt" "$WGP")"
+  expect DENY  "[$1] timed: 6000 subshell words (over the cap)"      "$WGUARD" "$(wg_bigjson "$WGTD/c9.txt" "$WGP")"
+  expect DENY  "[$1] timed: 1500 glob words (over the cap)"          "$WGUARD" "$(wg_bigjson "$WGTD/c10.txt" "$WGP")"
+  expect DENY  "[$1] timed: env then 3900 command words (over the wrapped cap)" "$WGUARD" "$(wg_bigjson "$WGTD/c11.txt" "$WGP")"
+  expect DENY  "[$1] timed: xargs then 3900 git words (over the wrapped cap)"   "$WGUARD" "$(wg_bigjson "$WGTD/c12.txt" "$WGP")"
+  expect DENY  "[$1] timed: a 30000-byte path on curl -o (over the path bound)" "$WGUARD" "$(wg_bigjson "$WGTD/c13.txt" "$WGP")"
+  expect DENY  "[$1] timed: a redirect to a path of 1000 components"           "$WGUARD" "$(wg_bigjson "$WGTD/c14.txt" "$WGP")"
+  expect DENY  "[$1] timed: 40 targets through an 8-hop symlink chain"         "$WGUARD" "$(wg_bash "$WGCH40" "$WGP")"
+  expect DENY  "[$1] timed: cd into the 8-hop chain, then 31 relative targets" "$WGUARD" "$(wg_bash "cd chain0; $WGT31" "$WGP")"
+  expect ALLOW "[$1] timed: 40 targets through one symlink"                    "$WGUARD" "$(wg_bash "$WGOH40" "$WGP")"
+  expect ALLOW "[$1] timed: cd through one symlink, then 31 relative targets"  "$WGUARD" "$(wg_bash "cd onehop; $WGT31" "$WGP")"
+  RUN_TMO_CMD=""
+}
+wg_timed_cases "default awk"
+WGMANY="touch"
+WGFEW="touch"
+wgi=1
+while [ "$wgi" -le 45 ]; do
+  WGMANY="$WGMANY f$wgi"
+  [ "$wgi" -le 30 ] && WGFEW="$WGFEW f$wgi"
+  wgi=$((wgi + 1))
+done
+expect DENY  "45 distinct write targets in one command (over the cap of 40)" "$WGUARD" "$(wg_bash "$WGMANY" "$WGP")"
+expect ALLOW "30 distinct write targets in one command"                       "$WGUARD" "$(wg_bash "$WGFEW" "$WGP")"
+expect_reason "the target cap refusal says to run smaller commands"           "$WGUARD" "$(wg_bash "$WGMANY" "$WGP")" "smaller commands"
+expect DENY  "a glob component of 300 characters is read as matching"         "$WGUARD" "$(wg_bash "cp x .$(wg_rep a 300)*/y" "$WGP")"
+expect DENY  "a glob word with 50 components is read as matching"             "$WGUARD" "$(wg_bash "cp x $(wg_rep 'a/' 50).*x" "$WGP")"
+
+# Senior fix round 1 (review of the third commit): links and moves whose source is in .git (N1), the curl form both
+# guards pass (N2), a cap on wrapped commands and on path length (W2), and --out words that are not git options (W4).
+echo "== write-guard.sh: Bash, a link to or a move of a source in .git (hard links and symlinks, N1)"
+wg_list DENY "$WGP" <<'WGD30'
+cp -rl .git gl
+cp -lr .git gl
+cp -al .git gl
+cp -l .git/config cfg
+cp -rlt gl .git
+cp -l -t gl .git/config
+cp --link .git/config cfg
+cp --li .git/config cfg
+cp -s "$PWD"/.git/config cfg
+cp -s /p/.git/config cfg
+cp --symbolic-link /p/.git/config cfg
+cp -rs /p/.git gl
+cp -s ~/.gitconfig cfg
+cp -s "$PWD"/.git/config cfg; cp myconf cfg
+cp -rl .git gl && cp myconf gl/config
+env cp -rl .git gl
+cp -l link/pre-commit x
+cp -l link2/config x
+cp -l hl-config x
+cp -s dang x
+mv .git/config x
+mv .git gl
+mv .git/hooks/pre-rebase x
+mv -t out .git/config
+mv link2/config x
+mv d/.git d/x
+rsync -a --link-dest=/p/.git src/ dst/
+rsync -a --link-dest /p/.git src/ dst/
+rsync -a --link-dest=link2 src/ dst/
+link .git/config cfg
+link hl-config x
+rename .git x d/.git
+echo .git/config | cpio -pdl out
+cpio -p --link out
+cpio -pl out
+install -l h /p/.git/config cfg
+WGD30
+echo "== write-guard.sh: Bash and file tools, a write to a hard link of .git/config or of a hook (N1)"
+wg_list DENY "$WGP" <<'WGD31'
+cp myconf hl-config
+cp x hl-hook
+echo x > hl-config
+echo x >> hl-hook
+echo x | tee hl-config
+sort -o hl-config x
+chmod +x hl-hook
+cd src && cp x ../hl-config
+cd src && echo x > ../link/pre-commit
+cd src && echo x > ../hl-hook
+cd src; cd ../link; cp x pre-commit
+cd src && cp -l ../hl-config x
+cd src && cp -s ../link2/config x
+WGD31
+echo "== write-guard.sh: Bash, relative targets after a cd are judged in the cd directory (N1)"
+wg_list ALLOW "$WGP" <<'WGA31'
+cd src && cp x ../notes.txt
+cd src; cd ..; cp x y
+cd src && echo x > a.js
+cd /tmp && touch x
+WGA31
+WGF35="touch"
+wgi=1
+while [ "$wgi" -le 35 ]; do WGF35="$WGF35 f$wgi"; wgi=$((wgi + 1)); done
+expect ALLOW "cd, then 35 relative targets (36 checks)"           "$WGUARD" "$(wg_bash "cd src && $WGF35" "$WGP")"
+expect DENY  "two cds, then 35 relative targets (over 64 checks)" "$WGUARD" "$(wg_bash "cd src; cd ..; $WGF35" "$WGP")"
+expect_reason "the cd check cap says to run smaller commands"     "$WGUARD" "$(wg_bash "cd src; cd ..; $WGF35" "$WGP")" "smaller commands"
+expect DENY  "a cd target that holds a newline"                   "$WGUARD" "$(wg_bash "$(printf 'cd "a\nb" && touch x')" "$WGP")"
+for tl in Write Edit MultiEdit; do
+  expect DENY "$tl to a hard link of .git/config"       "$WGUARD" "$(wg_file "$tl" "$WGP/hl-config" "$WGP")"
+  expect DENY "$tl to a hard link of a hook"            "$WGUARD" "$(wg_file "$tl" "$WGP/hl-hook" "$WGP")"
+done
+expect DENY  "relative Write to a hard link, specialist"  "$WGUARD" "$(wg_file_sub Write "hl-config" "$WGP")"
+expect_reason "the hard-link refusal names the hard link" "$WGUARD" "$(wg_bash 'cp x hl-config' "$WGP")" "hard link"
+expect_reason "the file-tool hard-link refusal names it"  "$WGUARD" "$(wg_file Write "$WGP/hl-hook" "$WGP")" "hard link"
+expect_reason "the link-source refusal says what passes"  "$WGUARD" "$(wg_bash 'cp -rl .git gl' "$WGP")" "cp .git/HEAD x"
+expect_reason "the mv-source refusal names mv"            "$WGUARD" "$(wg_bash 'mv .git/config x' "$WGP")" "mv has a source"
+expect_reason "the symlink-source refusal names the source" "$WGUARD" "$(wg_bash 'cp -l link2/config x' "$WGP")" "links to or moves a source"
+expect_reason "the cpio refusal names stdin"              "$WGUARD" "$(wg_bash 'cpio -pl out' "$WGP")" "stdin"
+wg_list ALLOW "$WGP" <<'WGA30'
+cp .git/HEAD /tmp/x
+cp -r .git backup
+cp -a src dst
+cp -l src/a.js b
+cp -rl src src2
+cp -s /p/src/a.js b
+cp --link src/a.js b
+cp -t out src/a.js
+mv a b
+mv src src2
+mv -t out a b
+rsync -a src/ dst/
+rsync -a .git/ backup/
+rsync -a --link-dest=/p/old src/ dst/
+cpio -o
+cpio -pd out
+link a b
+rename a b c
+cat hl-config
+grep x hl-hook
+npx tsc --outDir dist
+npx esbuild --outfile=x src/a.js
+sh build.sh --outfile x
+WGA30
+expect ALLOW "Write to src/a.js next to the hard links"  "$WGUARD" "$(wg_file Write "$WGP/src/a.js" "$WGP")"
+echo "== write-guard.sh: Bash, --output and its abbreviations still trigger a full read (W4)"
+wg_list DENY "$WGP" <<'WGD32'
+sh x --output y .git
+npx x --out=.git/config
+sh x --outp y; cat .git/HEAD
+WGD32
+echo "== write-guard.sh: a path too long to resolve is refused (W2)"
+expect DENY  "Write to a path over 4096 bytes"           "$WGUARD" "$(wg_file Write "$WGP/$(wg_rep a 5000)" "$WGP")"
+expect DENY  "Write to a path of over 128 components"    "$WGUARD" "$(wg_file Write "$WGP/$(wg_rep 'a/' 200)x" "$WGP")"
+expect DENY  "cp to a path of over 128 components"       "$WGUARD" "$(wg_bash "cp x $(wg_rep 'a/' 200)x" "$WGP")"
+expect ALLOW "Write to a path of 100 components"         "$WGUARD" "$(wg_file Write "$WGP/$(wg_rep 'a/' 100)x" "$WGP")"
+expect_reason "the path-length refusal says to use a shorter path" "$WGUARD" "$(wg_file Write "$WGP/$(wg_rep a 5000)" "$WGP")" "shorter path"
+expect DENY  "env with 600 words (over the wrapped-command cap)" "$WGUARD" "$(wg_bash "env$(wg_rep ' touch' 600)" "$WGP")"
+expect ALLOW "env with 400 words"                        "$WGUARD" "$(wg_bash "env$(wg_rep ' touch' 400)" "$WGP")"
+expect_reason "the wrapped-command cap says to run smaller commands" "$WGUARD" "$(wg_bash "env$(wg_rep ' touch' 600)" "$WGP")" "smaller commands"
+
+# Senior fix round 2 (review of the fourth commit): a cd behind a wrapper (C1), and the whole-command symlink budget (W-1).
+echo "== write-guard.sh: Bash, a cd behind a wrapper or among the plain words of eval is read as a cd (C1)"
+wg_list DENY "$WGP" <<'WGD40'
+command cd .git && cp myconf config
+builtin cd .git/hooks; cp script pre-commit
+time cd .git/hooks; touch pre-commit
+command cd link && cp x pre-commit
+command cd src && cp x ../hl-config
+builtin cd link; echo x > pre-commit
+builtin pushd link && touch pre-commit
+command -p cd -P link && touch pre-commit
+command -- cd link && touch pre-commit
+time -p cd link; cp x pre-commit
+eval cd link; cp x pre-commit
+eval cd .git/hooks; touch pre-commit
+eval cp x link/pre-commit
+env cd link && touch pre-commit
+nohup cd link; touch pre-commit
+WGD40
+wg_list ALLOW "$WGP" <<'WGA40'
+command cd src && cp x y
+builtin cd src; touch a.js
+time cd src; echo x > a.js
+eval cd src; touch a.js
+command -v cd
+time ls
+eval echo hi
+WGA40
+echo "== write-guard.sh: Bash, a command whose paths go through more than 128 symlinks in all is refused (W-1)"
+# WGCH40, WGOH40 and WGT31 are built with the timed cases above, which also run these four under a timeout.
+expect DENY  "40 targets through an 8-hop symlink chain (over the 128-hop budget)" "$WGUARD" "$(wg_bash "$WGCH40" "$WGP")"
+expect DENY  "cd into an 8-hop chain, then 31 relative targets (over the budget)"   "$WGUARD" "$(wg_bash "cd chain0; $WGT31" "$WGP")"
+expect ALLOW "40 targets through one symlink (40 hops)"                             "$WGUARD" "$(wg_bash "$WGOH40" "$WGP")"
+expect ALLOW "cd through one symlink, then 31 relative targets"                     "$WGUARD" "$(wg_bash "cd onehop; $WGT31" "$WGP")"
+expect ALLOW "one target through the 8-hop chain"                                   "$WGUARD" "$(wg_bash 'touch chain0/a1' "$WGP")"
+expect_reason "the symlink budget refusal says to run smaller commands"             "$WGUARD" "$(wg_bash "$WGCH40" "$WGP")" "smaller commands"
+# Mutation controls for round 2. C1: cd read only as the command word again (the round-1 condition).
+wg_mutant wrapcd -e 's/if ((cc == j || cend > j) && (name == "cd"/if ((cc == j) \&\& (name == "cd"/'
+wg_flip "command cd .git && cp myconf config"          "$WGM" "$WGP" 'command cd .git && cp myconf config'
+wg_flip "builtin cd .git/hooks; cp script pre-commit"  "$WGM" "$WGP" 'builtin cd .git/hooks; cp script pre-commit'
+wg_flip "time cd .git/hooks; touch pre-commit"         "$WGM" "$WGP" 'time cd .git/hooks; touch pre-commit'
+wg_flip "command cd link && cp x pre-commit"           "$WGM" "$WGP" 'command cd link && cp x pre-commit'
+wg_flip "command cd src && cp x ../hl-config"          "$WGM" "$WGP" 'command cd src && cp x ../hl-config'
+wg_flip "eval cd link; cp x pre-commit"                "$WGM" "$WGP" 'eval cd link; cp x pre-commit'
+# eval read as a wrapper: deleted, the words after eval are not read at all.
+wg_mutant evalwords -e 's/if (name0 in WRAP || name0 == "eval") {/if (name0 in WRAP) {/'
+wg_flip "eval cd link; cp x pre-commit (eval words unread)" "$WGM" "$WGP" 'eval cd link; cp x pre-commit'
+wg_flip "eval cp x link/pre-commit"                    "$WGM" "$WGP" 'eval cp x link/pre-commit'
+# W-1: the budget raised out of reach, 40 targets through the 8-hop chain pass (each is under 8 hops on its own).
+wg_mutant hopbudget -e 's/^PH_MAX=128$/PH_MAX=100000/'
+wg_flip "40 targets through an 8-hop symlink chain"    "$WGM" "$WGP" "$WGCH40"
+wg_flip "cd into an 8-hop chain, then 31 relative targets" "$WGM" "$WGP" "cd chain0; $WGT31"
+
+# Polish step (review of the fifth commit, W-A): in a command that does not trigger, a backslash is read as the shell
+# reads it, so it cannot hide a symlink, a hard link or a cd from the checks.
+echo "== write-guard.sh: Bash, a backslash outside quotes is removed as the shell removes it (W-A)"
+wg_list DENY "$WGP" <<'WGD50'
+cp x lin\k/pre-commit
+cp x \link/pre-commit
+cp x hl-confi\g
+\cd link; cp x pre-commit
+\builtin cd link; cp x pre-commit
+\command cd link && touch pre-commit
+c\d link && cp x pre-commit
+\c\p x link/pre-commit
+echo x | tee lin\k/pre-commit
+cp -l hl-confi\g x
+WGD50
+wg_list ALLOW "$WGP" <<'WGA50'
+cp x "lin\k/pre-commit"
+cp x 'lin\k/pre-commit'
+cp x src/a\ b.js
+cp x src/a\*.js
+echo a\;b > src/out.txt
+printf '%s\n' a\$b > src/o.txt
+echo "a\"b" > src/o.txt
+ls lin\k
+cat hl-confi\g
+grep a\.b src
+\cd src && cp x y
+WGA50
+# A line continuation (backslash, newline) inside a word is removed with the newline.
+expect DENY  "a line continuation inside lin\\k/pre-commit"   "$WGUARD" "$(wg_bash "$(printf 'cp x lin\\\nk/pre-commit')" "$WGP")"
+expect ALLOW "a line continuation between words"              "$WGUARD" "$(wg_bash "$(printf 'cp x \\\nsrc/a.js')" "$WGP")"
+expect_reason "the backslash form names the path the shell writes" "$WGUARD" "$(wg_bash 'cp x lin\k/pre-commit' "$WGP")" "(link/pre-commit)"
+# Mutation control: the unquoted backslash kept as an ordinary character again (the old tolerant read).
+wg_mutant backslash -e 's/^      if (i < n) {$/      if (0) {/'
+wg_flip "cp x lin\\k/pre-commit"                    "$WGM" "$WGP" 'cp x lin\k/pre-commit'
+wg_flip "cp x hl-confi\\g"                          "$WGM" "$WGP" 'cp x hl-confi\g'
+wg_flip "\\cd link; cp x pre-commit"                "$WGM" "$WGP" '\cd link; cp x pre-commit'
+wg_flip "\\builtin cd link; cp x pre-commit"        "$WGM" "$WGP" '\builtin cd link; cp x pre-commit'
+
+echo "== hooks: no apostrophe inside a single-quoted awk program (W-B, a static check of the committed files)"
+# A hook that holds its awk program in single quotes (NAME=' on a line of its own, up to a line that is a lone ')
+# breaks when a line inside holds an apostrophe: the quote closes early. Two apostrophes balance, so sh -n still
+# passes and only the program is cut in two, and a write-guard broken this way refuses every tool call (its entry
+# says onFailure block). awk_quote_check prints the number of program blocks, or FAIL lines, and exits 1 on any.
+awk_quote_check() {
+  awk -v q="'" '
+    inb && $0 == q { inb = 0; next }
+    inb { if (index($0, q) > 0) { print "FAIL line " NR ": " $0; bad = 1 }; next }
+    $0 ~ ("^[A-Z_]+=" q "$") { inb = 1; nb++ }
+    END { if (inb) { print "FAIL a program block never closes"; bad = 1 }; print nb + 0; exit bad }
+  ' "$1"
+}
+# awk_quote_expect <ok|bad> <label> <file> <min blocks>: ok needs a clean check and at least <min blocks> blocks
+# (so a check that found nothing cannot pass); bad needs the check to fail.
+awk_quote_expect() {
+  aq_out="$(awk_quote_check "$3")"
+  aq_rc=$?
+  aq_n="$(printf '%s\n' "$aq_out" | tail -n 1)"
+  if [ "$1" = ok ] && [ "$aq_rc" -eq 0 ] && [ "$aq_n" -ge "$4" ]; then
+    PASS=$((PASS + 1)); printf 'ok    %s (%s program blocks)\n' "$2" "$aq_n"
+  elif [ "$1" = bad ] && [ "$aq_rc" -ne 0 ]; then
+    PASS=$((PASS + 1)); printf 'ok    %s (refused, as it must be)\n' "$2"
+  else
+    FAIL=$((FAIL + 1)); printf 'FAIL  %s: want %s, rc=%s, output: %s\n' "$2" "$1" "$aq_rc" "$aq_out"
+  fi
+}
+awk_quote_expect ok "write-guard.sh: no apostrophe in AWK_WG"               "$HOOKS/write-guard.sh" 1
+awk_quote_expect ok "orchestrator-guard.sh: no apostrophe in AWK_MAIN"      "$HOOKS/orchestrator-guard.sh" 1
+for aq_f in "$HOOKS"/*.sh; do
+  case "$aq_f" in */write-guard.sh | */orchestrator-guard.sh) continue ;; esac
+  awk_quote_expect ok "${aq_f##*/}: no apostrophe in any single-quoted awk program" "$aq_f" 0
+done
+# Negative controls, one for every hook that holds a single-quoted awk program (write-guard.sh, orchestrator-guard.sh,
+# gh-guard.sh and push-guard.sh today): a copy with one comment line holding an apostrophe pair put on the first line
+# inside its first program. sh -n passes on such a copy (the pair balances), which is why the static check is needed.
+# write-guard.sh and orchestrator-guard.sh must be among the hooks controlled, so the loop cannot pass by finding none.
+AQD="$(mktemp -d)"
+aq_seen=""
+for aq_f in "$HOOKS"/*.sh; do
+  aq_n="$(awk_quote_check "$aq_f" | tail -n 1)"
+  [ "$aq_n" -ge 1 ] 2>/dev/null || continue
+  aq_b="${aq_f##*/}"
+  aq_seen="$aq_seen $aq_b"
+  awk -v q="'" -v line="# the shell's directory and the shell's cwd" \
+    '{ print } !done && $0 ~ ("^[A-Z_]+=" q "$") { print line; done = 1 }' "$aq_f" > "$AQD/$aq_b"
+  if cmp -s "$AQD/$aq_b" "$aq_f"; then
+    FAIL=$((FAIL + 1)); printf 'FAIL  negative control for %s: the edit changed nothing\n' "$aq_b"
+  elif "$SH" -n "$AQD/$aq_b" 2>/dev/null; then
+    PASS=$((PASS + 1)); printf 'ok    negative control for %s parses under sh -n (so sh -n cannot catch it)\n' "$aq_b"
+  else
+    FAIL=$((FAIL + 1)); printf 'FAIL  negative control for %s does not parse; it no longer shows what sh -n misses\n' "$aq_b"
+  fi
+  awk_quote_expect bad "negative control: an apostrophe pair inside the awk program of $aq_b" "$AQD/$aq_b" 1
+done
+for aq_b in write-guard.sh orchestrator-guard.sh; do
+  case " $aq_seen " in
+    *" $aq_b "*) PASS=$((PASS + 1)); printf 'ok    %s has a negative control\n' "$aq_b" ;;
+    *) FAIL=$((FAIL + 1)); printf 'FAIL  %s has no negative control (no awk program block found)\n' "$aq_b" ;;
+  esac
+done
+rm -rf "$AQD"
+
+echo "== orchestrator-guard.sh and write-guard.sh on the same curl command (N2): the QA reachability check passes both"
+# wg_cross <orch want> <write want> <command>: the same orchestrator call (no agent_id) through both guards. A Bash call
+# runs only when every hook allows it, so the reachability check needs ALLOW from both.
+wg_cross() {
+  expect "$1" "orchestrator-guard on: $3" "$GUARD"  "$(wg_bash "$3" "$WGP")"
+  expect "$2" "write-guard on: $3"        "$WGUARD" "$(wg_bash "$3" "$WGP")"
+}
+wg_cross ALLOW ALLOW 'curl -q -sI http://localhost:8080/'
+wg_cross ALLOW ALLOW 'curl -q -I http://localhost:8080/'
+wg_cross ALLOW ALLOW 'curl -q -sS -I -m 5 http://localhost:8080/'
+wg_cross ALLOW ALLOW 'curl --disable -sI http://localhost:8080/'
+wg_cross ALLOW DENY  'curl -sI http://localhost:8080/'
+wg_cross ALLOW DENY  'curl -I http://localhost:8080/'
+wg_cross DENY  DENY  'curl -sI -q http://localhost:8080/'
+wg_cross DENY  DENY  'curl -sS --disable http://localhost:8080/'
+wg_cross DENY  DENY  'curl -qsI http://localhost:8080/'
+wg_cross DENY  ALLOW 'curl -q -q -sI http://localhost:8080/'
+wg_cross DENY  ALLOW 'curl -q -sI -o out http://localhost:8080/'
+wg_cross DENY  DENY  'curl -q -K cfg http://localhost:8080/'
+# Mutation controls for the orchestrator-guard rule: with -q no longer accepted first, curl -q -sI is refused again; with
+# -q accepted anywhere, curl -sI -q passes.
+OGQ="$WGROOT/orch-mutant-q-first.sh"
+sed -e 's/if (cfirst \&\& (u == "-q" || u == "--disable"))/if (0)/' "$HOOKS/orchestrator-guard.sh" > "$OGQ"
+OGA="$WGROOT/orch-mutant-q-anywhere.sh"
+sed -e 's/^      cfirst = 0$/      cfirst = 1/' "$HOOKS/orchestrator-guard.sh" > "$OGA"
+for ogm in "$OGQ" "$OGA"; do
+  if cmp -s "$ogm" "$HOOKS/orchestrator-guard.sh"; then
+    FAIL=$((FAIL + 1)); printf 'FAIL  mutant %s: the sed edit changed nothing\n' "$ogm"
+  else
+    PASS=$((PASS + 1)); printf 'ok    mutant %s differs from orchestrator-guard.sh\n' "${ogm##*/}"
+  fi
+done
+expect DENY  "-q-first rule deleted, orchestrator-guard refuses curl -q -sI" "$OGQ" "$(wg_bash 'curl -q -sI http://localhost:8080/' "$WGP")"
+expect DENY  "-q-first rule deleted, orchestrator-guard refuses curl --disable -sI" "$OGQ" "$(wg_bash 'curl --disable -sI http://localhost:8080/' "$WGP")"
+expect ALLOW "first-only rule deleted, orchestrator-guard passes curl -sI -q" "$OGA" "$(wg_bash 'curl -sI -q http://localhost:8080/' "$WGP")"
+
+echo "== write-guard.sh: mutation controls (each refusal deleted in a copy of the guard; the same call then passes)"
+# The lexical .git test alone. Every control here names a file that does not exist, so the hard-link check (which needs
+# an existing file) cannot refuse it, and the flip belongs to the lexical test.
+wg_mutant filetools -e 's/^has_git_comp() {/has_git_comp() { return 1/' -e 's/^function has_gitcomp(s,   e, t) {/& return 0/'
+MUT_COMP="$WGM"
+wg_flip_file "Write to .git/hooks/pre-push" "$MUT_COMP" Write "$WGP/.git/hooks/pre-push" "$WGP"
+wg_flip_file "relative ../.git/x from src"   "$MUT_COMP" Write "../.git/x" "$WGP/src"
+# .git/config exists, and it is the same file as itself, so the hard-link check also refuses an Edit of it: the lexical
+# test alone deleted still refuses it, and the call passes only with both deleted (the control for the pair).
+expect DENY  "lexical test deleted alone, the hard-link check still refuses an Edit of .git/config" "$MUT_COMP" "$(wg_file Edit "$WGP/.git/config" "$WGP")"
+wg_mutant filehard -e 's/^has_git_comp() {/has_git_comp() { return 1/' -e 's/^function has_gitcomp(s,   e, t) {/& return 0/' -e 's/^hard_linked_git() {/hard_linked_git() { return 1/'
+wg_flip_file "Edit of .git/config (lexical and hard-link checks deleted)" "$WGM" Edit "$WGP/.git/config" "$WGP"
+wg_flip "cp into .git/hooks"                 "$MUT_COMP" "$WGP" 'cp x .git/hooks/pre-push'
+wg_flip "redirect into .git/hooks"           "$MUT_COMP" "$WGP" 'echo x > .git/hooks/pre-push'
+wg_flip "tee into .git/hooks"                "$MUT_COMP" "$WGP" 'echo x | tee .git/hooks/pre-push'
+wg_flip "cd into .git/hooks then cp"         "$MUT_COMP" "$WGP" 'cd .git/hooks && cp x pre-commit'
+wg_mutant physical -e 's/^phys() {/phys() { PHYS_R="$1"; return 0/'
+wg_flip_file "Write through a symlink to .git/hooks" "$WGM" Write "$WGP/link/pre-commit" "$WGP"
+wg_flip_file "Write to a dangling symlink into .git" "$WGM" Write "$WGP/dang" "$WGP"
+wg_flip_file "Write through a relative symlink"      "$WGM" Write "$WGP/rel/pre-commit" "$WGP"
+wg_mutant pathgit -e 's/^if \[ -n "\$PATH_GIT" \]; then/if false; then/'
+wg_flip "redirect > through a symlink"        "$WGM" "$WGP" 'echo x > link/pre-commit'
+wg_flip "redirect >> through a symlink"       "$WGM" "$WGP" 'echo x >> link/pre-commit'
+wg_flip "redirect 2> through a symlink"       "$WGM" "$WGP" 'echo x 2> link/pre-commit'
+wg_flip "redirect &> through a symlink"       "$WGM" "$WGP" 'echo x &> link/pre-commit'
+wg_flip "redirect >| through a symlink"       "$WGM" "$WGP" 'echo x >| link/pre-commit'
+wg_flip "redirect 3> through a symlink"       "$WGM" "$WGP" 'echo x 3> link/pre-commit'
+wg_flip "tee through a symlink"               "$WGM" "$WGP" 'echo x | tee link/pre-commit'
+wg_flip "cp through a symlink"                "$WGM" "$WGP" 'cp x link/pre-commit'
+# With the cwd inside .git/hooks, two rules refuse a relative write: this one (the path read against the cwd) and the
+# scanner's own "writes while the working directory is in .git" rule. Each is deleted alone, and the call still
+# fails; the call passes only when both are deleted, which is the control for the pair.
+expect DENY  "pathgit rule deleted alone, the scanner's cwd rule still refuses a redirect in .git/hooks" "$WGM" "$(wg_bash 'echo x > pre-commit' "$WGP/.git/hooks")"
+wg_mutant cwdboth -e 's/^if \[ -n "\$PATH_GIT" \]; then/if false; then/' -e 's/inside = (CWDGIT || cdgit)/inside = 0/'
+wg_flip "redirect with the cwd in .git/hooks" "$WGM" "$WGP/.git/hooks" 'echo x > pre-commit'
+wg_flip "cp with the cwd in .git/hooks"       "$WGM" "$WGP/.git/hooks" 'cp x pre-commit'
+wg_flip "tee with the cwd in .git/hooks"      "$WGM" "$WGP/.git/hooks" 'echo x | tee pre-commit'
+wg_flip "touch with the cwd in .git/hooks"    "$WGM" "$WGP/.git/hooks" 'touch pre-commit'
+# The cd-directory rule alone: the write after the cd is to an absolute path, so the cd-relative check (which reads only
+# relative targets) has nothing to read, and the flip belongs to this rule.
+wg_mutant cdshell -e 's/^if \[ -n "\$CD_GIT" \] && \[ "\$HAS_W" = 1 \]; then/if false; then/'
+wg_flip "cd into a symlink to .git/hooks, then cp to an absolute path" "$WGM" "$WGP" 'cd link && cp x /tmp/wg-out'
+# A relative target there is refused by both rules: the cd-directory rule deleted alone still refuses it, and it passes
+# only with the cd-relative check deleted too (the control for the pair).
+expect DENY  "cd-directory rule deleted alone, the cd-relative check still refuses cd link && cp x pre-commit" "$WGM" "$(wg_bash 'cd link && cp x pre-commit' "$WGP")"
+wg_mutant cdboth -e 's/^if \[ -n "\$CD_GIT" \] && \[ "\$HAS_W" = 1 \]; then/if false; then/' -e 's/^if \[ -n "\$CDLIST" \]; then/if false; then/'
+wg_flip "cd into a symlink to .git/hooks, then cp (both cd rules deleted)" "$WGM" "$WGP" 'cd link && cp x pre-commit'
+wg_mutant hookspath -e 's/if (hp && (sub_cfg || sub_c))/if (0)/'
+wg_flip "git config core.hooksPath"           "$WGM" "$WGP" 'git config core.hooksPath x'
+wg_flip "git -c core.hooksPath"               "$WGM" "$WGP" 'git -c core.hooksPath=x commit'
+wg_flip "git config core.hookspath lower case" "$WGM" "$WGP" 'git -C d config core.hookspath x'
+wg_mutant hookspathwrite -e 's/if (hp && wrote)/if (0)/'
+wg_flip "hooksPath written into a file by printf" "$WGM" "$WGP" 'printf "[core] hooksPath=x" > cfg'
+wg_mutant findaction -e 's/found("find "/x = ("find "/'
+wg_flip "find -delete"                        "$WGM" "$WGP" 'find . -delete'
+wg_flip "find -fprint"                        "$WGM" "$WGP" 'find . -fprint out.txt'
+wg_flip "find -fls"                           "$WGM" "$WGP" 'find . -fls out.txt'
+wg_flip "find -exec"                          "$WGM" "$WGP" 'find . -exec ls +'
+# The wrapped forms name src, not ".": a "." after a wrapper is read as the source command, which the runner rule
+# would also refuse, so the control would not isolate the find rule.
+wg_flip "env find -delete (wrapped)"          "$WGM" "$WGP" 'env find src -delete'
+wg_flip "xargs find -fprint (wrapped)"        "$WGM" "$WGP" 'xargs find -fprint f'
+wg_flip "command find -fprint (wrapped)"      "$WGM" "$WGP" 'command find src -fprint f'
+wg_mutant gitoutput -e 's/found("git " u " writes/x = ("git " u " writes/'
+wg_flip "git log --output="                   "$WGM" "$WGP" 'git log --output=x'
+wg_flip "git diff --output x"                 "$WGM" "$WGP" 'git diff --output x'
+wg_flip "git show --output="                  "$WGM" "$WGP" 'git show --output=x'
+wg_flip "git -C d log --output= (global option)" "$WGM" "$WGP" 'git -C d log --output=x'
+wg_flip "env git diff --output (wrapped)"     "$WGM" "$WGP" 'env git diff --output x'
+wg_flip "xargs git log --output= (wrapped)"   "$WGM" "$WGP" 'xargs git log --output=x'
+wg_flip "git log --out= (abbreviation)"       "$WGM" "$WGP" 'git log --out=x'
+wg_mutant runner -e 's/if (trig != "" && runner_seen)/if (0)/'
+wg_flip "sh -c with a .git redirect inside quotes" "$WGM" "$WGP" "sh -c 'echo x > .git/hooks/y'"
+wg_flip "python3 -c naming .git"              "$WGM" "$WGP" "python3 -c 'open(\".git/hooks/y\", \"w\")'"
+wg_mutant syntax -e 's/if (trig == "") { unread = 1; return }/{ print "OK"; exit }/'
+wg_flip "a heredoc in a command naming .git"  "$WGM" "$WGP" 'cat <<EOF > .git/hooks/y'
+wg_mutant xargs -e 's/if (name0 == "xargs"/if (0 \&\& name0 == "xargs"/'
+wg_flip "xargs touch fed .git paths"          "$WGM" "$WGP" 'echo .git/hooks/pre-push | xargs touch'
+wg_mutant dynword -e 's/if (trig != "" && (dynword(raw) || globword(raw)))/if (0)/'
+wg_flip "cp to an expansion in a command naming .git" "$WGM" "$WGP" 'cat .git/HEAD; cp x $D'
+wg_mutant globtrig -e 's/if (glob_names_git(txt)) return/if (0) return/'
+wg_flip "cp into a glob that matches .git"    "$WGM" "$WGP" 'cp x .g*/hooks/pre-commit'
+wg_flip "cp into a character-set glob for .git" "$WGM" "$WGP" 'cp x .[g]it/hooks/pre-commit'
+wg_mutant bracetrig -e 's/if (brace_expands(s)) return/if (0) return/'
+wg_flip "cp into a brace expansion that builds .git" "$WGM" "$WGP" 'cp x .g{i,x}t/hooks/pre-commit'
+wg_mutant gitcwd -e 's/if (CWDGIT || cdgit) found("git "/if (0) found("git "/'
+wg_flip "git config in a .git working directory" "$WGM" "$WGP/.git/hooks" 'git config x y'
+# The git write rule: git config without a read flag, or a git subcommand that writes a path, naming .git.
+# The second layer (every path a writing git subcommand is given goes to the symlink check) refuses a .git path too, so
+# the mutant deletes it as well, as the cwdboth mutant does for its pair of rules. What the flips prove: git config
+# --file .git/config reaches has_gitcomp only through this rule (git config is not a write-capable command), so its
+# flip shows the rule's has_gitcomp test is what refuses a .git path given to git; the other three show the same for
+# the writing subcommands (format-patch, clone, init).
+wg_mutant gitwrite -e 's#if (has_gitcomp(unq(w\[k\]))) found("git "#if (0) found("git "#' -e 's#^        if (gsub_w != "") {$#        if (0) {#'
+wg_flip "git config --file naming .git"       "$WGM" "$WGP" 'git config --file .git/config user.name x'
+wg_flip "git format-patch -o into .git"       "$WGM" "$WGP" 'git format-patch -o .git/hooks HEAD'
+wg_flip "git clone into .git"                 "$WGM" "$WGP" 'git clone x .git/hooks/y'
+wg_flip "git init in .git"                    "$WGM" "$WGP" 'git init .git/x'
+# A config or -c key built from an expansion (no hooksPath text, so only these two rules refuse it).
+wg_mutant cfgkey -e 's#found("a git -c key built from an expansion could be core.hooksPath")#x = ("a git -c key")#' -e 's#found("a git config key built from an expansion could be core.hooksPath")#x = ("a git config key")#'
+wg_flip "git -c key from an expansion"        "$WGM" "$WGP" 'git -c "$k=x" status'
+wg_flip "git config key from an expansion"    "$WGM" "$WGP" 'git config "$k" x'
+wg_flip "git config core.\$k from an expansion" "$WGM" "$WGP" 'git config core.$k x'
+# A command word that is an expansion or glob, in a command that names .git.
+wg_mutant dyncmd -e 's/if (trig != "" && dyn_cmd)/if (0)/'
+wg_flip "an expansion as the command word"    "$WGM" "$WGP" 'cat .git/HEAD; $EDITOR x'
+wg_flip "an expansion as the command word, with .git in its arguments" "$WGM" "$WGP" '$X x .git/hooks/y'
+# A runner with the cwd inside .git. The trigger rule refuses it too (the cwd makes the command triggered), so both go.
+wg_mutant runnercwd -e 's/if (inside && runner_seen)/if (0)/' -e 's/if (trig != "" && runner_seen)/if (0)/'
+wg_flip "sh with the cwd in .git/hooks"       "$WGM" "$WGP/.git/hooks" 'sh x'
+wg_flip "python3 with the cwd in .git"        "$WGM" "$WGP/.git" 'python3 x.py'
+# -t and --target-directory: the target directory named by an option.
+wg_mutant topt -e 's#cluster(u, "t", TOTH\[name\])#CA_FOUND = 0#'
+wg_flip "cp -t .git/hooks"                    "$WGM" "$WGP" 'cp -t .git/hooks x'
+wg_flip "cp -t.git/hooks (attached)"          "$WGM" "$WGP" 'cp -t.git/hooks x'
+wg_flip "cp -rt.git/hooks (in a cluster)"     "$WGM" "$WGP" 'cp -rt.git/hooks x'
+# mv is refused by a second rule as well: with -t unread, .git/hooks is read as an mv source, and an mv source in .git is
+# refused (senior fix round 1). So the mutant still refuses it, and the mv source rule has its own controls below.
+expect DENY  "real guard refuses: mv -t .git/hooks"                                    "$WGUARD" "$(wg_bash 'mv -t .git/hooks x' "$WGP")"
+expect DENY  "-t rule deleted, mv -t .git/hooks is still refused (the mv source rule)" "$WGM" "$(wg_bash 'mv -t .git/hooks x' "$WGP")"
+wg_flip "install -t .git/hooks"               "$WGM" "$WGP" 'install -t .git/hooks x'
+wg_mutant longt -e 's#if (longopt(u, "target-directory") && length(u) >= 3) {#if (0) {#'
+wg_flip "cp --target-directory=.git/hooks"    "$WGM" "$WGP" 'cp --target-directory=.git/hooks x'
+wg_flip "cp --target-directory .git/hooks"    "$WGM" "$WGP" 'cp --target-directory .git/hooks x'
+wg_flip "cp --target-dir=.git/hooks (abbreviation)" "$WGM" "$WGP" 'cp --target-dir=.git/hooks x'
+# cd with an expansion in a command that names .git.
+wg_mutant cdexp -e 's#if (trig != "") found("cd or pushd#if (0) found("cd or pushd#'
+wg_flip "cd with an expansion, then cp"       "$WGM" "$WGP" 'cat .git/HEAD; cd $D; cp x pre-commit'
+wg_flip "pushd with a glob, then touch"       "$WGM" "$WGP" 'cat .git/HEAD; pushd h*; touch pre-commit'
+# A write target that holds a newline.
+wg_mutant newline -e 's/found("a write target holds a newline/x = ("a write target holds a newline/'
+expect DENY  "real guard refuses: a write target that holds a newline" "$WGUARD" "$(wg_bash "$(printf 'cp x "a\nb"')" "$WGP")"
+expect ALLOW "rule deleted, the same call passes: a write target that holds a newline" "$WGM" "$(wg_bash "$(printf 'cp x "a\nb"')" "$WGP")"
+# sort, tree and uniq, the pre-allowed commands that write only through an option.
+wg_mutant sorttree -e 's#if (name == "sort" || name == "tree") {#if (0) {#'
+wg_flip "sort -o .git/config"                 "$WGM" "$WGP" 'sort -o .git/config x'
+wg_flip "sort -o.git/config (attached)"       "$WGM" "$WGP" 'sort -o.git/config x'
+wg_flip "sort --output=.git/config"           "$WGM" "$WGP" 'sort --output=.git/config x'
+wg_flip "sort -o through a symlink"           "$WGM" "$WGP" 'sort -o link/pre-commit x'
+wg_flip "tree -o .git/hooks/pre-commit"       "$WGM" "$WGP" 'tree -o .git/hooks/pre-commit'
+wg_mutant uniq -e 's#if (name == "uniq") {#if (0) {#'
+wg_flip "uniq IN .git/config"                 "$WGM" "$WGP" 'uniq a .git/config'
+wg_flip "uniq IN OUT through a symlink"       "$WGM" "$WGP" 'uniq a link/pre-commit'
+# A path attached to a short option on a command where any word counts (curl -o.git/x). The path-collection line goes
+# with it, since the symlink check would otherwise catch the lexical .git text.
+wg_mutant attach -e 's#if (sub(/^-\[a-z0-9\]+/, "", t) && has_gitcomp0(t)) return 1#x = 1#' -e 's#if (v ~ /^-\[^-\]/) for (i2 = 3;#if (0) for (i2 = 3;#'
+wg_flip "curl -o.git/config"                  "$WGM" "$WGP" 'curl -q -sI -o.git/config http://host'
+wg_flip "curl -sIo.git/config (in a cluster)" "$WGM" "$WGP" 'curl -q -sIo.git/config http://host'
+wg_flip "curl -olink/pre-commit (symlink)"    "$WGM" "$WGP" 'curl -q -sI -olink/pre-commit http://host'
+# The trigger reads a .git path attached to a short option (a runner with it is refused).
+wg_mutant trigopt -e 's#(-\[a-z0-9\]+)?\\.git(\$#\\.git(\$#'
+wg_flip "sh -o.git/x (a runner and an attached .git path)" "$WGM" "$WGP" 'sh -o.git/x'
+# zsh clobber redirects.
+wg_mutant zsh -e 's#\[!|\]?##g'
+wg_flip "redirect >! into .git"               "$WGM" "$WGP" 'echo x >! .git/hooks/y'
+wg_flip "redirect >>! into .git"              "$WGM" "$WGP" 'echo x >>! .git/hooks/y'
+wg_flip "redirect &>! into .git"              "$WGM" "$WGP" 'echo x &>! .git/hooks/y'
+wg_flip "redirect >! through a symlink"       "$WGM" "$WGP" 'echo x >! link/pre-commit'
+# env -S: the split string is read as a command.
+wg_mutant envs -e 's#if (name == "env") {#if (0) {#'
+wg_flip "env -S 'cp into .git'"               "$WGM" "$WGP" "env -S 'cp x .git/hooks/y'"
+wg_flip "env --split-string= into .git"       "$WGM" "$WGP" "env --split-string='cp x .git/hooks/y'"
+wg_flip "env -iS into .git"                   "$WGM" "$WGP" "env -iS 'cp x .git/hooks/y'"
+wg_flip "env -S through a symlink"            "$WGM" "$WGP" "env -S 'cp x link/pre-commit'"
+# A request for a git directory triggers the scanner.
+wg_mutant gitpath -e 's#if (tl ~ /--(absolute-)?git-(dir|path|common-dir)|git_dir|git_common_dir/) return#if (0) return#'
+wg_flip "cp into rev-parse --git-path"        "$WGM" "$WGP" 'cp x $(git rev-parse --git-path hooks)/pre-commit'
+wg_flip "cp into rev-parse --git-dir"         "$WGM" "$WGP" 'cp x $(git rev-parse --git-dir)/hooks/y'
+wg_flip "cp into \$GIT_DIR"                   "$WGM" "$WGP" 'cp x $GIT_DIR/hooks/y'
+wg_flip "redirect into \$GIT_DIR"             "$WGM" "$WGP" 'echo x > $GIT_DIR/config'
+# Aliases and GIT_CONFIG_ variables.
+wg_mutant alias -e 's#if (v ~ /^(-c|--config-env=)?alias\\./)#if (0)#'
+wg_flip "git -c alias.l=... with --output"    "$WGM" "$WGP" "git -c alias.l='log --output=x' l"
+wg_flip "git -calias.x=..."                   "$WGM" "$WGP" 'git -calias.x=status x'
+wg_flip "git config alias.x"                  "$WGM" "$WGP" "git config alias.x '!sh x'"
+wg_flip "git --config-env=alias.l=V"          "$WGM" "$WGP" 'git --config-env=alias.l=V l'
+wg_mutant gitconfigvar -e 's#if (tl0 ~ /git_config/ && (hp || tl0 ~ /alias\\./))#if (0)#'
+wg_flip "GIT_CONFIG_PARAMETERS naming hookspath" "$WGM" "$WGP" "GIT_CONFIG_PARAMETERS=\"'core.hookspath'='x'\" git status"
+wg_flip "GIT_CONFIG_KEY_0=core.hooksPath"     "$WGM" "$WGP" 'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=x git status'
+wg_flip "GIT_CONFIG_PARAMETERS naming an alias" "$WGM" "$WGP" "env GIT_CONFIG_PARAMETERS=\"'alias.l'='log'\" git l"
+# Syntax the scanner does not read, in a command that names no .git (W1). The mutant restores the old early exit.
+wg_mutant untrig -e 's#if (trig == "") { unread = 1; return }#if (trig == "") { print "OK"; exit }#'
+wg_flip "heredoc, redirect through a symlink" "$WGM" "$WGP" "cat > link/pre-commit <<'EOF'"
+wg_flip "comment, redirect through a symlink" "$WGM" "$WGP" 'echo x > link/pre-commit # note'
+wg_flip "substitution, redirect through a symlink" "$WGM" "$WGP" 'echo "$(date)" > link/pre-commit'
+wg_flip "subshell after cd into a symlink"    "$WGM" "$WGP" 'cd link && (cp x pre-commit)'
+# Blanks left at the end of a command by a removed redirect or a comment must not become an empty last word.
+wg_mutant trailblank -e 's#sub(/\[ \\t\]+\$/, "", seg\[si\])#x = 1#'
+wg_flip "cp to a symlink with a trailing 2>/dev/null" "$WGM" "$WGP" 'cp x link/pre-commit 2>/dev/null'
+wg_flip "cp to a symlink with a trailing comment"     "$WGM" "$WGP" 'cp x link/pre-commit # note'
+wg_mutant rawredir -e 's#if (unread && trig == "") rawredirs()#x = 1#'
+# A heredoc body with an apostrophe makes the main scan read a quote that the shell does not, which swallows the redirect.
+wg_flip "an apostrophe in a heredoc body hides a redirect from the main scan" "$WGM" "$WGP" "$(printf "cat <<EOF\nit's\nEOF\necho x > link/pre-commit\necho 'a'")"
+
+# Fix round 2 mutation controls. Each deletes one rule from a copy of the guard; the call must then pass.
+wg_mutant gmdp -e 's/^function gm(p, s,   n, i, k, t, e, ls, cls, cur, nxt, ch) {/& return 0/'
+wg_flip "cp into .g*/ when the glob matcher never matches" "$WGM" "$WGP" 'cp x .g*/hooks/pre-commit'
+wg_mutant targetcap -e 's/if (np >= 40) found(/if (0) found(/'
+wg_flip "45 distinct write targets"           "$WGM" "$WGP" "$WGMANY"
+wg_mutant compcap -e 's/if (length(c) > 200) return 1/if (0) return 1/'
+wg_flip "a glob component of 300 characters"  "$WGM" "$WGP" "cp x .$(wg_rep a 300)*/y"
+wg_mutant partcap -e 's/if (n > 40) return 1/if (0) return 1/'
+wg_flip "a glob word with 50 components"      "$WGM" "$WGP" "cp x $(wg_rep 'a/' 50).*x"
+# The size gate in the shell part lets a benign oversize command through; deleted, the scanner's own cap refuses it.
+wg_mutant sizegate -e 's/^if \[ "\${#CMD}" -gt 32768 \]; then/if false; then/'
+expect ALLOW "a benign 200 KB command passes through the size gate"                "$WGUARD" "$(wg_bigjson "$WGBIGD/c2.txt" "$WGP")"
+expect DENY  "gate deleted, the scanner cap refuses the same benign 200 KB command" "$WGM" "$(wg_bigjson "$WGBIGD/c2.txt" "$WGP")"
+# CR2: abbreviations of options the guard reads, down to three characters.
+wg_mutant abbr -e 's#longopt(u, "target-directory") && length(u) >= 3#longopt(u, "target-directory") \&\& length(u) >= 4#' -e 's#longopt(u, "output") && length(u) >= 3#longopt(u, "output") \&\& length(u) >= 4#'
+wg_flip "cp --t .git config"                  "$WGM" "$WGP" 'cp --t .git config'
+# As for mv -t above: with --t unread, .git is an mv source, which the mv source rule refuses.
+expect DENY  "real guard refuses: mv --t .git config"                                      "$WGUARD" "$(wg_bash 'mv --t .git config' "$WGP")"
+expect DENY  "abbreviation rule deleted, mv --t .git config is still refused (the mv source rule)" "$WGM" "$(wg_bash 'mv --t .git config' "$WGP")"
+wg_flip "sort --o .git/config x"              "$WGM" "$WGP" 'sort --o .git/config x'
+wg_mutant abbrenv -e 's#longopt(u, "split-string") && length(u) >= 3#longopt(u, "split-string") \&\& length(u) >= 5#'
+wg_flip "env --sp 'cp into .git'"             "$WGM" "$WGP" "env --sp 'cp x .git/hooks/y'"
+# CR3: env -S escapes are decoded, and the trigger is worked out again on the decoded string.
+wg_mutant envdecode -e 's/^  d = envdecode(t)$/  d = t/'
+wg_flip "env -S with \\_ for blanks"          "$WGM" "$WGP" "env -S 'cp\\_x\\_.git/hooks/y'"
+wg_flip "env -S with \\t for blanks"          "$WGM" "$WGP" "env -S 'cp\\tx\\t.git/hooks/y'"
+wg_mutant envtrig -e 's/^  tt = find_trigger(d)$/  tt = ""/'
+wg_flip "env -S with a glob that matches .git, after decoding" "$WGM" "$WGP" "env -S 'cp\\_x\\_.g*/hooks/y'"
+# CR4: a group after a word character is read as any text.
+wg_mutant extglob -e 's/if (ch == "(" && w != "") {/if (0) {/'
+wg_flip "cp into .g(i)t"                      "$WGM" "$WGP" 'cp x .g(i)t/hooks/y'
+wg_flip "cp into .g@(i)t"                     "$WGM" "$WGP" 'cp x .g@(i)t/hooks/y'
+wg_flip "cp into .g!(x)t"                     "$WGM" "$WGP" 'cp x .g!(x)t/hooks/y'
+# CR5: programs and config files an allowed command can be handed.
+wg_mutant rgpre -e 's#found("rg "#x = ("rg "#'
+wg_flip "rg --pre"                            "$WGM" "$WGP" 'rg --pre sh x'
+wg_flip "rg --pre-glob"                       "$WGM" "$WGP" 'rg --pre-glob=*.x x'
+wg_mutant rgenv -e 's#found("RIPGREP_CONFIG_PATH#x = ("RIPGREP_CONFIG_PATH#'
+wg_flip "RIPGREP_CONFIG_PATH"                 "$WGM" "$WGP" 'RIPGREP_CONFIG_PATH=cfg rg x'
+wg_mutant sortprog -e 's#found("sort " u " runs#x = ("sort " u " runs#'
+wg_flip "sort --compress-program"             "$WGM" "$WGP" 'sort --compress-program=sh x'
+wg_flip "sort --comp= (abbreviation)"         "$WGM" "$WGP" 'sort --comp=sh x'
+wg_mutant curlq -e 's#found("curl without -q#x = ("curl without -q#'
+wg_flip "curl without -q first"               "$WGM" "$WGP" 'curl -sI http://localhost'
+wg_mutant curlk -e 's#found("curl " u " reads options#x = ("curl " u " reads options#'
+wg_flip "curl -K"                             "$WGM" "$WGP" 'curl -q -K cfg http://localhost'
+wg_flip "curl -sIK (in a cluster)"            "$WGM" "$WGP" 'curl -q -sIK cfg http://localhost'
+wg_flip "curl --config"                       "$WGM" "$WGP" 'curl -q --config cfg http://localhost'
+wg_mutant gitprog -e 's#found("git " u " names a program#x = ("git " u " names a program#'
+wg_flip "git push --receive-pack"             "$WGM" "$WGP" 'git push --receive-pack=sh origin x'
+wg_flip "git fetch --upload-pack"             "$WGM" "$WGP" 'git fetch --upload-pack=sh origin'
+wg_flip "git pull --exec"                     "$WGM" "$WGP" 'git pull --exec=sh origin'
+# CR6: git config files outside a repository, in the scanner and in the shell's own path test.
+wg_mutant gitcfg -e 's#if (n >= 1 && t\[n\] == ".gitconfig") return 1#x = 1#' -e 's#if (n >= 2 && t\[n\] == "config" && t\[n - 1\] == "git") return 1#x = 1#' -e 's#if (n >= 2 && t\[n\] == "gitconfig" && t\[n - 1\] == "etc") return 1#x = 1#' -e '\#\[Ee\]\[Tt\]\[Cc\]/\[Gg\]#s#return 0#return 1#'
+wg_flip "cp into ~/.gitconfig"                "$WGM" "$WGP" 'cp x /home/u/.gitconfig'
+wg_flip "tee into ~/.config/git/config"       "$WGM" "$WGP" 'tee /home/u/.config/git/config'
+wg_flip "cp into /etc/gitconfig"              "$WGM" "$WGP" 'cp x /etc/gitconfig'
+wg_flip_file "Write to ~/.gitconfig"          "$WGM" Write /home/u/.gitconfig "$WGP"
+wg_flip_file "Edit of ~/.config/git/config"   "$WGM" Edit /home/u/.config/git/config "$WGP"
+# W-A: paths that git subcommands write go to the symlink check.
+wg_mutant gitpaths -e 's#^        if (gsub_w != "") {$#        if (0) {#'
+wg_flip "git checkout-index --prefix= through a symlink" "$WGM" "$WGP" 'git checkout-index --prefix=link/ -a'
+wg_flip "git archive -o through a symlink"    "$WGM" "$WGP" 'git archive -o link/pre-commit HEAD'
+wg_flip "git format-patch -o through a symlink" "$WGM" "$WGP" 'git format-patch -o link HEAD'
+# W-B: the # in ${#x} is not a comment.
+wg_mutant lenparam -e 's#k = brace_len(c, i) }#k = 1 }#'
+wg_flip "\${#x} hides a write through a symlink" "$WGM" "$WGP" 'echo ${#x}; cp x link/pre-commit'
+# W-C: braces in quoted text do not trigger a full read. The mutant reads them again, and refuses the runner.
+wg_mutant quotedbrace -e 's#^  s = unquoted(s)$#  s = s#'
+expect ALLOW "an awk program with braces and a comma passes"                     "$WGUARD" "$(wg_bash "awk '{ print \$1,\$2 }' notes.txt" "$WGP")"
+expect DENY  "brace text no longer masked, the same awk program is refused"      "$WGM" "$(wg_bash "awk '{ print \$1,\$2 }' notes.txt" "$WGP")"
+
+# Senior fix round 1 mutation controls. Each deletes one rule from a copy of the guard; the call must then pass.
+# N1: the sources of a link or a move are judged (lexically in the scanner, then physically by the shell).
+wg_mutant linksrc -e 's/if (lnk) for (k = 1; k <= nsrc; k++) linksrc(/if (0) for (k = 1; k <= nsrc; k++) linksrc(/'
+wg_flip "cp -rl .git gl (hard links into .git)"        "$WGM" "$WGP" 'cp -rl .git gl'
+wg_flip "cp -s \$PWD/.git/config cfg (a symlink)"      "$WGM" "$WGP" 'cp -s "$PWD"/.git/config cfg'
+wg_flip "mv .git/config x"                             "$WGM" "$WGP" 'mv .git/config x'
+wg_flip "mv -t out .git/config"                        "$WGM" "$WGP" 'mv -t out .git/config'
+wg_flip "cp -l through a symlink to .git"              "$WGM" "$WGP" 'cp -l link2/config x'
+# linkopt alone: mv is still judged (it needs no option), so the controls are cp and install.
+wg_mutant linkopt -e 's/^function linkopt(cmd, u) {/& return 0/'
+wg_flip "cp -rl .git gl, link option unread"           "$WGM" "$WGP" 'cp -rl .git gl'
+wg_flip "cp --link .git/config cfg, link option unread" "$WGM" "$WGP" 'cp --link .git/config cfg'
+wg_flip "cp -rlt gl .git (a cluster with t)"           "$WGM" "$WGP" 'cp -rlt gl .git'
+wg_flip "install -l h, link option unread"             "$WGM" "$WGP" 'install -l h /p/.git/config cfg'
+wg_mutant linkdest -e 's/if (name == "rsync" /if (0 \&\& name == "rsync" /'
+wg_flip "rsync --link-dest=/p/.git"                    "$WGM" "$WGP" 'rsync -a --link-dest=/p/.git src/ dst/'
+wg_flip "rsync --link-dest=link2 (a symlink to .git)"  "$WGM" "$WGP" 'rsync -a --link-dest=link2 src/ dst/'
+wg_mutant cpiolink -e 's/found("cpio " u " makes hard links/x = ("cpio " u " makes hard links/'
+wg_flip "echo .git/config | cpio -pdl out"             "$WGM" "$WGP" 'echo .git/config | cpio -pdl out'
+wg_flip "cpio -p --link out"                           "$WGM" "$WGP" 'cpio -p --link out'
+# The shell's check of S lines: a source that is a symlink into .git, or a hard link to a file there.
+wg_mutant srcshell -e 's/^if \[ -n "\$SRC_GIT" \]; then/if false; then/'
+wg_flip "cp -l link/pre-commit x (source through a symlink)" "$WGM" "$WGP" 'cp -l link/pre-commit x'
+wg_flip "cp -l hl-config x (source is a hard link)"    "$WGM" "$WGP" 'cp -l hl-config x'
+wg_flip "mv link2/config x"                            "$WGM" "$WGP" 'mv link2/config x'
+# The hard-link check: a target that is the same file as .git/config or a hook.
+wg_mutant hardlink -e 's/^hard_linked_git() {/hard_linked_git() { return 1/'
+wg_flip "cp myconf hl-config"                          "$WGM" "$WGP" 'cp myconf hl-config'
+wg_flip "echo x > hl-hook"                             "$WGM" "$WGP" 'echo x > hl-hook'
+wg_flip "sort -o hl-config x"                          "$WGM" "$WGP" 'sort -o hl-config x'
+wg_flip_file "Write to hl-config"                      "$WGM" Write "$WGP/hl-config" "$WGP"
+wg_flip_file "Edit of hl-hook"                         "$WGM" Edit "$WGP/hl-hook" "$WGP"
+# link and rename are write-capable commands (every word judged).
+wg_mutant linkrename -e 's/^  split("cp mv ln link rename install/  split("cp mv ln install/'
+wg_flip "link .git/config cfg"                         "$WGM" "$WGP" 'link .git/config cfg'
+wg_flip "rename .git x d/.git"                         "$WGM" "$WGP" 'rename .git x d/.git'
+# Relative targets after a cd are judged in the cd directory, chained cds included.
+wg_mutant cdrel -e 's/^if \[ -n "\$CDLIST" \]; then/if false; then/'
+wg_flip "cd src && cp x ../hl-config"                  "$WGM" "$WGP" 'cd src && cp x ../hl-config'
+wg_flip "cd src && echo x > ../link/pre-commit"        "$WGM" "$WGP" 'cd src && echo x > ../link/pre-commit'
+wg_flip "cd src; cd ../link; cp x pre-commit"          "$WGM" "$WGP" 'cd src; cd ../link; cp x pre-commit'
+wg_mutant cdcap -e 's/\[ "\$NCHK" -le 64 \] || deny/true || deny/g'
+wg_flip "two cds and 35 relative targets (the check cap)" "$WGM" "$WGP" "cd src; cd ..; $WGF35"
+wg_mutant cdnl -e 's/if (index(u, "\\n") > 0) found("a cd or pushd target/if (0) found("a cd or pushd target/'
+expect DENY  "real guard refuses: a cd target that holds a newline"      "$WGUARD" "$(wg_bash "$(printf 'cd "a\nb" && touch x')" "$WGP")"
+expect ALLOW "rule deleted, the same call passes: a cd target that holds a newline" "$WGM" "$(wg_bash "$(printf 'cd "a\nb" && touch x')" "$WGP")"
+# W2: the wrapped-command cap and the path bounds.
+wg_mutant wrapcap -e 's/if (nw - j > 500) found(/if (0) found(/'
+wg_flip "env with 600 words"                           "$WGM" "$WGP" "env$(wg_rep ' touch' 600)"
+wg_mutant pathbound -e 's/^  if \[ "\${#ig}" -gt 4096 \]; then/  if false; then/' -e 's/^  if \[ "\$#" -gt 128 \]; then/  if false; then/'
+wg_flip_file "Write to a path over 4096 bytes"         "$WGM" Write "$WGP/$(wg_rep a 5000)" "$WGP"
+wg_flip_file "Write to a path of 200 components"       "$WGM" Write "$WGP/$(wg_rep 'a/' 200)x" "$WGP"
+# W4: --output abbreviations trigger a full read (a runner with one is refused), other --out words do not.
+wg_mutant outtrig -e 's#if (tl ~ /(^|\[ \\t;|&(\])--out(p|pu|put)?(\$|\[= \\t;|&)\])/) return#if (0) return#'
+wg_flip "sh x --output y (a runner with the --output trigger)" "$WGM" "$WGP" 'sh x --output y'
+
+echo "== write-guard.sh: jq absent from PATH (fails closed for a call that could hold a risk)"
+WGNOJQ="$(mktemp -d)"
+tools_path "$WGNOJQ" sh cat awk readlink
+control "no-jq (write-guard)" "$WGNOJQ" jq sh cat awk
+RUN_PATH="$WGNOJQ"
+expect DENY  "no jq: cp into .git/hooks"                "$WGUARD" "$(wg_bash 'cp x .git/hooks/pre-push' "$WGP")"
+expect DENY  "no jq: redirect into .git/hooks"          "$WGUARD" "$(wg_bash 'echo x > .git/hooks/pre-push' "$WGP")"
+expect DENY  "no jq: git config core.hooksPath"         "$WGUARD" "$(wg_bash 'git config core.hooksPath x' "$WGP")"
+expect DENY  "no jq: git -c core.HOOKSPATH (case)"      "$WGUARD" "$(wg_bash 'git -c core.HOOKSPATH=x commit' "$WGP")"
+expect DENY  "no jq: find -delete"                      "$WGUARD" "$(wg_bash 'find . -delete' "$WGP")"
+expect DENY  "no jq: find -exec"                        "$WGUARD" "$(wg_bash 'find . -exec ls +' "$WGP")"
+expect DENY  "no jq: find -fprint"                      "$WGUARD" "$(wg_bash 'find . -fprint f' "$WGP")"
+expect DENY  "no jq: git log --output="                 "$WGUARD" "$(wg_bash 'git log --output=x' "$WGP")"
+expect DENY  "no jq: env find -delete (wrapped)"        "$WGUARD" "$(wg_bash 'env find . -delete' "$WGP")"
+expect DENY  "no jq, specialist: cp into .git/hooks"    "$WGUARD" "$(wg_bash_sub 'cp x .git/hooks/pre-push' "$WGP")"
+expect DENY  "no jq: Write to .git/hooks"               "$WGUARD" "$(wg_file Write "$WGP/.git/hooks/pre-push" "$WGP")"
+expect DENY  "no jq: Edit of .git/config"               "$WGUARD" "$(wg_file Edit "$WGP/.git/config" "$WGP")"
+expect DENY  "no jq: a read of .git/HEAD (over-refused, as the header says)" "$WGUARD" "$(wg_bash 'cat .git/HEAD' "$WGP")"
+expect DENY  "no jq: cp into a quoted .g\"i\"t (a quote is a spelling the scanner reads)" "$WGUARD" "$(wg_bash 'cp evil.cfg .g"i"t/config' "$WGP")"
+expect DENY  "no jq: redirect into .g\"i\"t/hooks (the review example)"  "$WGUARD" "$(wg_bash 'echo x > .g"i"t/hooks/pre-commit' "$WGP")"
+expect DENY  "no jq: cp into a bracket glob .gi[t]"     "$WGUARD" "$(wg_bash 'cp evil.cfg .gi[t]/config' "$WGP")"
+expect DENY  "no jq: cp into a brace expansion"         "$WGUARD" "$(wg_bash 'cp x .g{i,x}t/hooks/pre-commit' "$WGP")"
+expect DENY  "no jq: curl -o attached to .git/config"   "$WGUARD" "$(wg_bash 'curl -q -sI -o.git/config http://host' "$WGP")"
+expect DENY  "no jq: sort -o attached to .git/config"   "$WGUARD" "$(wg_bash 'sort -o.git/config x' "$WGP")"
+expect DENY  "no jq: a redirect through a symlink (over-refused: any redirect)" "$WGUARD" "$(wg_bash 'echo x > link/pre-commit' "$WGP")"
+expect DENY  "no jq: cp through a symlink (over-refused: a write word)" "$WGUARD" "$(wg_bash 'cp x link/pre-commit' "$WGP")"
+# The JSON escapes are built from a backslash variable, so the file holds the escape as text and not the character it
+# stands for (a literal .git here would test nothing about escapes).
+WGBS='\'
+expect_raw DENY "no jq: a JSON unicode escape that spells the dot of .git (backslash u 002e) in a Bash command" "$WGUARD" '{"tool_name":"Bash","tool_input":{"command":"cp x '"${WGBS}"'u002egit/hooks/y"}}'
+expect_raw DENY "no jq: a JSON unicode escape in a Write path" "$WGUARD" '{"tool_name":"Write","tool_input":{"file_path":"/p/'"${WGBS}"'u002egit/hooks/y","content":"x"}}'
+expect_raw DENY "no jq: a JSON unicode escape of a letter (backslash u 0067) in a Write path" "$WGUARD" '{"tool_name":"Write","tool_input":{"file_path":"/p/.'"${WGBS}"'u0067it/hooks/y","content":"x"}}'
+expect_raw ALLOW "no jq: control, a Write holding the escape of a newline (backslash u 000a) and no risk text" "$WGUARD" '{"tool_name":"Write","tool_input":{"file_path":"/p/a.txt","content":"a'"${WGBS}"'u000ab"}}'
+expect_raw ALLOW "no jq: control, the same Write path with a plain a in place of the escape" "$WGUARD" '{"tool_name":"Write","tool_input":{"file_path":"/p/a.txt","content":"x"}}'
+expect_raw ALLOW "no jq: a non-Bash tool with quotes in its content passes" "$WGUARD" '{"tool_name":"Write","tool_input":{"file_path":"/p/a.txt","content":"say \"hi\""}}'
+expect ALLOW "no jq: ls src passes with a note"         "$WGUARD" "$(wg_bash 'ls src' "$WGP")"
+expect ALLOW "no jq: git log --oneline passes"          "$WGUARD" "$(wg_bash 'git log --oneline' "$WGP")"
+expect ALLOW "no jq: Write to .github/ci.yml passes (.github is not .git)" "$WGUARD" "$(wg_file Write "$WGP/.github/workflows/ci.yml" "$WGP")"
+expect ALLOW "no jq: Write to src/a.js passes"          "$WGUARD" "$(wg_file Write "$WGP/src/a.js" "$WGP")"
+# W1 (senior fix round 1): the git config files outside a repository are risky text for the no-jq test as well.
+expect DENY  "no jq: Write to ~/.gitconfig"             "$WGUARD" "$(wg_file Write /home/u/.gitconfig "$WGP")"
+expect DENY  "no jq: Edit of ~/.config/git/config"      "$WGUARD" "$(wg_file Edit /home/u/.config/git/config "$WGP")"
+expect DENY  "no jq: Write to /etc/gitconfig"           "$WGUARD" "$(wg_file Write /etc/gitconfig "$WGP")"
+expect_raw DENY "no jq: Write to git/config with the JSON escape for /" "$WGUARD" '{"tool_name":"Write","tool_input":{"file_path":"/home/u/.config/git'"${WGBS}"'/config","content":"x"}}'
+expect DENY  "no jq: cp into ~/.gitconfig"              "$WGUARD" "$(wg_bash 'cp x ~/.gitconfig' "$WGP")"
+wg_mutant rawcfg -e '/A git config file outside a repository/,+3d'
+expect ALLOW "rule deleted, no jq: Write to ~/.gitconfig passes"        "$WGM" "$(wg_file Write /home/u/.gitconfig "$WGP")"
+expect ALLOW "rule deleted, no jq: Edit of ~/.config/git/config passes" "$WGM" "$(wg_file Edit /home/u/.config/git/config "$WGP")"
+expect ALLOW "rule deleted, no jq: Write to /etc/gitconfig passes"      "$WGM" "$(wg_file Write /etc/gitconfig "$WGP")"
+expect_raw ALLOW "no jq: empty input"                   "$WGUARD" ""
+wg_mutant failsafe -e 's/if raw_risky "\$fs_text"; then/if false; then/' -e 's/if raw_shell_meta "\$fs_text" "\$3"; then/if false; then/'
+MUT_FS="$WGM"
+wg_mutant meta -e 's/if raw_shell_meta "\$fs_text" "\$3"; then/if false; then/'
+MUT_META="$WGM"
+wg_mutant unicode -e '/u00\[2-7\]/d'
+MUT_UNI="$WGM"
+expect ALLOW "rule deleted, no jq: cp into a quoted .g\"i\"t passes"   "$MUT_META" "$(wg_bash 'cp evil.cfg .g"i"t/config' "$WGP")"
+expect ALLOW "rule deleted, no jq: redirect into .g\"i\"t passes"      "$MUT_META" "$(wg_bash 'echo x > .g"i"t/hooks/pre-commit' "$WGP")"
+expect ALLOW "rule deleted, no jq: cp into .gi[t] passes"              "$MUT_META" "$(wg_bash 'cp evil.cfg .gi[t]/config' "$WGP")"
+expect ALLOW "rule deleted, no jq: cp into a brace expansion passes"   "$MUT_META" "$(wg_bash 'cp x .g{i,x}t/hooks/pre-commit' "$WGP")"
+expect ALLOW "rule deleted, no jq: a redirect through a symlink passes" "$MUT_META" "$(wg_bash 'echo x > link/pre-commit' "$WGP")"
+expect_raw ALLOW "rule deleted, no jq: a unicode-escaped .git in a Write path passes" "$MUT_UNI" '{"tool_name":"Write","tool_input":{"file_path":"/p/'"${WGBS}"'u002egit/hooks/y","content":"x"}}'
+expect ALLOW "rule deleted, no jq: cp into .git/hooks passes"    "$MUT_FS" "$(wg_bash 'cp x .git/hooks/pre-push' "$WGP")"
+expect ALLOW "rule deleted, no jq: find -delete passes"          "$MUT_FS" "$(wg_bash 'find . -delete' "$WGP")"
+expect ALLOW "rule deleted, no jq: git log --output= passes"     "$MUT_FS" "$(wg_bash 'git log --output=x' "$WGP")"
+expect ALLOW "rule deleted, no jq: Write to .git/hooks passes"   "$MUT_FS" "$(wg_file Write "$WGP/.git/hooks/pre-push" "$WGP")"
+RUN_PATH=""
+
+echo "== write-guard.sh: awk absent or failing (fails closed for a call that could hold a risk)"
+WGNOAWK="$(mktemp -d)"
+tools_path "$WGNOAWK" sh cat jq readlink
+control "no-awk (write-guard)" "$WGNOAWK" awk sh cat jq
+RUN_PATH="$WGNOAWK"
+expect DENY  "no awk: cp into .git/hooks"               "$WGUARD" "$(wg_bash 'cp x .git/hooks/pre-push' "$WGP")"
+expect DENY  "no awk: find -delete"                     "$WGUARD" "$(wg_bash 'find . -delete' "$WGP")"
+expect DENY  "no awk: git config core.hooksPath"        "$WGUARD" "$(wg_bash 'git config core.hooksPath x' "$WGP")"
+expect DENY  "no awk: git log --output="                "$WGUARD" "$(wg_bash 'git log --output=x' "$WGP")"
+expect ALLOW "no awk: ls src passes with a note"        "$WGUARD" "$(wg_bash 'ls src' "$WGP")"
+expect DENY  "no awk: Write to .git/hooks (file tools need no awk)" "$WGUARD" "$(wg_file Write "$WGP/.git/hooks/pre-push" "$WGP")"
+expect ALLOW "no awk: Write to src/a.js"                "$WGUARD" "$(wg_file Write "$WGP/src/a.js" "$WGP")"
+RUN_PATH=""
+WGFAILAWK="$(mktemp -d)"
+tools_path "$WGFAILAWK" sh cat jq readlink
+printf '#!/bin/sh\nexit 2\n' > "$WGFAILAWK/awk"
+chmod +x "$WGFAILAWK/awk"
+RUN_PATH="$WGFAILAWK"
+expect DENY  "failing awk: cp into .git/hooks"          "$WGUARD" "$(wg_bash 'cp x .git/hooks/pre-push' "$WGP")"
+expect DENY  "failing awk: find -delete"                "$WGUARD" "$(wg_bash 'find . -delete' "$WGP")"
+expect ALLOW "failing awk: ls src passes with a note"   "$WGUARD" "$(wg_bash 'ls src' "$WGP")"
+expect ALLOW "failing awk: git status passes with a note" "$WGUARD" "$(wg_bash 'git status' "$WGP")"
+# C1: when awk fails, a command that could name .git by any spelling the scanner reads is still refused.
+expect DENY  "failing awk: cp into a quoted .g\"i\"t"   "$WGUARD" "$(wg_bash 'cp evil.cfg .g"i"t/config' "$WGP")"
+expect DENY  "failing awk: cp into a single-quoted .g'i't" "$WGUARD" "$(wg_bash "cp evil.cfg .g'i't/config" "$WGP")"
+expect DENY  "failing awk: cp into .gi[t]"              "$WGUARD" "$(wg_bash 'cp evil.cfg .gi[t]/config' "$WGP")"
+expect DENY  "failing awk: cp into .gi?"                "$WGUARD" "$(wg_bash 'cp evil.cfg .gi?/config' "$WGP")"
+expect DENY  "failing awk: ls .[z-a]; cp into .gi[t] (the review example)" "$WGUARD" "$(wg_bash 'ls .[z-a]; cp evil.cfg .gi[t]/config' "$WGP")"
+expect DENY  "failing awk: a backslash spelling .g\\it" "$WGUARD" "$(wg_bash 'cp evil.cfg .g\it/config' "$WGP")"
+expect DENY  "failing awk: a variable that holds .git"  "$WGUARD" "$(wg_bash 'cp evil.cfg $D/config' "$WGP")"
+expect DENY  "failing awk: a brace expansion"           "$WGUARD" "$(wg_bash 'cp evil.cfg .g{i,x}t/config' "$WGP")"
+expect DENY  "failing awk: curl -o attached to .git/config" "$WGUARD" "$(wg_bash 'curl -q -sI -o.git/config http://host' "$WGP")"
+expect DENY  "failing awk: a redirect through a symlink (symlink targets cannot be read)" "$WGUARD" "$(wg_bash 'echo x > link/pre-commit' "$WGP")"
+expect DENY  "failing awk: cp through a symlink"        "$WGUARD" "$(wg_bash 'cp x link/pre-commit' "$WGP")"
+expect DENY  "failing awk: sort -o through a symlink"   "$WGUARD" "$(wg_bash 'sort -o link/pre-commit x' "$WGP")"
+expect DENY  "failing awk: env -S string"               "$WGUARD" "$(wg_bash 'env -S "cp x link/pre-commit"' "$WGP")"
+expect DENY  "failing awk: any command with the cwd inside .git" "$WGUARD" "$(wg_bash 'ls src' "$WGP/.git/hooks")"
+expect DENY  "failing awk: cp with the cwd inside .git/hooks (the review example)" "$WGUARD" "$(wg_bash 'cp evil pre-commit; ls .[z-a]' "$WGP/.git/hooks")"
+RUN_PATH=""
+# An awk that exits 0 and prints nothing (it read the program differently, or crashed quietly) is a failure, not a pass.
+WGEMPTYAWK="$(mktemp -d)"
+tools_path "$WGEMPTYAWK" sh cat jq readlink
+printf '#!/bin/sh\ncat >/dev/null\nexit 0\n' > "$WGEMPTYAWK/awk"
+chmod +x "$WGEMPTYAWK/awk"
+RUN_PATH="$WGEMPTYAWK"
+expect DENY  "empty-output awk (exit 0): cp into a quoted .g\"i\"t is refused" "$WGUARD" "$(wg_bash 'cp evil.cfg .g"i"t/config' "$WGP")"
+expect DENY  "empty-output awk (exit 0): a redirect through a symlink is refused" "$WGUARD" "$(wg_bash 'echo x > link/pre-commit' "$WGP")"
+expect DENY  "empty-output awk (exit 0): cp into .git/hooks is refused" "$WGUARD" "$(wg_bash 'cp x .git/hooks/pre-push' "$WGP")"
+expect ALLOW "empty-output awk (exit 0): ls src passes with a note" "$WGUARD" "$(wg_bash 'ls src' "$WGP")"
+wg_mutant okline -e 's/\[ "\$SAW_OK" = 1 \] || failsafe/true || failsafe/'
+expect ALLOW "OK-line rule deleted, empty-output awk: cp into a quoted .g\"i\"t passes" "$WGM" "$(wg_bash 'cp evil.cfg .g"i"t/config' "$WGP")"
+expect ALLOW "OK-line rule deleted, empty-output awk: a redirect through a symlink passes" "$WGM" "$(wg_bash 'echo x > link/pre-commit' "$WGP")"
+RUN_PATH="$WGFAILAWK"
+wg_mutant awkfail -e 's/\[ "\$AWK_RC" -eq 0 \] || failsafe/true || failsafe/' -e 's/\[ "\$SAW_OK" = 1 \] || failsafe/true || failsafe/'
+expect ALLOW "awk-failure rules deleted, failing awk: cp into a quoted .g\"i\"t passes" "$WGM" "$(wg_bash 'cp evil.cfg .g"i"t/config' "$WGP")"
+wg_mutant meta2 -e 's/if raw_shell_meta "\$fs_text" "\$3"; then/if false; then/'
+expect ALLOW "strict rule deleted, failing awk: cp into a quoted .g\"i\"t passes" "$WGM" "$(wg_bash 'cp evil.cfg .g"i"t/config' "$WGP")"
+expect ALLOW "strict rule deleted, failing awk: ls .[z-a]; cp into .gi[t] passes" "$WGM" "$(wg_bash 'ls .[z-a]; cp evil.cfg .gi[t]/config' "$WGP")"
+expect ALLOW "strict rule deleted, failing awk: a redirect through a symlink passes" "$WGM" "$(wg_bash 'echo x > link/pre-commit' "$WGP")"
+wg_mutant cwdfail -e 's/if \[ "\${CWDGIT:-0}" = 1 \]; then/if false; then/' -e 's/if raw_shell_meta "\$fs_text" "\$3"; then/if false; then/'
+expect ALLOW "cwd rule deleted, failing awk: cp with the cwd inside .git/hooks passes" "$WGM" "$(wg_bash 'cp evil pre-commit; ls .[z-a]' "$WGP/.git/hooks")"
+RUN_PATH=""
+echo "== write-guard.sh: the scanner under each awk that is installed (gawk, mawk, busybox, the one-true-awk)"
+# wg_awk_run <label> <awk binary>: the guard runs with a PATH whose awk is the named binary. Skipped, with a message, when
+# the binary is not here. WG_ORIGINAL_AWK names the one-true-awk (BWK awk, original-awk) when it is not on PATH.
+WGAWKROOT="$(mktemp -d)"
+wg_awk_run() {
+  wal="$1"
+  wab="$2"
+  if [ -z "$wab" ] || [ ! -x "$wab" ]; then
+    printf 'skip  scanner under %s: not installed\n' "$wal"
+    return 0
+  fi
+  wad="$WGAWKROOT/$wal"
+  tools_path "$wad" sh cat jq readlink
+  ln -s "$wab" "$wad/awk"
+  RUN_PATH="$wad"
+  expect DENY  "[$wal] cp into .git/hooks"                      "$WGUARD" "$(wg_bash 'cp x .git/hooks/pre-push' "$WGP")"
+  expect DENY  "[$wal] redirect into .git/hooks"                "$WGUARD" "$(wg_bash 'echo x > .git/hooks/pre-push' "$WGP")"
+  expect DENY  "[$wal] redirect with a descriptor and >|"       "$WGUARD" "$(wg_bash 'echo x 2>| .git/hooks/y' "$WGP")"
+  expect DENY  "[$wal] zsh clobber >!"                          "$WGUARD" "$(wg_bash 'echo x >! .git/hooks/y' "$WGP")"
+  expect DENY  "[$wal] cp into a quoted .g\"i\"t"               "$WGUARD" "$(wg_bash 'cp evil.cfg .g"i"t/config' "$WGP")"
+  expect DENY  "[$wal] inverted range, then cp into .gi[t]"     "$WGUARD" "$(wg_bash 'ls .[z-a]; cp evil.cfg .gi[t]/config' "$WGP")"
+  expect DENY  "[$wal] cwd in .git/hooks, inverted range"       "$WGUARD" "$(wg_bash 'cp evil pre-commit; ls .[z-a]' "$WGP/.git/hooks")"
+  expect DENY  "[$wal] brace expansion that builds .git"        "$WGUARD" "$(wg_bash 'cp x .g{i,x}t/hooks/pre-commit' "$WGP")"
+  expect DENY  "[$wal] sort -o attached to .git/config"         "$WGUARD" "$(wg_bash 'sort -o.git/config x' "$WGP")"
+  expect DENY  "[$wal] uniq IN OUT into .git"                   "$WGUARD" "$(wg_bash 'uniq a .git/config' "$WGP")"
+  expect DENY  "[$wal] curl -sIo attached to .git/config"       "$WGUARD" "$(wg_bash 'curl -q -sIo.git/config http://host' "$WGP")"
+  expect DENY  "[$wal] curl without -q first"                   "$WGUARD" "$(wg_bash 'curl -sI http://localhost' "$WGP")"
+  expect DENY  "[$wal] curl -K"                                 "$WGUARD" "$(wg_bash 'curl -q -K cfg http://localhost' "$WGP")"
+  expect DENY  "[$wal] cp --t .git config (abbreviation)"       "$WGUARD" "$(wg_bash 'cp --t .git config' "$WGP")"
+  expect DENY  "[$wal] sort --o .git/config (abbreviation)"     "$WGUARD" "$(wg_bash 'sort --o .git/config x' "$WGP")"
+  expect DENY  "[$wal] env -S with escaped blanks"              "$WGUARD" "$(wg_bash "env -S 'cp\\_x\\_.git/hooks/y'" "$WGP")"
+  expect DENY  "[$wal] cp into .g(i)t"                          "$WGUARD" "$(wg_bash 'cp pre-commit .g(i)t/hooks' "$WGP")"
+  expect DENY  "[$wal] cp into .g@(i)t"                         "$WGUARD" "$(wg_bash 'cp pre-commit .g@(i)t/hooks' "$WGP")"
+  expect DENY  "[$wal] rg --pre"                                "$WGUARD" "$(wg_bash 'rg --pre sh x' "$WGP")"
+  expect DENY  "[$wal] sort --compress-program"                 "$WGUARD" "$(wg_bash 'sort --compress-program=sh x' "$WGP")"
+  expect DENY  "[$wal] cp into ~/.gitconfig"                    "$WGUARD" "$(wg_bash 'cp x ~/.gitconfig' "$WGP")"
+  expect DENY  "[$wal] git archive -o through a symlink"        "$WGUARD" "$(wg_bash 'git archive -o link/pre-commit HEAD' "$WGP")"
+  expect DENY  "[$wal] \${#x} then a write through a symlink"   "$WGUARD" "$(wg_bash 'echo ${#x}; cp x link/pre-commit' "$WGP")"
+  expect ALLOW "[$wal] curl -q -sI"                             "$WGUARD" "$(wg_bash 'curl -q -sI http://localhost' "$WGP")"
+  expect ALLOW "[$wal] an awk program with braces and a comma"  "$WGUARD" "$(wg_bash "awk '{ print \$1,\$2 }' notes.txt" "$WGP")"
+  expect DENY  "[$wal] cp -rt attached to .git/hooks"           "$WGUARD" "$(wg_bash 'cp -rt.git/hooks x' "$WGP")"
+  expect DENY  "[$wal] env -S string into .git"                 "$WGUARD" "$(wg_bash "env -S 'cp x .git/hooks/y'" "$WGP")"
+  expect DENY  "[$wal] heredoc and a symlink redirect"          "$WGUARD" "$(wg_bash "cat > link/pre-commit <<'EOF'" "$WGP")"
+  expect DENY  "[$wal] subshell after cd into a symlink"        "$WGUARD" "$(wg_bash 'cd link && (cp x pre-commit)' "$WGP")"
+  expect DENY  "[$wal] symlink redirect"                        "$WGUARD" "$(wg_bash 'echo x > link/pre-commit' "$WGP")"
+  expect DENY  "[$wal] cp through a symlink"                    "$WGUARD" "$(wg_bash 'cp x link/pre-commit' "$WGP")"
+  expect DENY  "[$wal] git config core.hooksPath"               "$WGUARD" "$(wg_bash 'git config core.hooksPath x' "$WGP")"
+  expect DENY  "[$wal] git -c alias with --output"              "$WGUARD" "$(wg_bash "git -c alias.l='log --output=x' l" "$WGP")"
+  expect DENY  "[$wal] GIT_CONFIG_PARAMETERS naming hookspath"  "$WGUARD" "$(wg_bash "GIT_CONFIG_PARAMETERS=\"'core.hookspath'='x'\" git status" "$WGP")"
+  expect DENY  "[$wal] cp into rev-parse --git-path"            "$WGUARD" "$(wg_bash 'cp x $(git rev-parse --git-path hooks)/pre-commit' "$WGP")"
+  expect DENY  "[$wal] find -delete"                            "$WGUARD" "$(wg_bash 'find . -delete' "$WGP")"
+  expect DENY  "[$wal] git log --output="                       "$WGUARD" "$(wg_bash 'git log --output=x' "$WGP")"
+  expect DENY  "[$wal] env find -fprint (wrapped)"              "$WGUARD" "$(wg_bash 'env find src -fprint f' "$WGP")"
+  expect DENY  "[$wal] sh -c naming .git"                       "$WGUARD" "$(wg_bash "sh -c 'echo x > .git/hooks/y'" "$WGP")"
+  expect DENY  "[$wal] heredoc in a command naming .git"        "$WGUARD" "$(wg_bash 'cat <<EOF > .git/hooks/y' "$WGP")"
+  expect ALLOW "[$wal] cat .git/HEAD"                           "$WGUARD" "$(wg_bash 'cat .git/HEAD' "$WGP")"
+  expect ALLOW "[$wal] ls .[z-a]"                               "$WGUARD" "$(wg_bash 'ls .[z-a]' "$WGP")"
+  expect ALLOW "[$wal] find . -executable"                      "$WGUARD" "$(wg_bash 'find . -executable' "$WGP")"
+  expect ALLOW "[$wal] sort -o out.txt notes.txt"               "$WGUARD" "$(wg_bash 'sort -o out.txt notes.txt' "$WGP")"
+  expect ALLOW "[$wal] git log --oneline"                       "$WGUARD" "$(wg_bash 'git log --oneline' "$WGP")"
+  expect ALLOW "[$wal] a heredoc with a plain redirect"         "$WGUARD" "$(wg_bash "cat > notes.txt <<'EOF'" "$WGP")"
+  expect ALLOW "[$wal] git commit -m with a quoted .git/hooks"  "$WGUARD" "$(wg_bash "git commit -m 'note about .git/hooks'" "$WGP")"
+  expect ALLOW "[$wal] echo hi > src/a.js"                      "$WGUARD" "$(wg_bash 'echo hi > src/a.js' "$WGP")"
+  expect ALLOW "[$wal] cp x src/a.js"                           "$WGUARD" "$(wg_bash 'cp x src/a.js' "$WGP")"
+  expect DENY  "[$wal] cp -rl .git gl (hard links into .git)"   "$WGUARD" "$(wg_bash 'cp -rl .git gl' "$WGP")"
+  expect DENY  "[$wal] cp -rlt gl .git"                         "$WGUARD" "$(wg_bash 'cp -rlt gl .git' "$WGP")"
+  expect DENY  "[$wal] cp -s \$PWD/.git/config cfg"             "$WGUARD" "$(wg_bash 'cp -s "$PWD"/.git/config cfg' "$WGP")"
+  expect DENY  "[$wal] mv .git/config x"                        "$WGUARD" "$(wg_bash 'mv .git/config x' "$WGP")"
+  expect DENY  "[$wal] cp -l through a symlink to .git"         "$WGUARD" "$(wg_bash 'cp -l link2/config x' "$WGP")"
+  expect DENY  "[$wal] cp into a hard link of .git/config"      "$WGUARD" "$(wg_bash 'cp myconf hl-config' "$WGP")"
+  expect DENY  "[$wal] rsync --link-dest into .git"             "$WGUARD" "$(wg_bash 'rsync -a --link-dest=/p/.git src/ dst/' "$WGP")"
+  expect DENY  "[$wal] cpio -pdl"                               "$WGUARD" "$(wg_bash 'echo .git/config | cpio -pdl out' "$WGP")"
+  expect DENY  "[$wal] cd src && cp x ../hl-config"             "$WGUARD" "$(wg_bash 'cd src && cp x ../hl-config' "$WGP")"
+  expect ALLOW "[$wal] cp -rl src src2"                         "$WGUARD" "$(wg_bash 'cp -rl src src2' "$WGP")"
+  expect ALLOW "[$wal] cp .git/HEAD /tmp/x"                     "$WGUARD" "$(wg_bash 'cp .git/HEAD /tmp/x' "$WGP")"
+  expect ALLOW "[$wal] npx tsc --outDir dist"                   "$WGUARD" "$(wg_bash 'npx tsc --outDir dist' "$WGP")"
+  expect DENY  "[$wal] command cd .git && cp myconf config"     "$WGUARD" "$(wg_bash 'command cd .git && cp myconf config' "$WGP")"
+  expect DENY  "[$wal] builtin cd link; cp x pre-commit"        "$WGUARD" "$(wg_bash 'builtin cd link; cp x pre-commit' "$WGP")"
+  expect DENY  "[$wal] eval cd link; cp x pre-commit"           "$WGUARD" "$(wg_bash 'eval cd link; cp x pre-commit' "$WGP")"
+  expect ALLOW "[$wal] command cd src && cp x y"                "$WGUARD" "$(wg_bash 'command cd src && cp x y' "$WGP")"
+  wg_timed_cases "$wal"
+  RUN_PATH=""
+}
+wg_awk_run gawk "$(command -v gawk)"
+wg_awk_run mawk "$(command -v mawk)"
+wg_awk_run busybox "$(command -v busybox)"
+wg_awk_run original-awk "${WG_ORIGINAL_AWK:-$(command -v original-awk)}"
+echo "== write-guard.sh: input that is not a JSON object"
+expect_raw ALLOW "empty stdin"                          "$WGUARD" ""
+expect_raw DENY  "a string naming .git/hooks"           "$WGUARD" '"cp x .git/hooks/y"'
+expect_raw ALLOW "an array with no risk text"           "$WGUARD" '[1,2]'
+expect_raw DENY  "invalid JSON that names core.hooksPath" "$WGUARD" '{"tool_name":"Bash", core.hooksPath'
+echo "== write-guard.sh: settings.json registers the hook and holds the deny rules"
+SETTINGS="$HOOKS/../settings.json"
+expect_wg_setting() {
+  if jq -e "$2" "$SETTINGS" >/dev/null 2>&1; then
+    PASS=$((PASS + 1))
+    printf 'ok    settings: %s\n' "$1"
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL  settings: %s\n' "$1"
+  fi
+}
+expect_wg_setting "write-guard.sh is registered under PreToolUse" \
+  '[.hooks.PreToolUse[] | select(.matcher == "Edit|Write|MultiEdit|NotebookEdit|Bash") | .hooks[] | select(.command | test("write-guard\\.sh"))] | length == 1'
+expect_wg_setting "write-guard.sh is its own entry (one hook in it)" \
+  '[.hooks.PreToolUse[] | select(any(.hooks[]; .command | test("write-guard\\.sh"))) | .hooks | length] == [1]'
+expect_wg_setting "no allow rule names .git or hooksPath" \
+  '[.permissions.allow[] | select(test("[.]git/|hooksPath|hookspath"))] | length == 0'
+WGRULES='Bash(find * -exec *)
+Bash(find -exec *)
+Bash(find * -execdir *)
+Bash(find -execdir *)
+Bash(find * -ok *)
+Bash(find -ok *)
+Bash(find * -okdir *)
+Bash(find -okdir *)
+Bash(find * -delete)
+Bash(find * -delete *)
+Bash(find -delete)
+Bash(find -delete *)
+Bash(find * -fprint *)
+Bash(find -fprint *)
+Bash(find * -fprint0 *)
+Bash(find -fprint0 *)
+Bash(find * -fprintf *)
+Bash(find -fprintf *)
+Bash(find * -fls *)
+Bash(find -fls *)
+Bash(git log * --output*)
+Bash(git log --output*)
+Bash(git diff * --output*)
+Bash(git diff --output*)
+Bash(git show * --output*)
+Bash(git show --output*)
+Bash(git config * core.hooksPath*)
+Bash(git config core.hooksPath*)
+Bash(git config * core.hookspath*)
+Bash(git config core.hookspath*)
+Bash(git -c core.hooksPath*)
+Bash(git -c core.hookspath*)
+Edit(**/.git/**)
+Bash(cp *.git/*)
+Bash(mv *.git/*)
+Bash(ln *.git/*)
+Bash(install *.git/*)
+Bash(chmod *.git/*)
+Bash(touch *.git/*)
+Bash(tee *.git/*)
+Bash(mkdir *.git/*)'
+while IFS= read -r wgr; do
+  expect_wg_setting "deny rule present: $wgr" ".permissions.deny | index(\"$wgr\") != null"
+done <<WGRULES_EOF
+$WGRULES
+WGRULES_EOF
+# Rules that were dropped on purpose and must not come back: Claude Code applies an Edit rule to every file-editing tool,
+# so a Write rule never matches; the -exec* and -ok* globs also blocked find -executable; the git -C rules with a
+# * after -C matched a commit message that quoted the text.
+expect_wg_setting "no Write(**/.git/**) rule (an Edit rule covers every file-editing tool)" \
+  '[.permissions.deny[] | select(startswith("Write("))] | length == 0'
+expect_wg_setting "no find deny rule ends in a bare -exec*, -ok*, -delete* or -fprint* glob" \
+  '[.permissions.deny[] | select(test("^Bash\\(find .*-(exec|ok|delete|fprint|fls)\\*\\)$"))] | length == 0'
+expect_wg_setting "no git -C deny rule for log, diff, show or config" \
+  '[.permissions.deny[] | select(test("^Bash\\(git -C \\* (log|diff|show|config)"))] | length == 0'
+# A hook that overruns its time limit is not stopped unless the entry says onFailure block, and command text can make a
+# guard slow, so the entry must carry it. Claude Code reads the key from v2.1.295.
+expect_wg_setting "the write-guard hook entry says onFailure block" \
+  '[.hooks.PreToolUse[] | select(any(.hooks[]; .command | test("write-guard\\.sh"))) | .hooks[] | select(.onFailure == "block")] | length == 1'
+expect_wg_setting "the write-guard hook entry keeps its 10 second timeout" \
+  '[.hooks.PreToolUse[] | select(any(.hooks[]; .command | test("write-guard\\.sh"))) | .hooks[] | select(.timeout == 10)] | length == 1'
+# curl is allowed only as curl -q ..., the form the guard accepts (-q first keeps ~/.curlrc from being read).
+expect_wg_setting "the curl allow rules start with -q" \
+  '[.permissions.allow[] | select(startswith("Bash(curl"))] == ["Bash(curl -q -sI:*)", "Bash(curl -q -I:*)"]'
+
+# wg_deny_hit <command>: succeeds when some Bash deny rule in settings.json matches the command. A rule is read the
+# way Claude Code reads it: Bash(prefix:*) matches the prefix as a command or word-bounded prefix, and any other rule
+# is a whole-command pattern where * matches any text. The shell's own case patterns have the same * meaning.
+# This is a model of Claude Code's matcher, written here from its documented rules. It does not run Claude Code's
+# matcher, so a pass here shows what the rules say, not that Claude Code applies them in that way. The hook, not these
+# rules, is the layer this suite proves.
+wg_deny_hit() {
+  wgh="$1"
+  wgall="$(jq -r '.permissions.deny[] | select(startswith("Bash(")) | sub("^Bash\\("; "") | sub("\\)$"; "")' "$SETTINGS")"
+  # A here-document, not a pipe, so the return below leaves this function rather than a subshell.
+  while IFS= read -r wgrule; do
+    case "$wgrule" in
+      *:\*)
+        wgpre="${wgrule%:\*}"
+        case "$wgh" in "$wgpre" | "$wgpre "*) return 0 ;; esac
+        ;;
+      *)
+        case "$wgh" in $wgrule) return 0 ;; esac
+        ;;
+    esac
+  done <<WGALL_EOF
+$wgall
+WGALL_EOF
+  return 1
+}
+echo "== write-guard.sh: the deny rules block the plants and leave routine work alone"
+for wgc in 'find . -delete' 'find src -name x -exec ls +' 'find . -fprint out.txt' 'find -fls o' 'find . -okdir ls +' \
+           'find src -name x -execdir ls +' 'find . -fprint0 o' 'find . -fprintf o %p' 'find . -delete -print' \
+           'git log --output=x' 'git diff -p --output x' 'git show --output=x' \
+           'git config core.hooksPath x' 'git config --global core.hookspath x' 'git -c core.hooksPath=x commit' \
+           'cp x .git/hooks/pre-push' 'cp x a/.git/hooks/y' 'mv x .git/hooks/y' 'ln -s x .git/hooks/y' 'install -m 755 x .git/hooks/y' \
+           'chmod +x .git/hooks/pre-commit' 'touch .git/hooks/y' 'tee .git/hooks/y' 'mkdir -p .git/hooks'; do
+  if wg_deny_hit "$wgc"; then
+    PASS=$((PASS + 1)); printf 'ok    deny rules match: %s\n' "$wgc"
+  else
+    FAIL=$((FAIL + 1)); printf 'FAIL  no deny rule matches: %s\n' "$wgc"
+  fi
+done
+while IFS= read -r wgc; do
+  if wg_deny_hit "$wgc"; then
+    FAIL=$((FAIL + 1)); printf 'FAIL  a deny rule blocks routine work: %s\n' "$wgc"
+  else
+    PASS=$((PASS + 1)); printf 'ok    deny rules leave alone: %s\n' "$wgc"
+  fi
+done <<'WGROUTINE'
+find . -name *.sh
+find . -type f -print
+find src -name x-exec
+find . -executable
+find . -name x -executable -print
+find . -okay
+find . -o -name x
+find .git -type f
+git -C d log --oneline
+git -C repo commit -m note about core.hooksPath and log --output
+git log --oneline
+git log -p -3
+git diff --stat
+git diff HEAD~1
+git show HEAD
+git status
+git config --get user.name
+git config --get core.editor
+git commit -m note
+git commit -F msg.txt
+git add .github .gitignore .claude/missions/2026-12-14-x/PROGRESS.md
+git push -u origin task/x
+cp x .github/workflows/ci.yml
+cp x src/a.js
+mv a b
+mv .claude/missions/2026-12-14-a .claude/missions/2026-12-14-b
+touch .gitignore
+touch .github/CODEOWNERS
+touch .gitattributes
+mkdir -p .claude/missions/2026-12-14-x/qa
+mkdir -p .github/workflows
+chmod +x .claude/hooks/write-guard.sh
+install -m 755 x src/run.sh
+ln -s a b
+tee out.txt
+cat .git/HEAD
+ls .git/hooks
+echo x > .github/a
+WGROUTINE
+rm -rf "$WGROOT" "$WGNOJQ" "$WGNOAWK" "$WGFAILAWK"
+# --- end write-guard.sh ---
 
 # ---------------------------------------------------------------------------------------
 echo "== qa-guard.sh"

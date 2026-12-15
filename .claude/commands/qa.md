@@ -36,7 +36,7 @@ All five must hold. Any one missing is a stop, and you ask the operator. In a he
 
 1. **Reachable target URL.**
    - Read `.claude/qa.conf` whatever the origin. With no conf, or one that doesn't set `QA_ALLOWED_ORIGINS`, only localhost is allowed (`localhost`, `127.0.0.1`, `[::1]`, any port). A set `QA_ALLOWED_ORIGINS` replaces that default, a `QA_BLOCKED_ORIGINS` entry always wins, and an entry without a port matches only its scheme's default port (80 for `http`, 443 for `https`). If the target's origin isn't allowed, only the operator can change the conf, or authorise a step that does; you cannot.
-   - Then, and only then, confirm it resolves with a read-only request, for example `curl -sI <url>`.
+   - Then, and only then, confirm it resolves with a read-only request, for example `curl -q -sI <url>`. The `-q` must be curl's first argument: `write-guard.sh` refuses curl without it.
 
 2. **Design reference or written acceptance criteria.**
    - None supplied is a stop. Never infer what "correct" means.
