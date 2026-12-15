@@ -76,8 +76,10 @@
 #       command names .git). This holds for commands the scanner could not read in full too: a heredoc, a comment,
 #       a substitution or a subshell in a command that names no .git is read tolerantly (see Design), and every
 #       redirect target in its text is checked. In that tolerant read a # starts a comment only at the start of a
-#       word, and an expansion it cannot read is taken whole up to its closing brace, so the # in ${#x} is not a
-#       comment and does not hide the rest of the command.
+#       word, an expansion it cannot read is taken whole up to its closing brace, so the # in ${#x} is not a
+#       comment and does not hide the rest of the command, and a backslash is removed where the shell removes it, so
+#       cp x lin\k/pre-commit is judged as link/pre-commit, cp x hl-confi\g as hl-config, and \cd link and
+#       \builtin cd link as cds.
 #     - an allowed command is given an option that runs a program or reads a config file the hook cannot see: rg
 #       --pre, --pre-glob and --hostname-bin (and RIPGREP_CONFIG_PATH in the command); sort --compress-program and
 #       its abbreviations; curl -K and --config; git push, fetch or pull with --receive-pack, --upload-pack or
@@ -148,8 +150,10 @@
 #      that holds braces and a comma does not trigger. What this costs: a command that names .git (or has a brace
 #      expansion) and also uses a heredoc, comment, substitution, subshell or brace is refused. A command that
 #      triggers on nothing is not refused for its syntax. It is still scanned, tolerantly: ( ) { } read as
-#      separators, a # at the start of a word as a comment (as in the shell), a backslash as an ordinary character,
-#      an expansion it cannot read as a plain $. Every
+#      separators, a # at the start of a word as a comment (as in the shell), a backslash as the shell reads it (an
+#      unquoted one is removed and the next character taken literally, a backslash and a newline are removed
+#      together, and inside double quotes one is removed before $ ` " and \), an expansion it cannot read as a plain
+#      $. Every
 #      redirect target found by that scan, and by a second pass that ignores quoting altogether, is checked for a
 #      symlink into .git, so cat > link/pre-commit <<'EOF', echo x > link/pre-commit # note, echo "$(date)" >
 #      link/pre-commit and cd link && (cp x pre-commit) are judged like their plain forms.
@@ -222,7 +226,11 @@
 #     -c '...', and the like) is not read when the command names none of the triggers: a write through a symlink or
 #     hard link inside it (sh -c 'cp x link/pre-commit'), and a cd inside it (sh -c 'cd link; cp x pre-commit',
 #     eval 'cd link'; cp x pre-commit), are not seen. eval with plain words (eval cd link) is read for its cd. With a
-#     trigger in the command the runner is refused. Not accepted: recorded for the operator to decide.
+#     trigger in the command the runner is refused. Accepted by the operator (2026-12-15). The control for this gap
+#     is the permission prompt: no runner or wrapper is pre-allowed (the allow list in .claude/settings.json names
+#     none of them on 2026-12-15), so the operator sees each such command before it runs. A settings allow rule for any runner or wrapper (sh, bash, eval, python, env, xargs, timeout and the
+#     others in the Runners and wrapper lists) would let such a command run unseen, and so reopens this gap; such a
+#     rule needs the same decision again.
 #   - A program run from disk (a script, a make target, a package script) is not read. A script that writes a hook
 #     is not seen. make and the interpreters in the runner list are refused only when the command names a risk.
 #   - Bash targets are judged for write-capable commands in the list above, for sort, uniq and tree as described,
@@ -259,7 +267,8 @@
 #     .git other than config and hooks, and the paths a command names only through an expansion or glob. The check
 #     needs test -ef, which dash, bash, busybox sh, ksh and zsh have; a shell without it makes the check pass.
 #   - cd. A relative target after a cd is judged against each cd directory, read against .cwd and against the cd
-#     before it, and a cd behind a wrapper (command cd, builtin cd, time cd) is read as a cd. Not followed: a cd
+#     before it, and a cd behind a wrapper (command cd, builtin cd, time cd) or spelled with a backslash (\cd,
+#     \builtin cd) is read as a cd. Not followed: a cd
 #     whose target is an expansion or a glob (refused in a command that names .git), cd - and popd, a CDPATH entry,
 #     a bare cd (to $HOME) and cd ~user/... (a word starting ~ other than ~ and ~/ is read as a relative name), and a
 #     cd inside a runner's inline code (above). A chain of cds that branch through subshells is read as one chain,
@@ -1140,7 +1149,15 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
         if (nq > 1000) found("the command has more than 1000 quoted parts, which is more than the guard will read; run the work in smaller commands")
         continue
       }
-      if (ch == "\\") refuse("a backslash")
+      if (ch == "\\") {
+        refuse("a backslash")
+        # Tolerant reading, as the shell reads it: inside double quotes a backslash is removed before $ ` " \ and a
+        # newline (the newline goes too), and kept before any other character. So "a\"b" stays one quoted part.
+        if (nx == "\n") { i++; continue }
+        if (nx == "$" || nx == "`" || nx == "\"" || nx == "\\") { qt = qt nx; i++; continue }
+        qt = qt ch
+        continue
+      }
       if (ch == "`") refuse("a backtick")
       if (ch == "$") {
         k = dollar_len(c, i)
@@ -1151,7 +1168,20 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
       qt = qt ch
       continue
     }
-    if (ch == "\\") refuse("a backslash")
+    if (ch == "\\") {
+      refuse("a backslash")
+      # Tolerant reading, as the shell reads it: an unquoted backslash is removed and the character after it is taken
+      # literally, so lin\k/pre-commit is the path link/pre-commit and \cd is the command cd. The character becomes a
+      # one-character quoted part (the marker a single quote makes), so unq gives the text the shell passes and an
+      # escaped * $ ; or > is not read as a glob, an expansion, a separator or a redirect. A backslash and a newline
+      # are removed together (a line continuation). A backslash at the very end is kept.
+      if (nx == "\n") { i++; continue }
+      if (i < n) {
+        nq++; QT[nq] = nx; QD[nq] = 0; sk = sk "Q\001" nq "\002"; i++
+        if (nq > 1000) found("the command has more than 1000 quoted parts, which is more than the guard will read; run the work in smaller commands")
+        continue
+      }
+    }
     if (ch == "`") refuse("a backtick")
     if (ch == "#") {
       refuse("a comment: a # outside quotes")

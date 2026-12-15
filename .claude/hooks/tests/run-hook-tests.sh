@@ -4099,6 +4099,108 @@ wg_mutant hopbudget -e 's/^PH_MAX=128$/PH_MAX=100000/'
 wg_flip "40 targets through an 8-hop symlink chain"    "$WGM" "$WGP" "$WGCH40"
 wg_flip "cd into an 8-hop chain, then 31 relative targets" "$WGM" "$WGP" "cd chain0; $WGT31"
 
+# Polish step (review of the fifth commit, W-A): in a command that does not trigger, a backslash is read as the shell
+# reads it, so it cannot hide a symlink, a hard link or a cd from the checks.
+echo "== write-guard.sh: Bash, a backslash outside quotes is removed as the shell removes it (W-A)"
+wg_list DENY "$WGP" <<'WGD50'
+cp x lin\k/pre-commit
+cp x \link/pre-commit
+cp x hl-confi\g
+\cd link; cp x pre-commit
+\builtin cd link; cp x pre-commit
+\command cd link && touch pre-commit
+c\d link && cp x pre-commit
+\c\p x link/pre-commit
+echo x | tee lin\k/pre-commit
+cp -l hl-confi\g x
+WGD50
+wg_list ALLOW "$WGP" <<'WGA50'
+cp x "lin\k/pre-commit"
+cp x 'lin\k/pre-commit'
+cp x src/a\ b.js
+cp x src/a\*.js
+echo a\;b > src/out.txt
+printf '%s\n' a\$b > src/o.txt
+echo "a\"b" > src/o.txt
+ls lin\k
+cat hl-confi\g
+grep a\.b src
+\cd src && cp x y
+WGA50
+# A line continuation (backslash, newline) inside a word is removed with the newline.
+expect DENY  "a line continuation inside lin\\k/pre-commit"   "$WGUARD" "$(wg_bash "$(printf 'cp x lin\\\nk/pre-commit')" "$WGP")"
+expect ALLOW "a line continuation between words"              "$WGUARD" "$(wg_bash "$(printf 'cp x \\\nsrc/a.js')" "$WGP")"
+expect_reason "the backslash form names the path the shell writes" "$WGUARD" "$(wg_bash 'cp x lin\k/pre-commit' "$WGP")" "(link/pre-commit)"
+# Mutation control: the unquoted backslash kept as an ordinary character again (the old tolerant read).
+wg_mutant backslash -e 's/^      if (i < n) {$/      if (0) {/'
+wg_flip "cp x lin\\k/pre-commit"                    "$WGM" "$WGP" 'cp x lin\k/pre-commit'
+wg_flip "cp x hl-confi\\g"                          "$WGM" "$WGP" 'cp x hl-confi\g'
+wg_flip "\\cd link; cp x pre-commit"                "$WGM" "$WGP" '\cd link; cp x pre-commit'
+wg_flip "\\builtin cd link; cp x pre-commit"        "$WGM" "$WGP" '\builtin cd link; cp x pre-commit'
+
+echo "== hooks: no apostrophe inside a single-quoted awk program (W-B, a static check of the committed files)"
+# A hook that holds its awk program in single quotes (NAME=' on a line of its own, up to a line that is a lone ')
+# breaks when a line inside holds an apostrophe: the quote closes early. Two apostrophes balance, so sh -n still
+# passes and only the program is cut in two, and a write-guard broken this way refuses every tool call (its entry
+# says onFailure block). awk_quote_check prints the number of program blocks, or FAIL lines, and exits 1 on any.
+awk_quote_check() {
+  awk -v q="'" '
+    inb && $0 == q { inb = 0; next }
+    inb { if (index($0, q) > 0) { print "FAIL line " NR ": " $0; bad = 1 }; next }
+    $0 ~ ("^[A-Z_]+=" q "$") { inb = 1; nb++ }
+    END { if (inb) { print "FAIL a program block never closes"; bad = 1 }; print nb + 0; exit bad }
+  ' "$1"
+}
+# awk_quote_expect <ok|bad> <label> <file> <min blocks>: ok needs a clean check and at least <min blocks> blocks
+# (so a check that found nothing cannot pass); bad needs the check to fail.
+awk_quote_expect() {
+  aq_out="$(awk_quote_check "$3")"
+  aq_rc=$?
+  aq_n="$(printf '%s\n' "$aq_out" | tail -n 1)"
+  if [ "$1" = ok ] && [ "$aq_rc" -eq 0 ] && [ "$aq_n" -ge "$4" ]; then
+    PASS=$((PASS + 1)); printf 'ok    %s (%s program blocks)\n' "$2" "$aq_n"
+  elif [ "$1" = bad ] && [ "$aq_rc" -ne 0 ]; then
+    PASS=$((PASS + 1)); printf 'ok    %s (refused, as it must be)\n' "$2"
+  else
+    FAIL=$((FAIL + 1)); printf 'FAIL  %s: want %s, rc=%s, output: %s\n' "$2" "$1" "$aq_rc" "$aq_out"
+  fi
+}
+awk_quote_expect ok "write-guard.sh: no apostrophe in AWK_WG"               "$HOOKS/write-guard.sh" 1
+awk_quote_expect ok "orchestrator-guard.sh: no apostrophe in AWK_MAIN"      "$HOOKS/orchestrator-guard.sh" 1
+for aq_f in "$HOOKS"/*.sh; do
+  case "$aq_f" in */write-guard.sh | */orchestrator-guard.sh) continue ;; esac
+  awk_quote_expect ok "${aq_f##*/}: no apostrophe in any single-quoted awk program" "$aq_f" 0
+done
+# Negative controls, one for every hook that holds a single-quoted awk program (write-guard.sh, orchestrator-guard.sh,
+# gh-guard.sh and push-guard.sh today): a copy with one comment line holding an apostrophe pair put on the first line
+# inside its first program. sh -n passes on such a copy (the pair balances), which is why the static check is needed.
+# write-guard.sh and orchestrator-guard.sh must be among the hooks controlled, so the loop cannot pass by finding none.
+AQD="$(mktemp -d)"
+aq_seen=""
+for aq_f in "$HOOKS"/*.sh; do
+  aq_n="$(awk_quote_check "$aq_f" | tail -n 1)"
+  [ "$aq_n" -ge 1 ] 2>/dev/null || continue
+  aq_b="${aq_f##*/}"
+  aq_seen="$aq_seen $aq_b"
+  awk -v q="'" -v line="# the shell's directory and the shell's cwd" \
+    '{ print } !done && $0 ~ ("^[A-Z_]+=" q "$") { print line; done = 1 }' "$aq_f" > "$AQD/$aq_b"
+  if cmp -s "$AQD/$aq_b" "$aq_f"; then
+    FAIL=$((FAIL + 1)); printf 'FAIL  negative control for %s: the edit changed nothing\n' "$aq_b"
+  elif "$SH" -n "$AQD/$aq_b" 2>/dev/null; then
+    PASS=$((PASS + 1)); printf 'ok    negative control for %s parses under sh -n (so sh -n cannot catch it)\n' "$aq_b"
+  else
+    FAIL=$((FAIL + 1)); printf 'FAIL  negative control for %s does not parse; it no longer shows what sh -n misses\n' "$aq_b"
+  fi
+  awk_quote_expect bad "negative control: an apostrophe pair inside the awk program of $aq_b" "$AQD/$aq_b" 1
+done
+for aq_b in write-guard.sh orchestrator-guard.sh; do
+  case " $aq_seen " in
+    *" $aq_b "*) PASS=$((PASS + 1)); printf 'ok    %s has a negative control\n' "$aq_b" ;;
+    *) FAIL=$((FAIL + 1)); printf 'FAIL  %s has no negative control (no awk program block found)\n' "$aq_b" ;;
+  esac
+done
+rm -rf "$AQD"
+
 echo "== orchestrator-guard.sh and write-guard.sh on the same curl command (N2): the QA reachability check passes both"
 # wg_cross <orch want> <write want> <command>: the same orchestrator call (no agent_id) through both guards. A Bash call
 # runs only when every hook allows it, so the reachability check needs ALLOW from both.
