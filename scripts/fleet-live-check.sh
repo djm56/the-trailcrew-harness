@@ -27,6 +27,10 @@
 #             status done, and at least one mission folder that did not exist before the
 #             run holds a DEBRIEF.md. Prints each such new folder. A done run with no new
 #             DEBRIEF folder is FAIL.
+#             Limitation: the done check accepts any new mission folder with a DEBRIEF.md.
+#             It cannot tell that folder from one written by another session that uses
+#             this checkout during the run. Run it only when no other session uses this
+#             checkout, and confirm the printed folder is this run's.
 #   - block:  the brief has two incompatible requirements and no default. PASS when exit 0,
 #             status blocked and a non-empty question. Prints the question and gate_class.
 #   - resume: writes an answer file (source donovan, choosing the first requirement) and
