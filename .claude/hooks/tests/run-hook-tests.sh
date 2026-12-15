@@ -4389,24 +4389,36 @@ wg_mutant tildeseen -e 's/return (raw ~ \/(^|\[=:\])~\/)/return 0/'
 WGTS="$WGM"
 wg_mutant cdseen -e 's/cdseen = 1$/cdseen = 0/'
 WGCS="$WGM"
+# Since senior fix round 1 (review 2.4 C-1), the builtins below (export, declare, typeset, local, readonly, read,
+# printf -v, unset, let) are refused by the setter rule as well as by the literal-name rule, so their mutation control
+# deletes both rules.
+wg_mutant homeboth -e 's/if (hnamed \&\& (tseen || cdseen))/if (0)/' -e 's/if ((tseen || cdseen) \&\& (nsetter || cplx))/if (0)/'
+WGHB="$WGM"
+wg_mutant homeset -e 's/if ((tseen || cdseen) \&\& (nsetter || cplx))/if (0)/'
+WGHS0="$WGM"
 wg_flip "HOME= then a ~ target"                               "$WGHN" "$TLC3" 'HOME=/tmp/zz; cp x ~/f'
 wg_flip "HOME= pointing into .git/hooks, then ~/pre-commit (the review case)" "$WGHN" "$TLC3" "HOME=$WGP/.git/hooks; cp x ~/pre-commit"
 wg_flip "PWD= then a ~+ target"                               "$WGHN" "$TLC3" 'PWD=/tmp/zz; cp x ~+/f'
 wg_flip "PWD= pointing into .git/hooks, then ~+/pre-commit (the review case)" "$WGHN" "$TLC3" "PWD=$WGP/.git/hooks; cp x ~+/pre-commit"
 wg_flip "HOME= as a prefix of the writing command"            "$WGHN" "$TLC3" 'HOME=/tmp/zz cp x ~/f'
 wg_flip "HOME+= then a ~ target"                              "$WGHN" "$TLC3" 'HOME+=/zz; cp x ~/f'
-wg_flip "export HOME= then a ~ target"                        "$WGHN" "$TLC3" 'export HOME=/tmp/zz; cp x ~/f'
-wg_flip "export with a quoted assignment"                     "$WGHN" "$TLC3" 'export "HOME=/tmp/zz"; cp x ~/f'
-wg_flip "declare -x HOME="                                    "$WGHN" "$TLC3" 'declare -x HOME=/tmp/zz; cp x ~/f'
-wg_flip "typeset HOME="                                       "$WGHN" "$TLC3" 'typeset HOME=/tmp/zz; cp x ~/f'
-wg_flip "local HOME="                                         "$WGHN" "$TLC3" 'local HOME=/tmp/zz; cp x ~/f'
-wg_flip "readonly HOME="                                      "$WGHN" "$TLC3" 'readonly HOME=/tmp/zz; cp x ~/f'
+wg_flip "export HOME= then a ~ target"                        "$WGHB" "$TLC3" 'export HOME=/tmp/zz; cp x ~/f'
+wg_flip "export with a quoted assignment"                     "$WGHB" "$TLC3" 'export "HOME=/tmp/zz"; cp x ~/f'
+wg_flip "declare -x HOME="                                    "$WGHB" "$TLC3" 'declare -x HOME=/tmp/zz; cp x ~/f'
+wg_flip "typeset HOME="                                       "$WGHB" "$TLC3" 'typeset HOME=/tmp/zz; cp x ~/f'
+wg_flip "local HOME="                                         "$WGHB" "$TLC3" 'local HOME=/tmp/zz; cp x ~/f'
+wg_flip "readonly HOME="                                      "$WGHB" "$TLC3" 'readonly HOME=/tmp/zz; cp x ~/f'
+wg_flip "let HOME= (review 2.4 S-5)"                          "$WGHB" "$TLC3" 'let HOME=1; cp x ~/f'
 wg_flip "for HOME in"                                         "$WGHN" "$TLC3" 'for HOME in /tmp/zz; do cp x ~/f; done'
-wg_flip "read HOME"                                           "$WGHN" "$TLC3" 'read HOME; cp x ~/f'
-wg_flip "read -r HOME"                                        "$WGHN" "$TLC3" 'read -r HOME; cp x ~/f'
-wg_flip "printf -v HOME"                                      "$WGHN" "$TLC3" 'printf -v HOME %s /tmp/zz; cp x ~/f'
-wg_flip "printf -vHOME"                                       "$WGHN" "$TLC3" 'printf -vHOME %s /tmp/zz; cp x ~/f'
-wg_flip "unset HOME"                                          "$WGHN" "$TLC3" 'unset HOME; cp x ~/f'
+wg_flip "read HOME"                                           "$WGHB" "$TLC3" 'read HOME; cp x ~/f'
+wg_flip "read -r HOME"                                        "$WGHB" "$TLC3" 'read -r HOME; cp x ~/f'
+wg_flip "printf -v HOME"                                      "$WGHB" "$TLC3" 'printf -v HOME %s /tmp/zz; cp x ~/f'
+wg_flip "printf -vHOME"                                       "$WGHB" "$TLC3" 'printf -vHOME %s /tmp/zz; cp x ~/f'
+wg_flip "unset HOME"                                          "$WGHB" "$TLC3" 'unset HOME; cp x ~/f'
+# The literal-name rule on its own, with no setter builtin: getopts and mapfile are setters, but the bare name HOME as
+# a word is caught by rule 1 too; with only the setter rule deleted, these are still refused.
+expect DENY  "getopts x HOME is refused with the setter rule deleted (literal name)" "$WGHS0" "$(wg_bash 'getopts x HOME; cp x ~/f' "$TLC3")"
+expect DENY  "mapfile HOME is refused with the setter rule deleted (literal name)"   "$WGHS0" "$(wg_bash 'mapfile HOME < f; cp x ~/f' "$TLC3")"
 wg_flip "OLDPWD= then a ~- word (a read, so the ~- refusal does not apply)" "$WGHN" "$TLC3" 'OLDPWD=/tmp/zz; cat ~-/f'
 wg_flip "OLDPWD= then cd -"                                   "$WGHN" "$TLC3" 'OLDPWD=/tmp/zz; cd -'
 wg_flip "HOME= then a redirect to ~/x"                        "$WGHN" "$TLC3" 'HOME=/tmp/zz; echo x > ~/f'
@@ -4430,11 +4442,103 @@ expect ALLOW "echo \$HOME ~/x passes (HOME is read, not set)"                "$W
 expect ALLOW "cp x \"\$HOME/f\" passes (HOME is read, not set)"              "$WGUARD" "$(wg_bash 'cp x "$HOME/f"' "$TLC3")"
 expect ALLOW "git commit -m 'HOME' passes"                                   "$WGUARD" "$(wg_bash "git commit -m 'HOME'" "$TLC3")"
 expect ALLOW "git commit -m 'PWD and OLDPWD' passes"                         "$WGUARD" "$(wg_bash "git commit -m 'PWD and OLDPWD'" "$TLC3")"
-expect ALLOW "git commit -m 'set HOME=x then cd ~/y' passes (quoted text only)" "$WGUARD" "$(wg_bash "git commit -m 'set HOME=x then cd ~/y'" "$TLC3")"
+# Review 2.4 W-2: this passes because the quoted message is one word that sets no name, and the command holds no tilde
+# word (the ~ is inside the quotes) and no cd (cd is inside the quotes too).
+expect ALLOW "git commit -m 'set HOME=x then cd ~/y' passes (one quoted word: no name set, no tilde word, no cd)" "$WGUARD" "$(wg_bash "git commit -m 'set HOME=x then cd ~/y'" "$TLC3")"
 expect ALLOW "HOME= with no ~ word and no cd passes"                         "$WGUARD" "$(wg_bash 'HOME=/tmp/zz; cp x y' "$TLC3")"
 expect ALLOW "HOMEDIR= with a ~ target passes (another name)"                "$WGUARD" "$(wg_bash 'HOMEDIR=/tmp/zz; cp x ~/f' "$TLC3")"
 expect ALLOW "unread syntax with a ~ and no HOME, PWD or OLDPWD passes"      "$WGUARD" "$(wg_bash 'echo $(true) ~/f' "$TLC3")"
 expect ALLOW "unread syntax with HOME and no ~ passes"                       "$WGUARD" "$(wg_bash 'echo $HOME $(true)' "$TLC3")"
+# Review 2.4 S-5: a tilde only after a colon is a tilde word too.
+wg_flip "a tilde only after a colon makes HOME= refuse"       "$WGTS" "$TLC3" 'HOME=/tmp/zz; cat a:~/f'
+
+echo "== write-guard.sh: a ~ word or a cd next to any way to set a variable by a computed name is refused (senior fix round 1, review 2.4 C-1, W-1, W-2, S-5)"
+# Bash assigns to a name held in a variable (v=HOME; printf -v "$v" ...), through a nameref (declare -n r=HOME), through
+# quoted code (eval, trap, source) and through arithmetic ((( )), $(( )), $[ ], [[ -eq ]], ${x:OFF}, a[SUB]=x). The
+# setter rule refuses the route, not the name: each case below holds no literal HOME, PWD or OLDPWD the literal-name rule
+# could see, and the cases with syntax the guard does not read in full build the name from two parts, so the
+# unread-syntax rule (which matches the text HOME or PWD) does not fire either. Each detector has its own mutant.
+wg_mutant nsetoff -e 's/^  split("read mapfile readarray declare[^"]*", a, " ")$/  split("zzz", a, " ")/'
+WGNS="$WGM"
+wg_mutant evalq -e 's/if (index(w\[k\], "\\001") > 0) nsetter = 1/if (0) nsetter = 1/'
+WGEV="$WGM"
+wg_mutant optset -e's/if ((name in OPTSET) \&\& cc < nw)/if (0)/'
+WGOS="$WGM"
+wg_mutant dynset -e 's/{ dyn_cmd = 1; nsetter = 1; continue }/{ dyn_cmd = 1; continue }/' -e 's/{ nsetter = 1; continue }/{ continue }/'
+WGDS="$WGM"
+wg_mutant cplxexp -e 's/if (nx == "{" || nx == "\[" || substr(c, i + 1, 2) == "((") cplx = 1/if (0) cplx = 1/'
+WGCX="$WGM"
+wg_mutant dparen -e 's/if (ch == "(" \&\& nx == "(") cplx = 1/if (0) cplx = 1/'
+WGDP="$WGM"
+wg_mutant arith -e 's/if (nx == "{" || nx == "\[" || substr(c, i + 1, 2) == "((") cplx = 1/if (0) cplx = 1/' -e 's/if (ch == "(" \&\& nx == "(") cplx = 1/if (0) cplx = 1/'
+WGAR="$WGM"
+wg_mutant dbl -e 's/if (dbl \&\& aop) nsetter = 1/if (0) nsetter = 1/'
+WGDB="$WGM"
+# The review case, and the whole rule deleted.
+wg_flip "printf -v through a name in a variable (the review case)" "$WGHS0" "$TLC3" 'v=HOME; d=.gi; e=t; printf -v "$v" %s "/repo/$d$e/hooks"; cp x ~/pre-commit'
+wg_flip "eval with an expansion that assigns"                 "$WGHS0" "$TLC3" 'v=HOME; eval "$v=/tmp/zz"; cp x ~/f'
+wg_flip "command export with a name in a variable"            "$WGHS0" "$TLC3" 'v=HOME; command export "$v=/tmp/zz"; cp x ~/f'
+# Setter builtins, whatever their operand.
+wg_flip "read into a name in a variable"                      "$WGNS" "$TLC3" 'v=HOME; read "$v" < f; cp x ~/f'
+wg_flip "mapfile into a name in a variable"                   "$WGNS" "$TLC3" 'v=HOME; mapfile -t "$v" < f; cp x ~/f'
+wg_flip "readarray into a name in a variable"                 "$WGNS" "$TLC3" 'v=HOME; readarray -t "$v" < f; cp x ~/f'
+wg_flip "declare with a name in a variable"                   "$WGNS" "$TLC3" 'v=HOME; declare "$v=/tmp/zz"; cp x ~/f'
+wg_flip "typeset with a name in a variable"                   "$WGNS" "$TLC3" 'v=HOME; typeset "$v=/tmp/zz"; cp x ~/f'
+wg_flip "local with a name in a variable"                     "$WGNS" "$TLC3" 'v=HOME; local "$v=/tmp/zz"; cp x ~/f'
+wg_flip "export with a name in a variable"                    "$WGNS" "$TLC3" 'v=HOME; export "$v=/tmp/zz"; cp x ~/f'
+wg_flip "readonly with a name in a variable"                  "$WGNS" "$TLC3" 'v=HOME; readonly "$v=/tmp/zz"; cp x ~/f'
+wg_flip "unset with a name in a variable"                     "$WGNS" "$TLC3" 'v=HOME; unset "$v"; cp x ~/f'
+wg_flip "getopts into a name in a variable"                   "$WGNS" "$TLC3" 'v=HOME; getopts x "$v"; cp x ~/f'
+wg_flip "let with a name in a variable"                       "$WGNS" "$TLC3" 'v=HOME; let "$v=1"; cp x ~/f'
+wg_flip "declare -n r=HOME (a nameref)"                       "$WGNS" "$TLC3" 'declare -n r=HOME; r=/tmp/zz; cp x ~/f'
+wg_flip "local -n r=HOME (a nameref)"                         "$WGNS" "$TLC3" 'local -n r=HOME; r=/tmp/zz; cp x ~/f'
+# Review 2.4 W-1: the quoted-assignment pattern of homename() is gone; eval with quoted or escaped code is refused by
+# the setter rule instead, and these flip on the eval mutant. eval with plain words is read as a command and passes.
+wg_flip "eval with quoted code that assigns HOME (review 2.4 W-1)" "$WGEV" "$TLC3" "eval 'x=1; HOME=/tmp/zz'; cp x ~/f"
+# The name is escaped too (HO\ME), so the text HOME is not there for the unread-syntax rule to match.
+wg_flip "eval with an escaped ; before an assignment"         "$WGEV" "$TLC3" 'eval x\;HO\ME=/tmp/zz; cp x ~/f'
+wg_flip "eval with a quoted cd, then a ~ target"              "$WGEV" "$TLC3" 'eval "cd sub"; cp x ~/f'
+expect ALLOW "eval with plain words and a ~ target passes"    "$WGUARD" "$(wg_bash 'eval cd sub; cp x ~/f' "$TLC3")"
+wg_flip "source a file, then a ~ target"                      "$WGNS" "$TLC3" 'source ./env.sh; cp x ~/f'
+wg_flip ". a file, then a cd"                                 "$WGNS" "$TLC3" '. ./env.sh; cd sub'
+wg_flip "trap with code in a variable"                        "$WGNS" "$TLC3" 't=x; trap "$t" DEBUG; cp x ~/f'
+wg_flip "PWD through a name in a variable, then ~+"           "$WGNS" "$TLC3" 'v=PWD; export "$v=/tmp/zz"; cp x ~+/f'
+wg_flip "OLDPWD through a name in a variable, then cd -"      "$WGNS" "$TLC3" 'v=OLDPWD; export "$v=/tmp/zz"; cd -'
+wg_flip "HOME through a name in a variable, then a bare cd"   "$WGNS" "$TLC3" 'v=HOME; export "$v=/tmp/zz"; cd'
+# Builtins that set a name only through an option.
+wg_flip "printf -v with braces around the variable"           "$WGOS" "$TLC3" 'v=HOME; printf -v "${v}" %s /tmp/zz; cp x ~/f'
+wg_flip "printf with its option in a variable"                "$WGOS" "$TLC3" 'o=-v; v=HOME; printf "$o" "$v" %s /tmp/zz; cp x ~/f'
+wg_flip "wait -p into a name in a variable"                   "$WGOS" "$TLC3" 'v=HOME; wait -p "$v"; cp x ~/f'
+# A command word that is an expansion, on its own or after a wrapper.
+wg_flip "the builtin is an expansion"                         "$WGDS" "$TLC3" 'c=declare; v=HOME; $c "$v=/tmp/zz"; cp x ~/f'
+wg_flip "builtin with an expansion as the command"            "$WGDS" "$TLC3" 'c=declare; v=HOME; builtin "$c" "$v=/tmp/zz"; cp x ~/f'
+# Arithmetic and ${...}.
+wg_flip "\${x:OFFSET} arithmetic that assigns"                "$WGCX" "$TLC3" 'v=HO; w=ME; x=abc; echo "${x:$v$w=0}"; cp x ~/f'
+wg_flip "\${!u:=x} default through a name in a variable"      "$WGCX" "$TLC3" 'v=HO; w=ME; u=$v$w; : "${!u:=/tmp/zz}"; cp x ~/f'
+wg_flip "\${a[SUBSCRIPT]} arithmetic that assigns"            "$WGCX" "$TLC3" 'v=HO; w=ME; echo "${a[$v$w=0]}"; cp x ~/f'
+wg_flip "\$[ ] arithmetic that assigns"                       "$WGCX" "$TLC3" 'v=HO; w=ME; echo $[ $v$w = 1 ]; cp x ~/f'
+# x = first, so the expansion is not the first word inside the parentheses (where it would count as a command word).
+wg_flip "(( )) arithmetic that assigns"                       "$WGDP" "$TLC3" 'v=HO; w=ME; (( x = $v$w = 1 )); cp x ~/f'
+wg_flip "a C-style for, then a cd"                            "$WGDP" "$TLC3" 'for (( i = 0; i < 1; i++ )); do cd sub; done'
+wg_flip "\$(( )) arithmetic that assigns"                     "$WGAR" "$TLC3" 'v=HO; w=ME; echo $(( x = $v$w = 1 )); cp x ~/f'
+wg_flip "[[ -eq ]] arithmetic that assigns"                   "$WGDB" "$TLC3" 'v=HOME; [[ 1 -eq $v=1 ]]; cp x ~/f'
+wg_flip "[[ -v a[SUBSCRIPT] ]] arithmetic that assigns"       "$WGDB" "$TLC3" 'v=HO; w=ME; [[ -v a[$v$w=0] ]]; cp x ~/f'
+# An array element assignment is a command word with a [ in it (a glob), so the command-word detector refuses it.
+wg_flip "an array element assignment whose subscript assigns" "$WGDS" "$TLC3" 'v=HO; w=ME; a[$v$w=0]=x; cp x ~/f'
+wg_flip "a quoted subscript that assigns"                     "$WGDS" "$TLC3" 'v=HO; w=ME; a["$v$w=0"]=x; cp x ~/f'
+# What still passes: no tilde word and no cd, or no setter.
+expect ALLOW "printf with a format first, after a cd, passes"                "$WGUARD" "$(wg_bash "cd sub && printf '%s' a" "$TLC3")"
+expect ALLOW "printf -- -v (the -v is the format), then a ~ read, passes"    "$WGUARD" "$(wg_bash 'printf -- -v; cat ~/x' "$TLC3")"
+expect ALLOW "printf -v with no ~ word and no cd passes"                     "$WGUARD" "$(wg_bash 'printf -v x %s y; cat y' "$TLC3")"
+expect ALLOW "export with no ~ word and no cd passes"                        "$WGUARD" "$(wg_bash 'export X=1; cp x y' "$TLC3")"
+expect ALLOW "a VAR=value prefix with another name and a ~ target passes"    "$WGUARD" "$(wg_bash 'FOO=1 cp x ~/f' "$TLC3")"
+expect ALLOW "a command substitution next to a ~ target passes"              "$WGUARD" "$(wg_bash 'cp x ~/backup-$(date +%F)' "$TLC3")"
+expect ALLOW "[[ -f ]] (no arithmetic) next to a ~ word passes"              "$WGUARD" "$(wg_bash '[[ -f ~/x ]] && cat ~/x' "$TLC3")"
+expect ALLOW "\$(( )) with no ~ word and no cd passes"                       "$WGUARD" "$(wg_bash 'echo $(( 1 + 2 ))' "$TLC3")"
+expect ALLOW "a quoted message holding '; HOME=' with a ~ target passes (it sets nothing)" "$WGUARD" "$(wg_bash "git commit -m 'a; HOME=/x' && cp y ~/f" "$TLC3")"
+# Over-refusals, by design (the operand is not read): recorded so a change to them is seen.
+expect DENY  "cd sub && export X=1 is refused (over-refuses)"                "$WGUARD" "$(wg_bash 'cd sub && export X=1' "$TLC3")"
+expect DENY  "echo \${#x} ~/f is refused (over-refuses)"                     "$WGUARD" "$(wg_bash 'echo ${#x} ~/f' "$TLC3")"
 
 echo "== orchestrator-guard.sh and write-guard.sh on the same curl command (N2): the QA reachability check passes both"
 # wg_cross <orch want> <write want> <command>: the same orchestrator call (no agent_id) through both guards. A Bash call
@@ -5004,6 +5108,17 @@ wg_awk_run() {
   expect DENY  "[$wal] builtin cd link; cp x pre-commit"        "$WGUARD" "$(wg_bash 'builtin cd link; cp x pre-commit' "$WGP")"
   expect DENY  "[$wal] eval cd link; cp x pre-commit"           "$WGUARD" "$(wg_bash 'eval cd link; cp x pre-commit' "$WGP")"
   expect ALLOW "[$wal] command cd src && cp x y"                "$WGUARD" "$(wg_bash 'command cd src && cp x y' "$WGP")"
+  # The setter rule (senior fix round 1, review 2.4 C-1).
+  expect DENY  "[$wal] printf -v through a name in a variable, ~ target" "$WGUARD" "$(wg_bash 'v=HOME; printf -v "$v" %s /tmp/zz; cp x ~/f' "$WGP")"
+  expect DENY  "[$wal] declare -n r=HOME, ~ target"             "$WGUARD" "$(wg_bash 'declare -n r=HOME; r=/tmp/zz; cp x ~/f' "$WGP")"
+  expect DENY  "[$wal] eval quoted code, ~ target"              "$WGUARD" "$(wg_bash "eval 'x=1; HOME=/tmp/zz'; cp x ~/f" "$WGP")"
+  expect DENY  "[$wal] \$(( )) assigning, ~ target"             "$WGUARD" "$(wg_bash 'v=HO; w=ME; echo $(( $v$w = 1 )); cp x ~/f' "$WGP")"
+  expect DENY  "[$wal] (( )) assigning, ~ target"               "$WGUARD" "$(wg_bash 'v=HO; w=ME; (( $v$w = 1 )); cp x ~/f' "$WGP")"
+  expect DENY  "[$wal] [[ -eq ]] assigning, ~ target"           "$WGUARD" "$(wg_bash 'v=HOME; [[ 1 -eq $v=1 ]]; cp x ~/f' "$WGP")"
+  expect DENY  "[$wal] array element assignment, ~ target"      "$WGUARD" "$(wg_bash 'v=HO; w=ME; a[$v$w=0]=x; cp x ~/f' "$WGP")"
+  expect DENY  "[$wal] \$c as the command word, cd"             "$WGUARD" "$(wg_bash 'c=declare; $c "$v=/x"; cd src' "$WGP")"
+  expect ALLOW "[$wal] eval with plain words and a ~ target"    "$WGUARD" "$(wg_bash 'eval cd src; cp x ~/f' "$WGP")"
+  expect ALLOW "[$wal] printf with a format after a cd"         "$WGUARD" "$(wg_bash "cd src && printf '%s' a" "$WGP")"
   wg_timed_cases "$wal"
   RUN_PATH=""
 }
