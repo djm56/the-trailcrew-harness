@@ -4139,42 +4139,56 @@ wg_flip "\\cd link; cp x pre-commit"                "$WGM" "$WGP" '\cd link; cp 
 wg_flip "\\builtin cd link; cp x pre-commit"        "$WGM" "$WGP" '\builtin cd link; cp x pre-commit'
 
 echo "== hooks: no apostrophe inside a single-quoted awk program (W-B, a static check of the committed files)"
-# A hook that holds its awk program in single quotes (NAME=' on a line of its own, up to a line that is a lone ')
+# A hook that holds its awk program in single quotes (AWK_NAME=' on a line of its own, up to a line that is a lone ')
 # breaks when a line inside holds an apostrophe: the quote closes early. Two apostrophes balance, so sh -n still
 # passes and only the program is cut in two, and a write-guard broken this way refuses every tool call (its entry
-# says onFailure block). awk_quote_check prints the number of program blocks, or FAIL lines, and exits 1 on any.
+# says onFailure block). awk_quote_check <file> [NAME...] prints the number of program blocks, or FAIL lines, and exits
+# 1 on any. A program block opens only on a line that is exactly AWK_<NAME>=' (so the NL=' newline variable of
+# write-guard.sh and push-guard.sh is never taken for one), and every NAME given must be a block that was found and
+# read: a file that lacks a named block, or whose block was renamed, fails and cannot pass by finding another.
 awk_quote_check() {
-  awk -v q="'" '
+  aq_file="$1"
+  shift
+  awk -v q="'" -v want="$*" '
     inb && $0 == q { inb = 0; next }
     inb { if (index($0, q) > 0) { print "FAIL line " NR ": " $0; bad = 1 }; next }
-    $0 ~ ("^[A-Z_]+=" q "$") { inb = 1; nb++ }
-    END { if (inb) { print "FAIL a program block never closes"; bad = 1 }; print nb + 0; exit bad }
-  ' "$1"
+    $0 ~ ("^AWK_[A-Z0-9_]+=" q "$") { inb = 1; nb++; nm = $0; sub(/=.*/, "", nm); seen[nm] = 1 }
+    END {
+      if (inb) { print "FAIL a program block never closes"; bad = 1 }
+      nn = split(want, wn, " ")
+      for (i = 1; i <= nn; i++) if (!(wn[i] in seen)) { print "FAIL the named program block " wn[i] " is not in the file"; bad = 1 }
+      print nb + 0; exit bad
+    }
+  ' "$aq_file"
 }
-# awk_quote_expect <ok|bad> <label> <file> <min blocks>: ok needs a clean check and at least <min blocks> blocks
-# (so a check that found nothing cannot pass); bad needs the check to fail.
+# awk_quote_expect <ok|bad> <label> <file> <min blocks> [NAME...]: ok needs a clean check, every NAME found, and at least
+# <min blocks> blocks (so a check that found nothing cannot pass); bad needs the check to fail.
 awk_quote_expect() {
-  aq_out="$(awk_quote_check "$3")"
+  aq_mode="$1"; aq_label="$2"; aq_file="$3"; aq_min="$4"
+  shift 4
+  aq_out="$(awk_quote_check "$aq_file" "$@")"
   aq_rc=$?
   aq_n="$(printf '%s\n' "$aq_out" | tail -n 1)"
-  if [ "$1" = ok ] && [ "$aq_rc" -eq 0 ] && [ "$aq_n" -ge "$4" ]; then
-    PASS=$((PASS + 1)); printf 'ok    %s (%s program blocks)\n' "$2" "$aq_n"
-  elif [ "$1" = bad ] && [ "$aq_rc" -ne 0 ]; then
-    PASS=$((PASS + 1)); printf 'ok    %s (refused, as it must be)\n' "$2"
+  if [ "$aq_mode" = ok ] && [ "$aq_rc" -eq 0 ] && [ "$aq_n" -ge "$aq_min" ]; then
+    PASS=$((PASS + 1)); printf 'ok    %s (%s program blocks)\n' "$aq_label" "$aq_n"
+  elif [ "$aq_mode" = bad ] && [ "$aq_rc" -ne 0 ]; then
+    PASS=$((PASS + 1)); printf 'ok    %s (refused, as it must be)\n' "$aq_label"
   else
-    FAIL=$((FAIL + 1)); printf 'FAIL  %s: want %s, rc=%s, output: %s\n' "$2" "$1" "$aq_rc" "$aq_out"
+    FAIL=$((FAIL + 1)); printf 'FAIL  %s: want %s, rc=%s, output: %s\n' "$aq_label" "$aq_mode" "$aq_rc" "$aq_out"
   fi
 }
-awk_quote_expect ok "write-guard.sh: no apostrophe in AWK_WG"               "$HOOKS/write-guard.sh" 1
-awk_quote_expect ok "orchestrator-guard.sh: no apostrophe in AWK_MAIN"      "$HOOKS/orchestrator-guard.sh" 1
+awk_quote_expect ok "write-guard.sh: no apostrophe in AWK_WG"               "$HOOKS/write-guard.sh" 1 AWK_WG
+awk_quote_expect ok "orchestrator-guard.sh: no apostrophe in AWK_MAIN"      "$HOOKS/orchestrator-guard.sh" 1 AWK_MAIN
+awk_quote_expect ok "gh-guard.sh: no apostrophe in AWK_GH"                  "$HOOKS/gh-guard.sh" 1 AWK_GH
 for aq_f in "$HOOKS"/*.sh; do
-  case "$aq_f" in */write-guard.sh | */orchestrator-guard.sh) continue ;; esac
+  case "$aq_f" in */write-guard.sh | */orchestrator-guard.sh | */gh-guard.sh) continue ;; esac
   awk_quote_expect ok "${aq_f##*/}: no apostrophe in any single-quoted awk program" "$aq_f" 0
 done
-# Negative controls, one for every hook that holds a single-quoted awk program (write-guard.sh, orchestrator-guard.sh,
-# gh-guard.sh and push-guard.sh today): a copy with one comment line holding an apostrophe pair put on the first line
-# inside its first program. sh -n passes on such a copy (the pair balances), which is why the static check is needed.
-# write-guard.sh and orchestrator-guard.sh must be among the hooks controlled, so the loop cannot pass by finding none.
+# Negative controls, one for every hook that holds a single-quoted awk program (write-guard.sh, orchestrator-guard.sh
+# and gh-guard.sh today; push-guard.sh holds none, only the NL=' newline variable): a copy with one comment line
+# holding an apostrophe pair put on the first line inside its first program. sh -n passes on such a copy (the pair
+# balances), which is why the static check is needed. write-guard.sh and orchestrator-guard.sh must be among the hooks
+# controlled, so the loop cannot pass by finding none.
 AQD="$(mktemp -d)"
 aq_seen=""
 for aq_f in "$HOOKS"/*.sh; do
@@ -4183,7 +4197,7 @@ for aq_f in "$HOOKS"/*.sh; do
   aq_b="${aq_f##*/}"
   aq_seen="$aq_seen $aq_b"
   awk -v q="'" -v line="# the shell's directory and the shell's cwd" \
-    '{ print } !done && $0 ~ ("^[A-Z_]+=" q "$") { print line; done = 1 }' "$aq_f" > "$AQD/$aq_b"
+    '{ print } !done && $0 ~ ("^AWK_[A-Z0-9_]+=" q "$") { print line; done = 1 }' "$aq_f" > "$AQD/$aq_b"
   if cmp -s "$AQD/$aq_b" "$aq_f"; then
     FAIL=$((FAIL + 1)); printf 'FAIL  negative control for %s: the edit changed nothing\n' "$aq_b"
   elif "$SH" -n "$AQD/$aq_b" 2>/dev/null; then
@@ -4199,7 +4213,60 @@ for aq_b in write-guard.sh orchestrator-guard.sh; do
     *) FAIL=$((FAIL + 1)); printf 'FAIL  %s has no negative control (no awk program block found)\n' "$aq_b" ;;
   esac
 done
+# Named controls on write-guard.sh, which the named check above must catch: an apostrophe pair planted inside AWK_WG
+# (the NL=' variable further down is not a program, so the planting is done by name), and AWK_WG renamed, so the check
+# cannot pass by reading some other block or none. The rename must fail for the missing name, not for any other reason.
+awk -v q="'" -v line="# the shell's directory and the shell's cwd" \
+  '{ print } $0 == ("AWK_WG=" q) { print line }' "$HOOKS/write-guard.sh" > "$AQD/wg-planted.sh"
+if cmp -s "$AQD/wg-planted.sh" "$HOOKS/write-guard.sh"; then
+  FAIL=$((FAIL + 1)); printf 'FAIL  named control: the planting in AWK_WG changed nothing\n'
+fi
+awk_quote_expect bad "named control: an apostrophe pair planted inside AWK_WG of write-guard.sh" "$AQD/wg-planted.sh" 1 AWK_WG
+sed -e 's/^AWK_WG=/AWK_WGX=/' "$HOOKS/write-guard.sh" > "$AQD/wg-renamed.sh"
+if cmp -s "$AQD/wg-renamed.sh" "$HOOKS/write-guard.sh"; then
+  FAIL=$((FAIL + 1)); printf 'FAIL  named control: the rename of AWK_WG changed nothing\n'
+fi
+awk_quote_expect bad "named control: AWK_WG renamed on a copy of write-guard.sh" "$AQD/wg-renamed.sh" 1 AWK_WG
+case "$(awk_quote_check "$AQD/wg-renamed.sh" AWK_WG)" in
+  *"named program block AWK_WG is not in the file"*) PASS=$((PASS + 1)); printf 'ok    the rename fails because AWK_WG is not found\n' ;;
+  *) FAIL=$((FAIL + 1)); printf 'FAIL  the rename of AWK_WG was not reported as a missing named block\n' ;;
+esac
+# NL=' is not an opener: a file whose only such line is NL=' holds no program block.
+printf "NL='\n'\nAWK_X=1\n" > "$AQD/nl-only.sh"
+if [ "$(awk_quote_check "$AQD/nl-only.sh" | tail -n 1)" = 0 ]; then
+  PASS=$((PASS + 1)); printf 'ok    NL=%s on a line of its own is not read as a program opener\n' "'"
+else
+  FAIL=$((FAIL + 1)); printf 'FAIL  NL= was read as a program opener\n'
+fi
 rm -rf "$AQD"
+
+echo "== write-guard.sh: only an unquoted, unescaped leading ~ is HOME (review 2.10 W-2)"
+# The shell expands a ~ at the start of a word only when no part of the tilde prefix is quoted. \~/x, '~'/x and "~"/x
+# are the relative path ./~/x. Fixtures: TLH1 is a HOME that holds a symlink tlk into .git/hooks; TLH2 is a HOME with
+# nothing in it; TLC1 is a working directory holding a directory named ~ whose tlk is a symlink into .git/hooks; TLC2
+# is one whose ~/tlk is a plain directory. None is inside a git repository.
+TLH1="$WGROOT/tilde-home1"; TLH2="$WGROOT/tilde-home2"; TLC1="$WGROOT/tilde-cwd1"; TLC2="$WGROOT/tilde-cwd2"
+mkdir -p "$TLH1" "$TLH2" "$TLC1/~" "$TLC2/~/tlk"
+ln -s "$WGP/.git/hooks" "$TLH1/tlk"
+ln -s "$WGP/.git/hooks" "$TLC1/~/tlk"
+wg_mutant tildelit -e 's/if (lead && substr(out, 1, 1)/if (0 \&\& substr(out, 1, 1)/'
+WGT="$WGM"
+for tl_s in 'esc|\~' 'sq|'"'~'" 'dq|"~"'; do
+  tl_n="${tl_s%%|*}"; tl_w="${tl_s#*|}"
+  tl_c="cp x $tl_w/tlk/pre-commit"
+  RUN_HOME="$TLH2"
+  # a directory named ~ under the working directory holds the link: refused, and the mutant (read as HOME) misses it
+  wg_flip "$tl_n spelling of ~ is the literal ./~ (link in ./~)" "$WGT" "$TLC1" "$tl_c"
+  RUN_HOME="$TLH1"
+  # HOME holds the link but ./~ does not: no longer refused on HOME's account; the mutant reads it as HOME and refuses
+  expect ALLOW "$tl_n spelling of ~ is not HOME (link only in HOME): $tl_c" "$WGUARD" "$(wg_bash "$tl_c" "$TLC2")"
+  expect DENY  "rule deleted, the same call is refused on HOME's account: $tl_n" "$WGT" "$(wg_bash "$tl_c" "$TLC2")"
+done
+RUN_HOME="$TLH1"
+expect DENY  "plain ~/tlk/pre-commit still reads ~ as HOME (link in HOME)" "$WGUARD" "$(wg_bash 'cp x ~/tlk/pre-commit' "$TLC2")"
+RUN_HOME="$TLH2"
+expect ALLOW "plain ~/tlk/pre-commit with a clean HOME passes (the link is only in ./~)" "$WGUARD" "$(wg_bash 'cp x ~/tlk/pre-commit' "$TLC1")"
+unset RUN_HOME
 
 echo "== orchestrator-guard.sh and write-guard.sh on the same curl command (N2): the QA reachability check passes both"
 # wg_cross <orch want> <write want> <command>: the same orchestrator call (no agent_id) through both guards. A Bash call

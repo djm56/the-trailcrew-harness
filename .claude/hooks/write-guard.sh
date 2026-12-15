@@ -644,8 +644,11 @@ function lowq(s) {
   return tolower(s)
 }
 
-# unq(s): the text the shell would pass for one skeleton word. Quote markers become the quoted text.
-function unq(s,   out, p, q) {
+# unq(s): the text the shell would pass for one skeleton word. Quote markers become the quoted text. A word whose first
+# character comes from a quote or a backslash (\~/x, quoted ~ then /x) and that then starts with ~ is not a tilde
+# prefix to the shell, which writes ./~/x: it is returned as ./~/x so the caller reads a relative path and not HOME.
+function unq(s,   out, p, q, lead) {
+  lead = (index(s, "\001") == 2)
   out = ""
   while ((p = index(s, "\001")) > 0) {
     q = index(s, "\002")
@@ -653,7 +656,9 @@ function unq(s,   out, p, q) {
     out = out substr(s, 1, p - 2) QT[substr(s, p + 1, q - p - 1)]
     s = substr(s, q + 1)
   }
-  return out s
+  out = out s
+  if (lead && substr(out, 1, 1) == "~") out = "./" out
+  return out
 }
 
 # qdyn(s): true when a double-quoted part of the word holds an expansion ($).
