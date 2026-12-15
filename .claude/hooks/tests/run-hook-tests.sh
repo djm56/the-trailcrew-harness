@@ -4389,12 +4389,13 @@ wg_mutant tildeseen -e 's/return (raw ~ \/(^|\[=:\])~\/)/return 0/'
 WGTS="$WGM"
 wg_mutant cdseen -e 's/cdseen = 1$/cdseen = 0/'
 WGCS="$WGM"
-# Since senior fix round 1 (review 2.4 C-1), the builtins below (export, declare, typeset, local, readonly, read,
-# printf -v, unset, let) are refused by the setter rule as well as by the literal-name rule, so their mutation control
-# deletes both rules.
-wg_mutant homeboth -e 's/if (hnamed \&\& (tseen || cdseen))/if (0)/' -e 's/if ((tseen || cdseen) \&\& (nsetter || cplx))/if (0)/'
+# Since senior fix round 1 (review 2.4 C-1), some of the builtins below (a quoted export "HOME=x", printf -v, let) are
+# refused by the setter rule as well as by the literal-name rule, so their mutation control deletes both rules. Since
+# step 2.7 the setter rule is three lines (a resolved ~ word, a cd that reads a variable, a relative cd); homeset deletes
+# all three.
+wg_mutant homeboth -e 's/if (hnamed \&\& (tseen || cdseen))/if (0)/' -e 's/if (tres \&\& nsetter)/if (0)/' -e 's/if (cdenv \&\& nsetter)/if (0)/' -e 's/if (cdrel \&\& nname)/if (0)/'
 WGHB="$WGM"
-wg_mutant homeset -e 's/if ((tseen || cdseen) \&\& (nsetter || cplx))/if (0)/'
+wg_mutant homeset -e 's/if (tres \&\& nsetter)/if (0)/' -e 's/if (cdenv \&\& nsetter)/if (0)/' -e 's/if (cdrel \&\& nname)/if (0)/'
 WGHS0="$WGM"
 wg_flip "HOME= then a ~ target"                               "$WGHN" "$TLC3" 'HOME=/tmp/zz; cp x ~/f'
 wg_flip "HOME= pointing into .git/hooks, then ~/pre-commit (the review case)" "$WGHN" "$TLC3" "HOME=$WGP/.git/hooks; cp x ~/pre-commit"
@@ -4460,19 +4461,24 @@ echo "== write-guard.sh: a ~ word or a cd next to any way to set a variable by a
 # unread-syntax rule (which matches the text HOME or PWD) does not fire either. Each detector has its own mutant.
 wg_mutant nsetoff -e 's/^  split("read mapfile readarray declare[^"]*", a, " ")$/  split("zzz", a, " ")/'
 WGNS="$WGM"
-wg_mutant evalq -e 's/if (index(w\[k\], "\\001") > 0) nsetter = 1/if (0) nsetter = 1/'
+# Since step 2.7 the code setters (source, ., trap and the rest) are their own list, and let is read on its own.
+wg_mutant csetoff -e 's/^  split("source \. trap enable compgen zmodload", a, " ")$/  split("zzz", a, " ")/'
+WGCO="$WGM"
+wg_mutant letoff -e 's/if (name == "let") setany/if (0) setany/'
+WGLT="$WGM"
+wg_mutant evalq -e 's/if (index(w\[k\], "\\001") > 0) setany/if (0) setany/'
 WGEV="$WGM"
 wg_mutant optset -e's/if ((name in OPTSET) \&\& cc < nw)/if (0)/'
 WGOS="$WGM"
-wg_mutant dynset -e 's/{ dyn_cmd = 1; nsetter = 1; continue }/{ dyn_cmd = 1; continue }/' -e 's/{ nsetter = 1; continue }/{ continue }/'
+wg_mutant dynset -e 's/{ dyn_cmd = 1; setany(.*); continue }/{ dyn_cmd = 1; continue }/' -e 's/))) { setany("an expansion or a glob after .*); continue }/))) { continue }/'
 WGDS="$WGM"
-wg_mutant cplxexp -e 's/if (nx == "{" || nx == "\[" || substr(c, i + 1, 2) == "((") cplx = 1/if (0) cplx = 1/'
+wg_mutant cplxexp -e 's/if (nx == "\[") { setany/if (0) { setany/' -e 's/if (body ~ \/\[=!(\$`]\/) {/if (0) {/' -e 's/^  setany("arithmetic in \${" shown/  if (0) setany("arithmetic in ${" shown/'
 WGCX="$WGM"
-wg_mutant dparen -e 's/if (ch == "(" \&\& nx == "(") cplx = 1/if (0) cplx = 1/'
+wg_mutant dparen -e 's/if (ch == "(" \&\& nx == "(") setany/if (0) setany/'
 WGDP="$WGM"
-wg_mutant arith -e 's/if (nx == "{" || nx == "\[" || substr(c, i + 1, 2) == "((") cplx = 1/if (0) cplx = 1/' -e 's/if (ch == "(" \&\& nx == "(") cplx = 1/if (0) cplx = 1/'
+wg_mutant arith -e 's/if (substr(c, i + 1, 2) == "((") { setany/if (0) { setany/' -e 's/if (ch == "(" \&\& nx == "(") setany/if (0) setany/'
 WGAR="$WGM"
-wg_mutant dbl -e 's/if (dbl \&\& aop) nsetter = 1/if (0) nsetter = 1/'
+wg_mutant dbl -e 's/if (dbl \&\& aop) setany/if (0) setany/'
 WGDB="$WGM"
 # The review case, and the whole rule deleted.
 wg_flip "printf -v through a name in a variable (the review case)" "$WGHS0" "$TLC3" 'v=HOME; d=.gi; e=t; printf -v "$v" %s "/repo/$d$e/hooks"; cp x ~/pre-commit'
@@ -4489,7 +4495,7 @@ wg_flip "export with a name in a variable"                    "$WGNS" "$TLC3" 'v
 wg_flip "readonly with a name in a variable"                  "$WGNS" "$TLC3" 'v=HOME; readonly "$v=/tmp/zz"; cp x ~/f'
 wg_flip "unset with a name in a variable"                     "$WGNS" "$TLC3" 'v=HOME; unset "$v"; cp x ~/f'
 wg_flip "getopts into a name in a variable"                   "$WGNS" "$TLC3" 'v=HOME; getopts x "$v"; cp x ~/f'
-wg_flip "let with a name in a variable"                       "$WGNS" "$TLC3" 'v=HOME; let "$v=1"; cp x ~/f'
+wg_flip "let with a name in a variable"                       "$WGLT" "$TLC3" 'v=HOME; let "$v=1"; cp x ~/f'
 wg_flip "declare -n r=HOME (a nameref)"                       "$WGNS" "$TLC3" 'declare -n r=HOME; r=/tmp/zz; cp x ~/f'
 wg_flip "local -n r=HOME (a nameref)"                         "$WGNS" "$TLC3" 'local -n r=HOME; r=/tmp/zz; cp x ~/f'
 # Review 2.4 W-1: the quoted-assignment pattern of homename() is gone; eval with quoted or escaped code is refused by
@@ -4499,9 +4505,11 @@ wg_flip "eval with quoted code that assigns HOME (review 2.4 W-1)" "$WGEV" "$TLC
 wg_flip "eval with an escaped ; before an assignment"         "$WGEV" "$TLC3" 'eval x\;HO\ME=/tmp/zz; cp x ~/f'
 wg_flip "eval with a quoted cd, then a ~ target"              "$WGEV" "$TLC3" 'eval "cd sub"; cp x ~/f'
 expect ALLOW "eval with plain words and a ~ target passes"    "$WGUARD" "$(wg_bash 'eval cd sub; cp x ~/f' "$TLC3")"
-wg_flip "source a file, then a ~ target"                      "$WGNS" "$TLC3" 'source ./env.sh; cp x ~/f'
-wg_flip ". a file, then a cd"                                 "$WGNS" "$TLC3" '. ./env.sh; cd sub'
-wg_flip "trap with code in a variable"                        "$WGNS" "$TLC3" 't=x; trap "$t" DEBUG; cp x ~/f'
+wg_flip "source a file, then a ~ target"                      "$WGCO" "$TLC3" 'source ./env.sh; cp x ~/f'
+# Since step 2.7 a code setter counts next to a ~ word or a cd that reads a variable (a bare cd here), and not next to a
+# relative cd (see the step 2.7 section below).
+wg_flip ". a file, then a bare cd"                            "$WGCO" "$TLC3" '. ./env.sh; cd'
+wg_flip "trap with code in a variable"                        "$WGCO" "$TLC3" 't=x; trap "$t" DEBUG; cp x ~/f'
 wg_flip "PWD through a name in a variable, then ~+"           "$WGNS" "$TLC3" 'v=PWD; export "$v=/tmp/zz"; cp x ~+/f'
 wg_flip "OLDPWD through a name in a variable, then cd -"      "$WGNS" "$TLC3" 'v=OLDPWD; export "$v=/tmp/zz"; cd -'
 wg_flip "HOME through a name in a variable, then a bare cd"   "$WGNS" "$TLC3" 'v=HOME; export "$v=/tmp/zz"; cd'
@@ -4519,7 +4527,7 @@ wg_flip "\${a[SUBSCRIPT]} arithmetic that assigns"            "$WGCX" "$TLC3" 'v
 wg_flip "\$[ ] arithmetic that assigns"                       "$WGCX" "$TLC3" 'v=HO; w=ME; echo $[ $v$w = 1 ]; cp x ~/f'
 # x = first, so the expansion is not the first word inside the parentheses (where it would count as a command word).
 wg_flip "(( )) arithmetic that assigns"                       "$WGDP" "$TLC3" 'v=HO; w=ME; (( x = $v$w = 1 )); cp x ~/f'
-wg_flip "a C-style for, then a cd"                            "$WGDP" "$TLC3" 'for (( i = 0; i < 1; i++ )); do cd sub; done'
+wg_flip "a C-style for, then a bare cd"                       "$WGDP" "$TLC3" 'for (( i = 0; i < 1; i++ )); do cd; done'
 wg_flip "\$(( )) arithmetic that assigns"                     "$WGAR" "$TLC3" 'v=HO; w=ME; echo $(( x = $v$w = 1 )); cp x ~/f'
 wg_flip "[[ -eq ]] arithmetic that assigns"                   "$WGDB" "$TLC3" 'v=HOME; [[ 1 -eq $v=1 ]]; cp x ~/f'
 wg_flip "[[ -v a[SUBSCRIPT] ]] arithmetic that assigns"       "$WGDB" "$TLC3" 'v=HO; w=ME; [[ -v a[$v$w=0] ]]; cp x ~/f'
@@ -4536,9 +4544,111 @@ expect ALLOW "a command substitution next to a ~ target passes"              "$W
 expect ALLOW "[[ -f ]] (no arithmetic) next to a ~ word passes"              "$WGUARD" "$(wg_bash '[[ -f ~/x ]] && cat ~/x' "$TLC3")"
 expect ALLOW "\$(( )) with no ~ word and no cd passes"                       "$WGUARD" "$(wg_bash 'echo $(( 1 + 2 ))' "$TLC3")"
 expect ALLOW "a quoted message holding '; HOME=' with a ~ target passes (it sets nothing)" "$WGUARD" "$(wg_bash "git commit -m 'a; HOME=/x' && cp y ~/f" "$TLC3")"
-# Over-refusals, by design (the operand is not read): recorded so a change to them is seen.
-expect DENY  "cd sub && export X=1 is refused (over-refuses)"                "$WGUARD" "$(wg_bash 'cd sub && export X=1' "$TLC3")"
-expect DENY  "echo \${#x} ~/f is refused (over-refuses)"                     "$WGUARD" "$(wg_bash 'echo ${#x} ~/f' "$TLC3")"
+# These two were refused as over-refusals until step 2.7 (review 2.6 W-2); they pass now, and the step 2.7 section
+# below holds their mutation controls.
+expect ALLOW "cd sub && export X=1 passes (a plain export)"                  "$WGUARD" "$(wg_bash 'cd sub && export X=1' "$TLC3")"
+expect ALLOW "echo \${#x} ~/f passes (a read-only \${...}, a ~ in a read operand)" "$WGUARD" "$(wg_bash 'echo ${#x} ~/f' "$TLC3")"
+
+echo "== write-guard.sh: the setter rule, narrowed to what the guard resolves (step 2.7, review 2.6 W-2, W-3)"
+# Rule 2 is three lines since step 2.7: a ~ word the guard resolves (R) or a cd that reads a variable (E) next to any
+# setter, and a relative cd (L) next to a name setter. Each line has its own mutant, and the easings have controls whose
+# mutant restores the old reach, so each over-refusal that was removed shows up if it comes back.
+wg_mutant r2tres -e 's/if (tres \&\& nsetter)/if (0)/'
+WGR2T="$WGM"
+wg_mutant r2cdenv -e 's/if (cdenv \&\& nsetter)/if (0)/'
+WGR2E="$WGM"
+wg_mutant r2cdrel -e 's/if (cdrel \&\& nname)/if (0)/'
+WGR2L="$WGM"
+# R: a ~ word in a place the guard resolves, next to any setter.
+wg_flip "R: read into a name in a variable, then a ~ target (the review 2.4 case)" "$WGR2T" "$TLC3" 'v=HOME; read "$v" < f; cp x ~/pre-commit'
+wg_flip "R: source, then a ~ target"                          "$WGR2T" "$TLC3" 'source ./env.sh; cp x ~/f'
+wg_flip "R: a cd to a ~ word, then source (order is not read)" "$WGR2T" "$TLC3" 'cd ~/x && source env.sh'
+wg_flip "R: \$(( )) next to a ~ target"                       "$WGR2T" "$TLC3" 'echo $(( n + 1 )); cp x ~/f'
+wg_flip "R: ~+ target next to read -A"                        "$WGR2T" "$TLC3" 'cp x ~+/f; read -A "$v"'
+wg_flip "R: a ln source with a ~, next to mapfile"            "$WGR2T" "$TLC3" 'ln -s ~/x y; mapfile -t a < f'
+wg_flip "R: a git checkout-index path word with a ~"          "$WGR2T" "$TLC3" 'git checkout-index --prefix=a ~/x; read "$v"'
+wg_flip "R: declare -i next to a ~ target"                    "$WGR2T" "$TLC3" 'declare -i n; cp x ~/f'
+# E: a cd that reads HOME, OLDPWD or the directory stack, next to any setter.
+wg_flip "E: a bare cd next to source"                         "$WGR2E" "$TLC3" 'source ./env.sh; cd'
+wg_flip "E: cd - next to source"                              "$WGR2E" "$TLC3" 'source ./env.sh; cd -'
+wg_flip "E: pushd +1 next to source"                          "$WGR2E" "$TLC3" 'source ./env.sh; pushd +1'
+wg_flip "E: cd with two directory words next to source"       "$WGR2E" "$TLC3" 'source ./env.sh; cd a b'
+wg_flip "E: cd to an expansion next to source"                "$WGR2E" "$TLC3" 'source ./env.sh; cd $D'
+wg_flip "E: cd - next to export with a name in a variable"    "$WGR2E" "$TLC3" 'v=OLDPWD; export "$v=/tmp/zz"; cd -'
+# L: a relative cd next to a name setter.
+wg_flip "L: read into a name in a variable, then a relative cd" "$WGR2L" "$TLC3" 'v=PWD; read "$v" < f; cd sub && cp x pre-commit'
+wg_flip "L: printf -v next to a relative cd"                  "$WGR2L" "$TLC3" 'cd sub && printf -v "$v" %s x'
+wg_flip "L: declare -n next to a relative cd"                 "$WGR2L" "$TLC3" 'cd sub && declare -n r=PWD'
+wg_flip "L: local -i next to a relative cd"                   "$WGR2L" "$TLC3" 'cd sub && local -i x'
+wg_flip "L: \${!v:=x} next to a relative cd"                  "$WGR2L" "$TLC3" 'cd sub && echo "${!v:=x}"'
+wg_flip "L: \${x:=y} next to a relative cd"                   "$WGR2L" "$TLC3" 'cd sub && echo "${x:=y}"'
+wg_flip "L: zsh read -A next to a relative cd"                "$WGR2L" "$TLC3" 'cd sub && read -A arr'
+wg_flip "L: mapfile next to a relative cd"                    "$WGR2L" "$TLC3" 'cd sub && mapfile -t a < f'
+wg_flip "L: getopts next to a relative cd"                    "$WGR2L" "$TLC3" 'cd sub && getopts ab opt'
+# Each remaining refusal names what triggered it, and gives advice that works when variables do not carry between calls.
+expect_reason "R refusal names the ~ word and the setter"     "$WGUARD" "$(wg_bash 'cd ~/x && source env.sh' "$TLC3")" "resolves a ~ in a cd target (~/x) through HOME or PWD, and it also holds the builtin source"
+expect_reason "R refusal names arithmetic"                    "$WGUARD" "$(wg_bash 'echo $(( n + 1 )); cp x ~/f' "$TLC3")" "arithmetic in \$(( ))"
+expect_reason "E refusal names the cd"                        "$WGUARD" "$(wg_bash 'source ./env.sh; cd -' "$TLC3")" "the command has cd -, which reads HOME, OLDPWD or the directory stack"
+expect_reason "E refusal names a bare cd"                     "$WGUARD" "$(wg_bash 'source ./env.sh; cd' "$TLC3")" "a cd with no directory"
+expect_reason "L refusal names the cd and the name setter"    "$WGUARD" "$(wg_bash 'cd sub && read -A arr' "$TLC3")" "a relative cd (cd sub), which zsh resolves from PWD, and it also holds the builtin read"
+expect_reason "L refusal names printf -v"                     "$WGUARD" "$(wg_bash 'cd sub && printf -v "$v" %s x' "$TLC3")" "printf with an option or an expansion after it (printf -v)"
+expect_reason "the advice says a separate call does not help" "$WGUARD" "$(wg_bash 'source ./env.sh; cp x ~/f' "$TLC3")" "Variables set in one Bash call do not reach the next one"
+expect_reason "the advice names absolute paths and -C"        "$WGUARD" "$(wg_bash 'cd sub && declare -n r=PWD' "$TLC3")" "drop the cd and give the command absolute paths or its own directory option (git -C DIR"
+expect_reason "the rule 1 refusal carries the same advice"    "$WGUARD" "$(wg_bash 'HOME=/tmp/zz; cp x ~/f' "$TLC3")" "Variables set in one Bash call do not reach the next one"
+# What passes since step 2.7 (review 2.6 W-2): each command the review named, and its neighbours.
+expect ALLOW "cd sub && source .venv/bin/activate && pytest passes"   "$WGUARD" "$(wg_bash 'cd sub && source .venv/bin/activate && pytest' "$TLC3")"
+expect ALLOW "cd sub && . .venv/bin/activate passes"                  "$WGUARD" "$(wg_bash 'cd sub && . .venv/bin/activate && pytest' "$TLC3")"
+expect ALLOW "cd sub && export X=1 && make passes"                    "$WGUARD" "$(wg_bash 'cd sub && export X=1 && make' "$TLC3")"
+expect ALLOW "ls | while read l; do ...; done < ~/list passes"        "$WGUARD" "$(wg_bash 'ls | while read l; do echo "$l"; done < ~/list' "$TLC3")"
+expect ALLOW "cd sub && a while read -r loop passes"                  "$WGUARD" "$(wg_bash 'cd sub && ls | while read -r l; do wc -l "$l"; done' "$TLC3")"
+expect ALLOW "cd repo && [[ \$(wc -l < f) -gt 0 ]] passes"            "$WGUARD" "$(wg_bash 'cd repo && [[ $(wc -l < f) -gt 0 ]]' "$TLC3")"
+expect ALLOW "cd sub && echo \${#x} passes"                           "$WGUARD" "$(wg_bash 'cd sub && echo ${#x}' "$TLC3")"
+expect ALLOW "cd sub && echo \"\${x%y}\" passes"                      "$WGUARD" "$(wg_bash 'cd sub && echo "${x%y}"' "$TLC3")"
+expect ALLOW "cd sub && echo \$(( 1 + 2 )) passes"                    "$WGUARD" "$(wg_bash 'cd sub && echo $(( 1 + 2 ))' "$TLC3")"
+expect ALLOW "a C-style for with a relative cd passes"                "$WGUARD" "$(wg_bash 'for (( i = 0; i < 1; i++ )); do cd sub; done' "$TLC3")"
+expect ALLOW ". a file, then a relative cd, passes"                   "$WGUARD" "$(wg_bash '. ./env.sh; cd sub' "$TLC3")"
+expect ALLOW "cd sub && eval with quoted code passes"                 "$WGUARD" "$(wg_bash 'cd sub && eval "make all"' "$TLC3")"
+expect ALLOW "cd sub && export PATH=\$PATH:./bin passes (a value may hold an expansion)" "$WGUARD" "$(wg_bash 'cd sub && export PATH=$PATH:./bin && make' "$TLC3")"
+expect ALLOW "cd sub && read -r -p QUOTED ans passes"                 "$WGUARD" "$(wg_bash 'cd sub && read -r -p "name: " ans' "$TLC3")"
+expect ALLOW "cd sub && local x, declare -r X=1, unset X pass"        "$WGUARD" "$(wg_bash 'cd sub && local x && declare -r X=1 && unset X' "$TLC3")"
+expect ALLOW "cd sub && echo \"\${x:-default}\" passes"               "$WGUARD" "$(wg_bash 'cd sub && echo "${x:-default}"' "$TLC3")"
+expect ALLOW "a while read loop that copies to ~/backup passes"       "$WGUARD" "$(wg_bash 'while read -r l; do cp "$l" ~/backup/; done < list' "$TLC3")"
+expect ALLOW "cd ~/x && export X=1 passes"                            "$WGUARD" "$(wg_bash 'cd ~/x && export X=1' "$TLC3")"
+expect ALLOW "cd to an absolute directory next to read \"\$v\" passes" "$WGUARD" "$(wg_bash 'cd /tmp && read "$v" < f' "$TLC3")"
+expect ALLOW "cp x ~/f-\${x%.txt} passes"                             "$WGUARD" "$(wg_bash 'cp x ~/f-${x%.txt}' "$TLC3")"
+# Mutation controls for the easings: each mutant restores one piece of the old reach, and the eased command is refused.
+# litset off: every read, export, local, declare and unset is a name setter again.
+wg_mutant litoff -e 's/^  if (!(name in LITOPT)) return 0$/  return 0/'
+WGLO="$WGM"
+expect DENY  "litset deleted: cd sub && export X=1 is refused again"  "$WGLO" "$(wg_bash 'cd sub && export X=1 && make' "$TLC3")"
+expect DENY  "litset deleted: cd sub && read -r l is refused again"   "$WGLO" "$(wg_bash 'cd sub && ls | while read -r l; do wc -l "$l"; done' "$TLC3")"
+# Code setters next to a relative cd: counted as name setters, source next to cd sub is refused again.
+wg_mutant csetname -e 's/if (name in CSET) setany/if (name in CSET) setname/'
+WGCN="$WGM"
+expect DENY  "code setters as name setters: cd sub && source is refused again" "$WGCN" "$(wg_bash 'cd sub && source .venv/bin/activate && pytest' "$TLC3")"
+# Arithmetic next to a relative cd: counted as a name setter, [[ -gt ]] next to cd repo is refused again. The review
+# form [[ $(wc -l < f) -gt 0 ]] passed before step 2.7 too: the $( splits the [[ ]] into segments, so the arithmetic
+# operator is not seen next to [[ (the split route of review 2.6 W-1). [[ $n -gt 0 ]] was refused before and is the
+# control.
+wg_mutant dblname -e 's/if (dbl \&\& aop) setany/if (dbl \&\& aop) setname/'
+WGDN="$WGM"
+expect ALLOW "cd repo && [[ \$n -gt 0 ]] passes"                                         "$WGUARD" "$(wg_bash 'cd repo && [[ $n -gt 0 ]]' "$TLC3")"
+expect DENY  "[[ ]] arithmetic as a name setter: cd repo && [[ \$n -gt 0 ]] is refused again" "$WGDN" "$(wg_bash 'cd repo && [[ $n -gt 0 ]]' "$TLC3")"
+# Only a ~ the guard resolves counts: with every tilde word counted, a ~ in a read operand is refused again.
+wg_mutant tresall -e 's/if (tildeword(w\[i3\])) tseen = 1/if (tildeword(w[i3])) { tseen = 1; tres = 1 }/'
+WGTA="$WGM"
+expect DENY  "every ~ word counted: echo \$(( 1 )) ~/f is refused again"        "$WGTA" "$(wg_bash 'echo $(( 1 )) ~/f' "$TLC3")"
+expect ALLOW "the same command passes on the real guard"                        "$WGUARD" "$(wg_bash 'echo $(( 1 )) ~/f' "$TLC3")"
+# A ${...} that only reads is not a setter: with the two read-only forms deleted, it is read as arithmetic again.
+wg_mutant brread -e 's/^  if (body ~ \/^#?(\[A-Za-z_]\[A-Za-z0-9_]\*|\[0-9]+|\[@\*#?\$!-])\$\/) return$/  if (0) return/' -e 's/^  if (index(body, "\[") == 0 /  if (0 \&\& index(body, "[") == 0 /'
+WGBR="$WGM"
+expect DENY  "read-only \${...} deleted: cp x ~/f-\${x%.txt} is refused again"  "$WGBR" "$(wg_bash 'cp x ~/f-${x%.txt}' "$TLC3")"
+expect DENY  "read-only \${...} deleted: cp x ~/f\${#x} is refused again"       "$WGBR" "$(wg_bash 'cp x ~/f${#x}' "$TLC3")"
+expect ALLOW "cp x ~/f\${#x} passes on the real guard"                          "$WGUARD" "$(wg_bash 'cp x ~/f${#x}' "$TLC3")"
+# An absolute cd reads nothing: with every literal cd counted as relative, cd /tmp next to read "$v" is refused again.
+wg_mutant cdabs -e 's/else if (u !~ \/^\\\/\/) {/else {/'
+WGCA="$WGM"
+expect DENY  "absolute cd counted as relative: cd /tmp && read \"\$v\" is refused again" "$WGCA" "$(wg_bash 'cd /tmp && read "$v" < f' "$TLC3")"
 
 echo "== orchestrator-guard.sh and write-guard.sh on the same curl command (N2): the QA reachability check passes both"
 # wg_cross <orch want> <write want> <command>: the same orchestrator call (no agent_id) through both guards. A Bash call
@@ -5116,9 +5226,19 @@ wg_awk_run() {
   expect DENY  "[$wal] (( )) assigning, ~ target"               "$WGUARD" "$(wg_bash 'v=HO; w=ME; (( $v$w = 1 )); cp x ~/f' "$WGP")"
   expect DENY  "[$wal] [[ -eq ]] assigning, ~ target"           "$WGUARD" "$(wg_bash 'v=HOME; [[ 1 -eq $v=1 ]]; cp x ~/f' "$WGP")"
   expect DENY  "[$wal] array element assignment, ~ target"      "$WGUARD" "$(wg_bash 'v=HO; w=ME; a[$v$w=0]=x; cp x ~/f' "$WGP")"
-  expect DENY  "[$wal] \$c as the command word, cd"             "$WGUARD" "$(wg_bash 'c=declare; $c "$v=/x"; cd src' "$WGP")"
+  expect DENY  "[$wal] \$c as the command word, bare cd"        "$WGUARD" "$(wg_bash 'c=declare; $c "$v=/x"; cd' "$WGP")"
   expect ALLOW "[$wal] eval with plain words and a ~ target"    "$WGUARD" "$(wg_bash 'eval cd src; cp x ~/f' "$WGP")"
   expect ALLOW "[$wal] printf with a format after a cd"         "$WGUARD" "$(wg_bash "cd src && printf '%s' a" "$WGP")"
+  # The setter rule as narrowed in step 2.7 (review 2.6 W-2).
+  expect ALLOW "[$wal] cd src && source .venv/bin/activate"     "$WGUARD" "$(wg_bash 'cd src && source .venv/bin/activate && pytest' "$WGP")"
+  expect ALLOW "[$wal] cd src && export X=1 && make"            "$WGUARD" "$(wg_bash 'cd src && export X=1 && make' "$WGP")"
+  expect ALLOW "[$wal] cd src && read-only \${...} and \$(( ))" "$WGUARD" "$(wg_bash 'cd src && echo ${#x} "${x%y}" "${x:-d}" $(( 1 + 2 ))' "$WGP")"
+  expect ALLOW "[$wal] while read -r with a ~ in an input redirect" "$WGUARD" "$(wg_bash 'ls | while read -r l; do echo "$l"; done < ~/list' "$WGP")"
+  expect DENY  "[$wal] relative cd next to read \"\$v\""         "$WGUARD" "$(wg_bash 'v=PWD; read "$v" < f; cd src' "$WGP")"
+  expect DENY  "[$wal] relative cd next to \${!v:=x}"           "$WGUARD" "$(wg_bash 'cd src && echo "${!v:=x}"' "$WGP")"
+  expect DENY  "[$wal] relative cd next to read -a with an expansion" "$WGUARD" "$(wg_bash 'cd src && read -a "$v"' "$WGP")"
+  expect DENY  "[$wal] source next to a ~ target"               "$WGUARD" "$(wg_bash 'source ./env.sh; cp x ~/f' "$WGP")"
+  expect DENY  "[$wal] \${x:1} next to a ~ target"              "$WGUARD" "$(wg_bash 'echo "${x:1}"; cp x ~/f' "$WGP")"
   wg_timed_cases "$wal"
   RUN_PATH=""
 }
