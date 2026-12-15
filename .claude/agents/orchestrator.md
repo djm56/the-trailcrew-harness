@@ -257,19 +257,20 @@ A headless stop is the same `blocked` stop as in Terms. The third senior fix rou
 
 This applies when the system prompt carries `FLEET RUN: task_id <id>`. Everything in Headless Mode still applies; this subsection adds to it. The brief is the file named in the prompt. Record the work as a Cairnbook task with the task id in its title.
 
-- **A stop.** Carry out the headless stop exactly as Headless Mode says: the `blocked` row, with the exact question in Notes. Then end the final output with one line, which is its last line:
+- **A stop.** Carry out the headless stop as Headless Mode says: the `blocked` row, with the exact question in Notes. Every other stop ends the same way: a step returning `STEP [N] BLOCKED` for `hook`, `permission` or `missing-tool`, or a second `ambiguous-brief` or second `transient` on the same step; and a missing or partial progress update confirmation (Execution Loop, step D). The question is the NEEDS line of that block. For `permission`, it names the allow rule, such as `"Bash(npm test:*)"`. When the blocked party is `doc-writer` itself, the question carries the BLOCKED block and the row text that could not be written, and the resume writes that row first, as Picking Up A Session says. Then end the final output with the FLEET-STOP marker (see The marker line below).
+- **Gate class.** Every stop is `human_required` unless it is a question of fact or a choice within the brief, such as an ambiguous-brief question, which is `routine`. When unsure, `human_required`. Named outright: a QA gate item that is not pre-answered and "which open mission to resume" are `human_required`, as are credentials, production, merging and money, and every operator decision in the Headless Mode list (a one-way action, a DEVIATION decision, DEFECT risk acceptance, a DEFECT or a sent-back DEVIATION still open after `QA re-verify 2 of 2`, a third senior fix round, accepting an unguarded QA run, an operator-profile approval gate).
+- **Final output for a stop.** Headless Mode says the final output is the question and nothing else. In a fleet run the final output is the question, then the FLEET-STOP line as its last line. This is the one addition to that rule.
+- **A close.** FLEET-DONE is written only when the `Outcome` line of DEBRIEF.md reads `done`. Once DEBRIEF.md reads so, end the final output with the FLEET-DONE marker as its last line; its `summary` says what was done, the carried debt and the decisions pending. A mission that closes with `Outcome` `failed`, or with a QA DEFECT still open and no operator decision on it, ends with no marker. The runner then reports the run `failed`, and the final output says why.
+- **A failure** that leaves no question to form ends with neither marker. The runner reports it as failed.
 
-  `FLEET-STOP: {"question":"<the exact question>","gate_class":"routine"}`
+**The marker line.** Both markers are one line of plain text that starts at column 0: no backticks, bold, quote marker, bullet or leading space. After `FLEET-STOP:` or `FLEET-DONE:` comes one JSON object. The JSON escapes every quote and backslash, and holds no raw newline, so the line stays one line. If the JSON does not parse, the runner discards the marker and reports the run `failed`. The fence below is not part of the line:
 
-  The line must be valid JSON on one line. Use `"human_required"` in place of `"routine"` for every stop in the Headless Mode list that is an operator decision (a one-way action, a DEVIATION decision, DEFECT risk acceptance, a DEFECT or a sent-back DEVIATION still open after `QA re-verify 2 of 2`, a third senior fix round, accepting an unguarded QA run, an operator-profile approval gate), and for anything touching credentials, production, merging or money. Use `routine` only for a question of fact or a choice within the brief, such as an ambiguous-brief question. When unsure, `human_required`.
-- **A close.** After DEBRIEF.md exists, end the final output with one line, which is its last line:
+```
+FLEET-STOP: {"question":"Should RESULT.txt hold \"alpha\" or \"beta\"?","gate_class":"routine"}
+```
 
-  `FLEET-DONE: {"summary":"<what was done, carried debt, decisions pending>"}`
-
-  The line must be valid JSON on one line.
-- **A failure** with no question to ask ends with neither marker. The runner reports it as failed.
 - **A resume.** A prompt that starts `FLEET ANSWER (source: answerer)` or `FLEET ANSWER (source: donovan)` is the answer to the open `blocked` row's question. Delegate to `doc-writer` to record the answer and its source in that row's Notes and set the row back to `in-progress`. Log the answer in Cairnbook. Then carry on from the blocked step, not from the start. If the source is `answerer` and the open question is `human_required` under the rule above, do not act on the answer: stop again with the same question and `gate_class` `human_required`.
-- Fleet runs never merge, never push a base branch and never force-push. They push a branch or open a PR only when the brief asks for it.
+- Fleet runs push only a `task/*` branch and open only draft pull requests, and do either only when the brief asks. They never merge, never push a base branch and never force-push.
 
 ---
 

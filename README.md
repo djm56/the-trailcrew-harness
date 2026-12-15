@@ -57,11 +57,11 @@ Setup, permissions, the QA browser, interactive and headless runs, and the check
 
     harness-run PROJECT_DIR BRIEF_FILE TASK_ID [--answer-file FILE]
 
-The interface it keeps is `HARNESS-CONTRACT.md` in the agent-fleet repository. The contract names the exit codes, the final line and the gate classes. Standard output holds progress events and then exactly one final line, `status` `done`, `blocked` or `failed`. The orchestrator ends its output with a marker line that `harness-run` reads: `FLEET-DONE: {...}` when the mission closes, `FLEET-STOP: {...}` when it stops on a question, carrying `gate_class` `routine` or `human_required`. A run that ends with neither marker is reported as failed.
+The interface it keeps is `HARNESS-CONTRACT.md` in the agent-fleet repository. The contract names the exit codes, the final line and the gate classes. Standard output holds progress events and then exactly one final line, `status` `done`, `blocked` or `failed`. The orchestrator ends its output with a marker line that `harness-run` reads. `FLEET-DONE: {...}` is written only when the mission's DEBRIEF.md `Outcome` reads `done`. `FLEET-STOP: {...}` is written on every stop that asks the operator, carrying `gate_class` `routine` or `human_required`. A run that ends with neither marker, or whose marker does not parse, is reported as failed.
 
 Each run writes to its `FLEET_RUN_DIR`: `claude-stream.jsonl` (the raw stream), `harness-run.log` (human-readable, with every answer and its source), `state.json` (the status, question and gate class) and `brief.md` (a copy of the brief). The dispatcher sets `FLEET_RUN_DIR` and `FLEET_SLOT`.
 
-Its offline tests use a fake `claude` and make no network call: `tests/harness-run/run-tests.sh`. Phase 0 acceptance is checked by hand with `scripts/fleet-live-check.sh`, which runs the real `claude` and costs usage. See [INSTALL.md](INSTALL.md#9-fleet-runs-harness-run).
+Its offline tests use a fake `claude` and make no network call: `tests/harness-run/run-tests.sh`. Phase 0 acceptance is checked by hand with `scripts/fleet-live-check.sh`, which runs the real `claude` and costs usage. A check can leave a new mission folder and hook mode changes in this checkout, because `claude` starts in the harness root. The script deletes nothing. See [INSTALL.md](INSTALL.md#9-fleet-runs-harness-run) for the tidy-up.
 
 ## The Orchestrator Guard
 
