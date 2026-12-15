@@ -44,7 +44,7 @@ Setup, permissions, the QA browser, interactive and headless runs, and the check
 
 ## Configuration
 
-- `.claude/settings.json` sets the model to `opus`, pre-approves the GitHub, git and read-only commands the guards admit, denies `Bash(sed -i:*)`, `Bash(perl -i:*)`, `gh pr merge`, and pushes to protected branches, and registers the guards described below: the orchestrator, QA, push and gh guards.
+- `.claude/settings.json` sets the model to `opus`, pre-approves the GitHub, git and read-only commands the guards admit, denies `Bash(sed -i:*)`, `Bash(perl -i:*)`, `gh pr merge`, and pushes to protected branches, and registers the guards described below: the orchestrator, QA, push, gh and write guards.
 - The `tools:` line in each file under `.claude/agents/` decides what that subagent can use. An agent file with no `tools:` line inherits every tool.
 - `.claude/qa.conf` holds the QA origin lists. See [INSTALL.md](INSTALL.md#5-qa-allowlist-optional).
 - `.claude/headless.conf` (from `.claude/headless.conf.example`) answers in advance the questions a headless run would otherwise stop on. See [INSTALL.md](INSTALL.md#7-running-headless).
@@ -78,6 +78,22 @@ Without `jq` or `tr` the guard fails closed for pushes. It refuses any call whos
 | Never | every caller | `pr merge` (with `--auto` too); `pr review --approve`; merging through `gh api`; `repo delete, edit, archive, rename`; rulesets; secrets; variables; `auth` other than `status`; `alias`; `extension`; `config set`; `release create, delete, edit`; `workflow run, enable, disable`; assigning an issue or PR to Copilot |
 
 Anything not in a tier's list is refused, because aliases and extensions can run any program. Output flags are read in every tier: a `--jq` or `-q` program that names `env`, `input`, `import`, `include`, `module`, `$` or `__loc__` is refused, and so are Go templates (`--template`, and `-t` and `-T` where they take one). `/intake` pages with `gh api ... --paginate --jq`, which needs no `--slurp`. Developers write PR and issue bodies in single quotes or from a file with `--body-file`; a body file named like a secret (`.env`, `*.pem`, `*.key`) is refused. The gh guard fails closed for gh only: when it cannot finish its check, a call that names gh is refused. This is a deliberate exception to the fail-open decision of 2026-12-04, which the other hooks keep. The header of `.claude/hooks/gh-guard.sh` gives the reasons and the known limitations.
+
+## The Write Guard
+
+`.claude/hooks/write-guard.sh` is registered in `.claude/settings.json` on `Edit`, `Write`, `MultiEdit`, `NotebookEdit` and `Bash`. It judges every call, for every caller, the orchestrator and every specialist alike, and its refusals start `write-guard: `. It closes the routes by which an agent could plant a git hook. The pre-allowed git commands run repository hooks (`git commit` runs pre-commit, `git switch` and `git checkout` run post-checkout, `git merge` and `git pull` run post-merge, `git push` runs pre-push), so a planted hook runs outside every other guard.
+
+It refuses:
+
+- `Edit`, `Write`, `MultiEdit` and `NotebookEdit` on any path with a `.git` component (`.git/hooks/*`, `.git/config`, anything inside a git directory), and on a git config file outside a repository (`.gitconfig`, `git/config`, `etc/gitconfig`). Paths are judged after `..` is resolved and symlinks are followed.
+- Bash writes that could plant a hook or set `core.hooksPath`: a write-capable command or a redirect whose target has a `.git` component, a hard link or symlink into `.git`, and any `git config` or `git -c` that names `hooksPath`, in any letter case.
+- `find` with `-exec`, `-execdir`, `-ok`, `-okdir`, `-delete`, `-fprint`, `-fprint0`, `-fprintf` or `-fls`, and `git log`, `git diff` or `git show` with `--output`. The wrapped spellings (`env`, `command`, `xargs`, `find -exec git`) are read too.
+- Any Bash command it cannot read safely, when that command names `.git` or `hooksPath`. It fails closed.
+- `curl` without `-q` (or `--disable`) as its first argument. Write `curl -q -sI <url>`, which is the form the settings allow rules and the QA pre-flight check use.
+
+Plain reads still pass: `find` without those actions, `git log` and `git diff` without `--output`, `cat .git/HEAD`, and `git config --get` of keys other than `hooksPath`.
+
+The guard is registered with `"onFailure": "block"` and a timeout of 10 seconds. `onFailure` needs Claude Code v2.1.295 or later; on an older build a hook timeout or crash lets the call through. See [INSTALL.md](INSTALL.md#1-requirements). The guard fails closed for the calls it cannot check: when it cannot finish, it refuses a call that could name `.git`, `hooksPath`, a find action or `--output`, or a write, and lets through plain text. Its known limitations are listed in the header of `.claude/hooks/write-guard.sh`. The settings deny rules are a second layer for the forms a pattern can express. A syntax error in the hook refuses every `Edit`, `Write` and `Bash` call; [INSTALL.md](INSTALL.md#8-checking-it-works) gives the recovery.
 
 ## The QA Guard
 

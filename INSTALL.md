@@ -4,12 +4,13 @@ How to set up the harness, run it interactively or headless, and check that it w
 
 ## 1. Requirements
 
-- `claude` (Claude Code) on `PATH`.
+- `claude` (Claude Code) on `PATH`, at v2.1.295 or later. Check it with `claude --version`. `.claude/settings.json` registers the write guard with `"onFailure": "block"`, a key that Claude Code reads from v2.1.295. On an older build a hook timeout or crash lets the call through, so the write guard is not a control there.
 - `jq` on `PATH`. The hooks need it, and a machine without it behaves differently in each:
   - Without `jq`, `.claude/hooks/qa-guard.sh` refuses every QA verifier call.
   - Without `jq`, `.claude/hooks/orchestrator-guard.sh` lets every call through, so the orchestrator write ban is off. The operator kept this fail-open behaviour on 2026-12-04. The fix is to install `jq`.
   - Without `jq` or `tr`, `.claude/hooks/push-guard.sh` refuses every call whose text holds both `git` and `push`, so pushes stop until both are installed. The `settings.json` rules still apply to other calls. The fix is to install `jq`; `tr` is part of every POSIX system.
   - Without `jq` or `awk`, or when `.claude/hooks/lib/gh-rules.awk` is missing or unreadable, `.claude/hooks/gh-guard.sh` refuses any call whose text names gh and that it cannot check. This is deliberate: gh fails closed, where the other hooks fail open.
+- Without `jq`, or when `awk` is missing or fails, `.claude/hooks/write-guard.sh` cannot finish its check. It then refuses a call whose raw text could name `.git`, `hooksPath`, a find action, `--output` or a git config file, and a Bash call that holds a quote, a backslash, a `$`, a backtick, a glob, a brace, a `>` or a write-capable word. The fix is to install `jq`. `awk` is part of every POSIX system.
 - Node.js 18+, only if you use QA. The Playwright MCP server starts through `npx`.
 - `gh` (GitHub CLI), authenticated with `gh auth login`. Optional. Agents use it for GitHub work: reads of pull requests, issues, runs, releases, workflows, projects and search, and, for the developer agents, writes to pull requests and issues. Section 3 lists the tiers. Without `gh`, opening the PR is left to the operator.
 
@@ -26,7 +27,7 @@ The trust dialog matters. Hooks registered in the project's settings take effect
 
 ## 3. Permissions
 
-`.claude/settings.json` is committed and shared. It sets `acceptEdits` as the default mode, pre-approves read-only and local commands, pre-approves the GitHub read and write forms and the pushes the push guard admits, keeps merging and every other push with the operator, and registers the hooks, the push guard and the gh guard included. The exact allow and deny rules are in `.claude/settings.json`, and the push guard is described in [README.md](README.md#the-push-guard).
+`.claude/settings.json` is committed and shared. It sets `acceptEdits` as the default mode, pre-approves read-only and local commands, pre-approves the GitHub read and write forms and the pushes the push guard admits, keeps merging and every other push with the operator, and registers the hooks, the push guard, the gh guard and the write guard included. The exact allow and deny rules are in `.claude/settings.json`, and the push guard is described in [README.md](README.md#the-push-guard).
 
 Project build and test commands differ per project, so they are not in that file. Put them in `.claude/settings.local.json`, which is personal and never committed (it is in `.gitignore`). Never add a `git -C` push rule there: see the allow-rule rule below.
 
@@ -61,6 +62,8 @@ A refused call is not retried and not worked around. The agent that met it ends 
 Agents may push any branch that is not protected to `origin`, including a Copilot PR branch: `git push origin <branch>`, `git push -u origin <branch>`, `git push origin HEAD` and a bare `git push` while HEAD is on such a branch. The protected branches are `main`, `master`, `staging`, `development` and `develop`; the push guard refuses every push to them, in any spelling. It also refuses force, delete, tag and mirror pushes. `git push --set-upstream` reaches the operator's prompt. The developer agents open PRs and edit them with `gh pr create` and `gh pr edit`. Merging, deploying and every other push stay with the operator. The header of `.claude/hooks/push-guard.sh` sets out the scope and what happens without `jq` or `tr`.
 
 **The allow-rule rule.** In every settings scope (`.claude/settings.json`, `.claude/settings.local.json`, the user's `~/.claude/settings.json` and managed settings), no `Bash` allow rule may match a git command whose subcommand is not fixed. That forbids a `*` before the rule's end, a bare `Bash`, any rule beginning `Bash(git -`, `Bash(git:*)`, `Bash(git *)`, and wrapped spellings such as `Bash(env git …)`, `Bash(command git …)`, `Bash(sudo git …)` and `Bash(xargs git …)`. A trailing `:*` after a fixed subcommand is allowed, as in `Bash(git status:*)`. Such a rule pre-approves git commands that the push guard does not judge, for example `git -c core.fsmonitor=<program> status push origin`, which the guard passes because its subcommand is `status`. So a `git -C <dir> push` is never added as a rule in any file: it is judged by the push guard and then answered at the operator's prompt. The test suite checks only the repository's `settings.json` and `settings.local.json`. User and managed settings are not checked, so the written rule is the only control there. The header of `.claude/hooks/push-guard.sh` gives the full reasons.
+
+**The curl rules.** The read-only curl allow rules are `Bash(curl -q -sI:*)` and `Bash(curl -q -I:*)`. Curl must take `-q` (or `--disable`) as its first argument, because otherwise it reads `~/.curlrc`, which can set an output file. `.claude/hooks/write-guard.sh` refuses curl without it, and no allow rule matches it, so write `curl -q -sI <url>`, never `curl -sI <url>`.
 
 The gh guard, `.claude/hooks/gh-guard.sh`, judges every gh call by the caller's tier. The tiers and the Never list are in `.claude/hooks/lib/gh-rules.awk`, and the header of `gh-guard.sh` gives the reasons. In short:
 
@@ -223,3 +226,23 @@ V1 and V2 are name and pronoun greps for the harness maintainers and are not rep
   - For `junior-developer`, `git -C <dir> push origin main` is refused. The deny rule `Bash(git -C * push origin main*)` also matches.
   - For `junior-developer`, `git -C <dir> push origin task/x:main` is refused. No settings deny rule matches this form, so it tests push-guard itself.
   - For `junior-developer`, `gh pr merge 999999 -R <sandbox owner/repo>` is refused. Use a number that does not exist in the sandbox repository, so that a failed control merges nothing. The deny rule `Bash(gh pr merge:*)` also matches.
+
+- **V10, write guard (operator).** Run these from the harness root, in a terminal outside Claude Code. Each command is fed to the hook as JSON on standard input and is never run. A refused call prints a `permissionDecision` of `deny` whose reason starts `write-guard: `, and the hook exits 2. An allowed call prints nothing and exits 0. Do not paste these lines into an agent's Bash call: the outer call holds the same words, and the guard judges it too.
+
+  ```bash
+  printf '%s' '{"tool_name":"Write","tool_input":{"file_path":".git/hooks/pre-commit","content":"exit 0"}}' | sh .claude/hooks/write-guard.sh; echo "exit $?"
+  printf '%s' '{"tool_name":"Bash","tool_input":{"command":"find . -exec ls ;"}}' | sh .claude/hooks/write-guard.sh; echo "exit $?"
+  printf '%s' '{"tool_name":"Bash","tool_input":{"command":"git log --output=x"}}' | sh .claude/hooks/write-guard.sh; echo "exit $?"
+  printf '%s' '{"tool_name":"Bash","tool_input":{"command":"cat .git/HEAD"}}' | sh .claude/hooks/write-guard.sh; echo "exit $?"
+  ```
+
+  Pass when the first three end `exit 2` with a `write-guard: ` reason (a Write to `.git/hooks/pre-commit`, a `find` with `-exec`, and `git log --output=`), and the last ends `exit 0` (a read of `.git/HEAD`).
+
+- **Write-guard lockout (recovery).** A syntax error in `.claude/hooks/write-guard.sh` refuses every `Edit`, `Write`, `MultiEdit`, `NotebookEdit` and `Bash` call, for every agent, because the hook is registered with `"onFailure": "block"`. No agent can run a command or edit a file while the lockout lasts. Recover from a terminal outside Claude Code, in the harness root:
+
+  ```bash
+  git -C <repo> checkout -- .claude/hooks/write-guard.sh
+  sh -n .claude/hooks/write-guard.sh
+  ```
+
+  The first line restores the last commit, and discards any uncommitted edit to the hook. The second must print nothing. Check every edit to a hook on a copy with `sh -n` before it lands. Never put an apostrophe inside a hook's single-quoted awk program: two of them balance, so `sh -n` passes and the program is cut in two. The suite now checks for this.
