@@ -270,9 +270,21 @@
 #     before it, and a cd behind a wrapper (command cd, builtin cd, time cd) or spelled with a backslash (\cd,
 #     \builtin cd) is read as a cd. Not followed: a cd
 #     whose target is an expansion or a glob (refused in a command that names .git), cd - and popd, a CDPATH entry,
-#     a bare cd (to $HOME) and cd ~user/... (a word starting ~ other than ~ and ~/ is read as a relative name), and a
-#     cd inside a runner's inline code (above). A chain of cds that branch through subshells is read as one chain,
-#     which may judge more directories than the shell enters but not fewer.
+#     a bare cd (to $HOME), and a cd inside a runner's inline code (above). A cd to ~user, ~- or a directory-stack
+#     form is not followed either, and a command that writes after one is refused (see the tilde rule below). A
+#     chain of cds that branch through subshells is read as one chain, which may judge more directories than the
+#     shell enters but not fewer.
+#   - The tilde rule, for write and link/move targets, sources and cd targets. The prefix of a word is the text up to
+#     its first unquoted slash, or the whole word. When no character of the prefix is quoted or escaped: ~ and ~/x
+#     are HOME; ~+ and ~+/x are the working directory (read as . and ./x, so a cd before it moves them too); any
+#     other prefix (~user, ~-, ~N, ~+N, ~-N) is a folder the guard cannot know, so a write-capable command or
+#     redirect, or a link/move, with such a target or source is refused, and so is a command that writes after a cd
+#     to one (a read, such as cat ~user/x, passes). When any character of the prefix is quoted or escaped (\~/x,
+#     ~\/x, ~'/x', ~"/x", '~'/x, "~"/x) the shell does not expand it and writes ./~..., which the guard reads as
+#     that relative path. A quote after the first unquoted slash (~/'x', ~/"x") leaves the prefix unquoted, so it
+#     is still HOME. A ~ that is not at the start of a word (a=~/x, x:~/y) is not read as a tilde at all. ~+ is
+#     resolved exactly; ~user and ~- are refused because their value (a passwd entry, OLDPWD) is not known to the
+#     guard with certainty. A file-tool path is not shell-expanded: only ~ and ~/ are read there, as HOME.
 #   - Globs and expansions in write targets are judged only in a command that names .git. cp x */pre-commit in a
 #     repository where a directory is a symlink into .git is not seen.
 #   - A heredoc whose body holds an unbalanced quote, in a command that names no .git, can hide a later redirect from
@@ -573,6 +585,7 @@ in_git() {
   ig="$1"
   IG_WHY=""
   case "$ig" in
+    "~") ig="$HOME" ;;
     "~/"*) ig="$HOME/${ig#\~/}" ;;
   esac
   case "$ig" in
@@ -644,11 +657,16 @@ function lowq(s) {
   return tolower(s)
 }
 
-# unq(s): the text the shell would pass for one skeleton word. Quote markers become the quoted text. A word whose first
-# character comes from a quote or a backslash (\~/x, quoted ~ then /x) and that then starts with ~ is not a tilde
-# prefix to the shell, which writes ./~/x: it is returned as ./~/x so the caller reads a relative path and not HOME.
-function unq(s,   out, p, q, lead) {
-  lead = (index(s, "\001") == 2)
+# unq(s): the text the shell would pass for one skeleton word. Quote markers become the quoted text. The shell reads a
+# leading ~ as a tilde prefix only when no character of the prefix is quoted or escaped; the prefix runs up to the
+# first unquoted slash, or to the end of the word. So \~/x, ~\/x, ~"/x" and "~"/x all write ./~..., not HOME: such a
+# word that then starts with ~ is returned as ./~... so the caller reads a relative path and not HOME. A quote after
+# the first unquoted slash (~/"x") leaves the prefix unquoted, so that word is still HOME.
+function unq(s,   out, p, q, lead, pre, e) {
+  pre = s
+  e = index(pre, "/")
+  if (e > 0) pre = substr(pre, 1, e - 1)
+  lead = (index(pre, "\001") > 0)
   out = ""
   while ((p = index(s, "\001")) > 0) {
     q = index(s, "\002")
@@ -1654,6 +1672,26 @@ rel_add() {
   esac
 }
 
+# tilde_fix <path>: the shell expands an unquoted leading ~ (unq has already turned a quoted one into ./~...). ~ and ~/
+# are HOME, which in_git and the cd code read. ~+ is the working directory ($PWD, which a cd changes), so ~+ and ~+/x
+# are read as . and ./x, a relative path judged against each cd directory like any other. Every other tilde prefix
+# (~user, ~-, the directory-stack forms ~N, ~+N, ~-N) names a folder the guard cannot know, so TF_BAD is set and the
+# caller refuses. TF_OUT is the path to judge.
+tilde_fix() {
+  TF_BAD=0
+  TF_OUT="$1"
+  case "$1" in
+    "~" | "~/"*) ;;
+    "~+") TF_OUT="." ;;
+    "~+/"*) TF_OUT=".${1#\~+}" ;;
+    "~"*) TF_BAD=1 ;;
+  esac
+}
+
+# The reason given for a target or source that starts with a tilde prefix the guard cannot resolve.
+TILDE_WHY="starts with a tilde prefix the guard cannot resolve (~user, ~- or a directory-stack ~N: the shell expands it to a folder the guard does not know); spell the path out in full"
+CD_TILDE=""
+
 OLDIFS="$IFS"
 IFS="$NL"
 for line in $RES; do
@@ -1661,15 +1699,30 @@ for line in $RES; do
     "D$TAB"*) deny "${line#D$TAB}" ;;
     "W$TAB"*) HAS_W=1 ;;
     OK) SAW_OK=1 ;;
-    "P$TAB"*) if [ -z "$PATH_GIT" ] && in_git "${line#P$TAB}"; then PATH_GIT="${line#P$TAB}"; PATH_WHY="$IG_WHY"; fi; rel_add "${line#P$TAB}" ;;
-    "S$TAB"*) if [ -z "$SRC_GIT" ] && in_git "${line#S$TAB}"; then SRC_GIT="${line#S$TAB}"; SRC_WHY="$IG_WHY"; fi; rel_add "${line#S$TAB}" ;;
-    "C$TAB"*) if [ -z "$CD_GIT" ] && in_git "${line#C$TAB}"; then CD_GIT="${line#C$TAB}"; CD_WHY="$IG_WHY"; fi; CDLIST="$CDLIST${line#C$TAB}$NL" ;;
+    "P$TAB"*)
+      tilde_fix "${line#P$TAB}"
+      [ "$TF_BAD" = 0 ] || deny "a write-capable command or redirect has a target (${line#P$TAB}) that $TILDE_WHY"
+      if [ -z "$PATH_GIT" ] && in_git "$TF_OUT"; then PATH_GIT="$TF_OUT"; PATH_WHY="$IG_WHY"; fi; rel_add "$TF_OUT" ;;
+    "S$TAB"*)
+      tilde_fix "${line#S$TAB}"
+      [ "$TF_BAD" = 0 ] || deny "a command links to or moves a source (${line#S$TAB}) that $TILDE_WHY"
+      if [ -z "$SRC_GIT" ] && in_git "$TF_OUT"; then SRC_GIT="$TF_OUT"; SRC_WHY="$IG_WHY"; fi; rel_add "$TF_OUT" ;;
+    "C$TAB"*)
+      tilde_fix "${line#C$TAB}"
+      if [ "$TF_BAD" = 1 ]; then CD_TILDE="${line#C$TAB}"; continue; fi
+      if [ -z "$CD_GIT" ] && in_git "$TF_OUT"; then CD_GIT="$TF_OUT"; CD_WHY="$IG_WHY"; fi; CDLIST="$CDLIST$TF_OUT$NL" ;;
   esac
 done
 IFS="$OLDIFS"
 
 # A run that never printed its final line did not finish: empty output with exit 0 is not a pass.
 [ "$SAW_OK" = 1 ] || failsafe "awk did not finish the scan" "$CMD" dec
+
+# A cd to ~user, ~- or a directory-stack form moves to a folder the guard cannot know; a write after it could land in
+# a .git directory there. Refused only when the command writes, so reading after such a cd still passes.
+if [ -n "$CD_TILDE" ] && [ "$HAS_W" = 1 ]; then
+  deny "the command changes into a directory ($CD_TILDE) that $TILDE_WHY, and then writes"
+fi
 
 # A relative target after a cd is written in the directory the cd moved into, not in .cwd: cd src && cp x ../hl-config
 # writes next to src, and cd src; cd ../link; cp x pre-commit writes in link. So each directory a cd names is read

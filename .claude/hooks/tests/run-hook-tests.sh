@@ -4266,6 +4266,55 @@ RUN_HOME="$TLH1"
 expect DENY  "plain ~/tlk/pre-commit still reads ~ as HOME (link in HOME)" "$WGUARD" "$(wg_bash 'cp x ~/tlk/pre-commit' "$TLC2")"
 RUN_HOME="$TLH2"
 expect ALLOW "plain ~/tlk/pre-commit with a clean HOME passes (the link is only in ./~)" "$WGUARD" "$(wg_bash 'cp x ~/tlk/pre-commit' "$TLC1")"
+
+echo "== write-guard.sh: the tilde prefix runs to the first unquoted slash (fix round 1, review 2 C-1, W-1, W-2, S-1, S-2)"
+# A quote or backslash anywhere in the prefix, including on the slash that ends it, stops the expansion: ~'/x', ~"/x" and
+# ~\/x are the relative path ./~/x. A quote after the unquoted slash leaves the prefix alone: ~/'x' is HOME.
+tl_q1='cp x ~'"'"'/tlk/pre-commit'"'"
+tl_q2='cp x ~"/tlk/pre-commit"'
+tl_q3='cp x ~\/tlk/pre-commit'
+for tl_c in "$tl_q1" "$tl_q2" "$tl_q3"; do
+  RUN_HOME="$TLH2"
+  wg_flip "the slash in the tilde prefix is quoted or escaped, so it is ./~ (link in ./~): $tl_c" "$WGT" "$TLC1" "$tl_c"
+  RUN_HOME="$TLH1"
+  expect ALLOW "quoted slash, not HOME (link only in HOME): $tl_c" "$WGUARD" "$(wg_bash "$tl_c" "$TLC2")"
+  expect DENY  "rule deleted, the same call is refused on HOME's account: $tl_c" "$WGT" "$(wg_bash "$tl_c" "$TLC2")"
+done
+# S-1: positive control, a quote after the unquoted slash is still HOME.
+RUN_HOME="$TLH1"
+expect DENY  "~/'tlk'/pre-commit is still HOME (link in HOME)" "$WGUARD" "$(wg_bash "cp x ~/'tlk'/pre-commit" "$TLC2")"
+expect DENY  "~/\"tlk\"/pre-commit is still HOME (link in HOME)" "$WGUARD" "$(wg_bash 'cp x ~/"tlk"/pre-commit' "$TLC2")"
+# S-2: a quoted ~ in a cd is the literal ./~, so the directory is ./~/tlk, a link into .git/hooks.
+RUN_HOME="$TLH2"
+wg_flip "cd '~'/tlk then a relative write: the link is in ./~" "$WGT" "$TLC1" "cd '~'/tlk; cp x pre-commit"
+
+# W-1: ~+ is the working directory and is read exactly; ~user, ~- and the directory-stack forms are refused as write
+# targets, link/move sources and cd targets. TLC3 holds h and sub/h, both symlinks into .git/hooks.
+TLC3="$WGROOT/tilde-cwd3"
+mkdir -p "$TLC3/sub"
+ln -s "$WGP/.git/hooks" "$TLC3/h"
+ln -s "$WGP/.git/hooks" "$TLC3/sub/h"
+wg_mutant tildeplus -e 's/"~+\/"\*) TF_OUT=/"~+\/"*) TF_NOP=/'
+WGPLUS="$WGM"
+wg_mutant tildebad -e 's/"~"\*) TF_BAD=1/"~"*) TF_BAD=0/'
+WGBAD="$WGM"
+RUN_HOME="$TLH2"
+wg_flip "~+/h/pre-commit is under the working directory (link h)"            "$WGPLUS" "$TLC3" 'cp x ~+/h/pre-commit'
+wg_flip "~+ after a cd is the directory the cd moved into"                   "$WGPLUS" "$TLC3" 'cd sub; cp x ~+/h/pre-commit'
+wg_flip "redirect to ~+/h/pre-commit"                                        "$WGPLUS" "$TLC3" 'echo x > ~+/h/pre-commit'
+expect ALLOW "quoted slash after ~+ is the literal ./~+, not the working directory" "$WGUARD" "$(wg_bash "cp x ~+'/h/pre-commit'" "$TLC3")"
+expect ALLOW "~+ with a plain target passes"                                 "$WGUARD" "$(wg_bash 'cp x ~+/plain.txt' "$TLC3")"
+wg_flip "~- write target cannot be resolved"                                 "$WGBAD" "$TLC3" 'cp x ~-/h/pre-commit'
+wg_flip "~user write target cannot be resolved"                              "$WGBAD" "$TLC3" 'cp x ~root/h/pre-commit'
+wg_flip "~user redirect target cannot be resolved"                           "$WGBAD" "$TLC3" 'echo x > ~root/f'
+wg_flip "directory-stack ~1 write target cannot be resolved"                 "$WGBAD" "$TLC3" 'cp x ~1/h/pre-commit'
+wg_flip "~+1 write target cannot be resolved"                                "$WGBAD" "$TLC3" 'cp x ~+1/h/pre-commit'
+wg_flip "~user link/move source cannot be resolved"                          "$WGBAD" "$TLC3" 'mv ~root/x y'
+wg_flip "cd ~user then a write"                                              "$WGBAD" "$TLC3" 'cd ~root; cp x y'
+wg_flip "cd ~- then a write"                                                 "$WGBAD" "$TLC3" 'cd ~-; cp x y'
+expect ALLOW "reading ~user/x passes"                                        "$WGUARD" "$(wg_bash 'cat ~root/x' "$TLC3")"
+expect ALLOW "reading ~-/x passes"                                           "$WGUARD" "$(wg_bash 'cat ~-/x' "$TLC3")"
+expect ALLOW "cd ~user then a read passes"                                   "$WGUARD" "$(wg_bash 'cd ~root; cat y' "$TLC3")"
 unset RUN_HOME
 
 echo "== orchestrator-guard.sh and write-guard.sh on the same curl command (N2): the QA reachability check passes both"
