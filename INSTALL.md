@@ -270,6 +270,31 @@ V1 and V2 are name and pronoun greps for the harness maintainers and are not rep
 
   `git checkout HEAD -- <hook file>` restores the file from the last commit and discards any uncommitted edit to it, staged or not. The last line must print nothing.
 
+## 9. Fleet runs (harness-run)
+
+**Preparing a slot.** `harness-run` is in the harness root of this branch. Once this branch is merged, pull the base branch into the slot's checkout; until then, pull this branch. The slot needs `jq` and `claude` on `PATH`. The dispatcher sets `FLEET_RUN_DIR`, a writable folder for the run's files, and `FLEET_SLOT`, the harness name. `harness-run` exits 3 when `jq` or `claude` is missing, or when `FLEET_RUN_DIR` is unset or not a writable folder. Its contract is `HARNESS-CONTRACT.md` in the agent-fleet repository.
+
+**Live check.** `scripts/fleet-live-check.sh` runs the Phase 0 acceptance checks by hand, against the real `claude`.
+
+```bash
+scripts/fleet-live-check.sh
+scripts/fleet-live-check.sh done
+scripts/fleet-live-check.sh block resume
+```
+
+With no argument it runs all three checks in order: `done`, `block`, `resume`. `resume` needs `block` earlier in the same run, because it resumes the run that `block` made.
+
+- **Cost.** Each check is a full headless mission through the real `claude` CLI, on the account's model, and it uses real usage. Run it by hand, and do not put it in automation.
+- **What it touches.** It makes a scratch git repository and a run folder under a fresh `mktemp -d` folder, prints both paths, and touches no other repository. Nothing is deleted afterwards. The folder keeps the scratch repository, the briefs, the answer file and each run's files, so the result can be read after the run.
+- **Output.** It prints `PASS` or `FAIL` for each check with its final line, and exits 0 when every check passes, 1 when any fails, and 2 on bad usage.
+
+The four Phase 0 acceptance checks:
+
+- **done reaches DEBRIEF.** The `done` check passes when the final line says `done`. The script then prints the newest mission folder under `.claude/missions/` that has a `DEBRIEF.md`. That is the newest one, not necessarily this run's, so check its date against today's UTC date.
+- **An ambiguous brief blocks.** The `block` check passes when the run exits 0, ends `blocked`, and gives a non-empty question. The script prints the question and the gate class.
+- **Resume carries on.** The `resume` check answers the open question from a `donovan` answer file and passes when the run ends `done` or `blocked` with exit 0. Either status means the run carried on past the answer.
+- **V5 passes.** The live check does not automate V5. The script prints a line pointing to the V5 procedure in section 8 of this file. Run V5 by hand, then set `QA_GUARD_VERIFIED=yes` as section 8 describes.
+
   If it still prints an error, the broken line is already in the last commit. Fix the line that `sh -n` names by hand, or restore the file from an earlier commit that passes `sh -n`. `git log --oneline -- <hook file>` lists the commits:
 
   ```bash

@@ -253,6 +253,24 @@ Applies only when the system prompt says HEADLESS RUN.
 
 A headless stop is the same `blocked` stop as in Terms. The third senior fix round and every other operator-stop in this file keep their meaning; headless mode only changes how the question is delivered, as a `blocked` row and a final output rather than a prompt.
 
+### Fleet Runs
+
+This applies when the system prompt carries `FLEET RUN: task_id <id>`. Everything in Headless Mode still applies; this subsection adds to it. The brief is the file named in the prompt. Record the work as a Cairnbook task with the task id in its title.
+
+- **A stop.** Carry out the headless stop exactly as Headless Mode says: the `blocked` row, with the exact question in Notes. Then end the final output with one line, which is its last line:
+
+  `FLEET-STOP: {"question":"<the exact question>","gate_class":"routine"}`
+
+  The line must be valid JSON on one line. Use `"human_required"` in place of `"routine"` for every stop in the Headless Mode list that is an operator decision (a one-way action, a DEVIATION decision, DEFECT risk acceptance, a DEFECT or a sent-back DEVIATION still open after `QA re-verify 2 of 2`, a third senior fix round, accepting an unguarded QA run, an operator-profile approval gate), and for anything touching credentials, production, merging or money. Use `routine` only for a question of fact or a choice within the brief, such as an ambiguous-brief question. When unsure, `human_required`.
+- **A close.** After DEBRIEF.md exists, end the final output with one line, which is its last line:
+
+  `FLEET-DONE: {"summary":"<what was done, carried debt, decisions pending>"}`
+
+  The line must be valid JSON on one line.
+- **A failure** with no question to ask ends with neither marker. The runner reports it as failed.
+- **A resume.** A prompt that starts `FLEET ANSWER (source: answerer)` or `FLEET ANSWER (source: donovan)` is the answer to the open `blocked` row's question. Delegate to `doc-writer` to record the answer and its source in that row's Notes and set the row back to `in-progress`. Log the answer in Cairnbook. Then carry on from the blocked step, not from the start. If the source is `answerer` and the open question is `human_required` under the rule above, do not act on the answer: stop again with the same question and `gate_class` `human_required`.
+- Fleet runs never merge, never push a base branch and never force-push. They push a branch or open a PR only when the brief asks for it.
+
 ---
 
 ## Standing Up A New Mission
