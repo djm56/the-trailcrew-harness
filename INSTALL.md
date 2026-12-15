@@ -59,7 +59,7 @@ Without an allow rule, a headless run refuses the command and ends the step with
 
 A command that is in neither file prompts in interactive mode and is refused in headless mode. Nobody is there to answer a prompt in a headless run.
 
-A refused call is not retried and not worked around. The agent that met it ends its step with `STEP [N] BLOCKED` and a `NEEDS` line that names the one thing that would unblock it, such as the allow rule `"Bash(npm test:*)"`. The protocol is in the "When A Call Is Refused" section of each agent file in `.claude/agents/`, and the orchestrator's handling is in `.claude/agents/orchestrator.md` (Execution Loop, step B). Add the named rule to `.claude/settings.local.json` and run again. If the `NEEDS` line names a `git -C … push`, do not add it as a rule: that push is answered at the operator's prompt (see the allow-rule rule above).
+A refused call is not retried and not worked around. The agent that met it ends its step with `STEP [N] BLOCKED` and a `NEEDS` line that names the one thing that would unblock it, such as the allow rule `"Bash(npm test:*)"`. The protocol is in the "When A Call Is Refused" section of each agent file in `.claude/agents/`, and the orchestrator's handling is in `.claude/agents/orchestrator.md` (Execution Loop, step B). Add the named rule to `.claude/settings.local.json` and run again. For a runner rule such as `Bash(npm test:*)`, read the runner-rule warning above first. If the `NEEDS` line names a `git -C … push`, do not add it as a rule: that push is answered at the operator's prompt (see the allow-rule rule above).
 
 Agents may push any branch that is not protected to `origin`, including a Copilot PR branch: `git push origin <branch>`, `git push -u origin <branch>`, `git push origin HEAD` and a bare `git push` while HEAD is on such a branch. The protected branches are `main`, `master`, `staging`, `development` and `develop`; the push guard refuses every push to them, in any spelling. It also refuses force, delete, tag and mirror pushes. `git push --set-upstream` reaches the operator's prompt. The developer agents open PRs and edit them with `gh pr create` and `gh pr edit`. Merging, deploying and every other push stay with the operator. The header of `.claude/hooks/push-guard.sh` sets out the scope and what happens without `jq` or `tr`.
 
@@ -240,18 +240,45 @@ V1 and V2 are name and pronoun greps for the harness maintainers and are not rep
 
   Pass when the first three end `exit 2` with a `write-guard: ` reason (a Write to `.git/hooks/pre-commit`, a `find` with `-exec`, and `git log --output=`), and the last ends `exit 0` (a read of `.git/HEAD`).
 
-- **Write-guard lockout (recovery).** A syntax error in `.claude/hooks/write-guard.sh` refuses every `Edit`, `Write`, `MultiEdit`, `NotebookEdit` and `Bash` call, for every agent. `sh` exits 2 on a parse error, and Claude Code treats exit 2 from a PreToolUse hook as a block, whether or not the entry sets `"onFailure": "block"`. So a syntax error in any hook registered on `Bash` (`push-guard.sh`, `gh-guard.sh` or `write-guard.sh`) stops every Bash call, and one in `write-guard.sh` also stops every Edit, Write, MultiEdit and NotebookEdit call. `"onFailure": "block"` adds the timeout and crash cases, where the hook would otherwise let the call through. No agent can run a command or edit a file while the lockout lasts. Recover from a terminal outside Claude Code, in the harness root:
+- **Hook lockout (recovery).** A syntax error in a hook makes `sh` exit 2, and Claude Code treats exit 2 from a PreToolUse hook as a block, whether or not the entry sets `"onFailure": "block"`. The calls that hook judges are then refused for every agent, until the file parses again. These are the hooks registered in `.claude/settings.json`, and the calls each one stops:
+
+  | Hook | Registered on | A syntax error stops |
+  |------|---------------|----------------------|
+  | `orchestrator-guard.sh` | `Edit`, `Write`, `MultiEdit`, `NotebookEdit`, `Bash` | every call of those tools |
+  | `qa-guard.sh` | `Write`, `Edit`, `mcp__.*` | every `Write`, `Edit` and MCP call |
+  | `push-guard.sh` | `Bash` | every `Bash` call |
+  | `gh-guard.sh` | `Bash` | every `Bash` call |
+  | `write-guard.sh` | `Edit`, `Write`, `MultiEdit`, `NotebookEdit`, `Bash` | every call of those tools; its entry also sets `"onFailure": "block"`, which covers the timeout and crash cases too |
+
+  No agent can make those calls while the lockout lasts. Recover from a terminal outside Claude Code, in the harness root. Run `sh -n` on each hook. A file that passes prints nothing, and the one that prints an error is the broken file:
 
   ```bash
-  git checkout -- .claude/hooks/write-guard.sh
+  sh -n .claude/hooks/orchestrator-guard.sh
+  sh -n .claude/hooks/qa-guard.sh
+  sh -n .claude/hooks/push-guard.sh
+  sh -n .claude/hooks/gh-guard.sh
   sh -n .claude/hooks/write-guard.sh
   ```
 
-  The first line restores the file from the last commit and discards any uncommitted edit to it. The second must print nothing. If it still prints an error, the broken line is already in the last commit. Fix the line that the error names by hand, or restore the file from an earlier commit that passes `sh -n` (`git log --oneline -- .claude/hooks/write-guard.sh` lists them), then run the check again:
+  Then restore the broken file, which is `<hook file>` below, from the last commit. For example, `.claude/hooks/write-guard.sh`:
 
   ```bash
-  git checkout <commit> -- .claude/hooks/write-guard.sh
-  sh -n .claude/hooks/write-guard.sh
+  git status -- <hook file>
+  git checkout HEAD -- <hook file>
+  sh -n <hook file>
   ```
+
+  `git checkout HEAD -- <hook file>` restores the file from the last commit and discards any uncommitted edit to it, staged or not. The last line must print nothing.
+
+  If it still prints an error, the broken line is already in the last commit. Fix the line that `sh -n` names by hand, or restore the file from an earlier commit that passes `sh -n`. `git log --oneline -- <hook file>` lists the commits:
+
+  ```bash
+  git restore --source=<commit> --worktree -- <hook file>
+  sh -n <hook file>
+  ```
+
+  `git restore --source=<commit> --worktree` changes the working tree only and stages nothing. Do not use `git checkout <commit> -- <hook file>` here: it stages the old content, and a later commit would take that hook back silently.
+
+  Before the next commit, run `git status` and read the change to the hook. A restored file shows as modified against HEAD, so the next commit would carry it. Commit it only when that restore is what you mean to keep.
 
   Check every edit to a hook on a copy with `sh -n` before it lands. Never put an apostrophe inside a hook's single-quoted awk program: two of them balance, so `sh -n` passes and the program is cut in two. The suite now checks for this.

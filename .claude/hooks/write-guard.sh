@@ -320,8 +320,10 @@
 #     onFailure block). Check an edit with sh -n on a copy before it lands, and check that no line of the awk
 #     program (AWK_WG, in single quotes) holds an apostrophe: two of them balance, so sh -n passes and the program
 #     is cut in two. Recovery from such a lockout is out of band, since no agent can run a command or edit a file
-#     while it lasts: from a terminal outside Claude Code, git checkout -- .claude/hooks/write-guard.sh restores the
-#     last commit (or fix the line by hand), then sh -n .claude/hooks/write-guard.sh must print nothing. This
+#     while it lasts: from a terminal outside Claude Code, git checkout HEAD -- .claude/hooks/write-guard.sh restores
+#     the last commit and drops an uncommitted edit. Or fix the line by hand, or restore an earlier commit with
+#     git restore --source=<commit> --worktree -- .claude/hooks/write-guard.sh, which stages nothing. Then
+#     sh -n .claude/hooks/write-guard.sh must print nothing. This
 #     happened once, on 2026-12-15, and was recovered that way.
 #   - A command that holds hookspath as plain text is judged only when it also writes a file, runs git config, or
 #     names a GIT_CONFIG_ variable. echo core.hooksPath and grep -r hooksPath docs pass.
