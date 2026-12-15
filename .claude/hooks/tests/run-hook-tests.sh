@@ -3057,6 +3057,12 @@ printf '[core]\n' > "$WGP/.git/config"
 printf '#!/bin/sh\n' > "$WGP/.git/hooks/pre-rebase"
 ln "$WGP/.git/config" "$WGP/hl-config"
 ln "$WGP/.git/hooks/pre-rebase" "$WGP/hl-hook"
+# A chain of 8 symlinks that ends at src (chain0 -> chain1 -> ... -> chain7 -> src), and one symlink to src (onehop),
+# for the whole-command symlink budget (senior fix round 2, W-1).
+ln -s src "$WGP/chain7"
+wgi=6
+while [ "$wgi" -ge 0 ]; do ln -s "chain$((wgi + 1))" "$WGP/chain$wgi"; wgi=$((wgi - 1)); done
+ln -s src "$WGP/onehop"
 WGUARD="${WRITE_GUARD:-$HOOKS/write-guard.sh}"
 
 # JSON builders. cwd is the working directory of the call. The _sub forms are a specialist (agent_id and agent_type set).
@@ -3863,6 +3869,18 @@ printf 'env%s' "$(wg_rep ' touch' 3900)" > "$WGTD/c11.txt"
 printf 'xargs%s' "$(wg_rep ' git' 3900)" > "$WGTD/c12.txt"
 printf 'curl -q -sI -o%s http://x' "$(wg_rep 'a/' 15000)" > "$WGTD/c13.txt"
 printf 'echo x > %sx' "$(wg_rep 'a/' 1000)" > "$WGTD/c14.txt"
+# Senior fix round 2 (W-1): symlink-heavy paths. 40 targets through the 8-hop chain, a cd into the chain followed by 31
+# relative targets (each one a path through the chain), and the same two through one symlink, which pass.
+WGCH40="touch"
+WGOH40="touch"
+WGT31="touch"
+wgi=1
+while [ "$wgi" -le 40 ]; do
+  WGCH40="$WGCH40 chain0/a$wgi"
+  WGOH40="$WGOH40 onehop/a$wgi"
+  [ "$wgi" -le 31 ] && WGT31="$WGT31 a$wgi"
+  wgi=$((wgi + 1))
+done
 WGTIMEOUT="$(command -v timeout)"
 # wg_timed_cases <label>: the worst-case inputs, with the guard under the awk now first on PATH.
 wg_timed_cases() {
@@ -3883,6 +3901,10 @@ wg_timed_cases() {
   expect DENY  "[$1] timed: xargs then 3900 git words (over the wrapped cap)"   "$WGUARD" "$(wg_bigjson "$WGTD/c12.txt" "$WGP")"
   expect DENY  "[$1] timed: a 30000-byte path on curl -o (over the path bound)" "$WGUARD" "$(wg_bigjson "$WGTD/c13.txt" "$WGP")"
   expect DENY  "[$1] timed: a redirect to a path of 1000 components"           "$WGUARD" "$(wg_bigjson "$WGTD/c14.txt" "$WGP")"
+  expect DENY  "[$1] timed: 40 targets through an 8-hop symlink chain"         "$WGUARD" "$(wg_bash "$WGCH40" "$WGP")"
+  expect DENY  "[$1] timed: cd into the 8-hop chain, then 31 relative targets" "$WGUARD" "$(wg_bash "cd chain0; $WGT31" "$WGP")"
+  expect ALLOW "[$1] timed: 40 targets through one symlink"                    "$WGUARD" "$(wg_bash "$WGOH40" "$WGP")"
+  expect ALLOW "[$1] timed: cd through one symlink, then 31 relative targets"  "$WGUARD" "$(wg_bash "cd onehop; $WGT31" "$WGP")"
   RUN_TMO_CMD=""
 }
 wg_timed_cases "default awk"
@@ -4024,6 +4046,59 @@ expect DENY  "env with 600 words (over the wrapped-command cap)" "$WGUARD" "$(wg
 expect ALLOW "env with 400 words"                        "$WGUARD" "$(wg_bash "env$(wg_rep ' touch' 400)" "$WGP")"
 expect_reason "the wrapped-command cap says to run smaller commands" "$WGUARD" "$(wg_bash "env$(wg_rep ' touch' 600)" "$WGP")" "smaller commands"
 
+# Senior fix round 2 (review of the fourth commit): a cd behind a wrapper (C1), and the whole-command symlink budget (W-1).
+echo "== write-guard.sh: Bash, a cd behind a wrapper or among the plain words of eval is read as a cd (C1)"
+wg_list DENY "$WGP" <<'WGD40'
+command cd .git && cp myconf config
+builtin cd .git/hooks; cp script pre-commit
+time cd .git/hooks; touch pre-commit
+command cd link && cp x pre-commit
+command cd src && cp x ../hl-config
+builtin cd link; echo x > pre-commit
+builtin pushd link && touch pre-commit
+command -p cd -P link && touch pre-commit
+command -- cd link && touch pre-commit
+time -p cd link; cp x pre-commit
+eval cd link; cp x pre-commit
+eval cd .git/hooks; touch pre-commit
+eval cp x link/pre-commit
+env cd link && touch pre-commit
+nohup cd link; touch pre-commit
+WGD40
+wg_list ALLOW "$WGP" <<'WGA40'
+command cd src && cp x y
+builtin cd src; touch a.js
+time cd src; echo x > a.js
+eval cd src; touch a.js
+command -v cd
+time ls
+eval echo hi
+WGA40
+echo "== write-guard.sh: Bash, a command whose paths go through more than 128 symlinks in all is refused (W-1)"
+# WGCH40, WGOH40 and WGT31 are built with the timed cases above, which also run these four under a timeout.
+expect DENY  "40 targets through an 8-hop symlink chain (over the 128-hop budget)" "$WGUARD" "$(wg_bash "$WGCH40" "$WGP")"
+expect DENY  "cd into an 8-hop chain, then 31 relative targets (over the budget)"   "$WGUARD" "$(wg_bash "cd chain0; $WGT31" "$WGP")"
+expect ALLOW "40 targets through one symlink (40 hops)"                             "$WGUARD" "$(wg_bash "$WGOH40" "$WGP")"
+expect ALLOW "cd through one symlink, then 31 relative targets"                     "$WGUARD" "$(wg_bash "cd onehop; $WGT31" "$WGP")"
+expect ALLOW "one target through the 8-hop chain"                                   "$WGUARD" "$(wg_bash 'touch chain0/a1' "$WGP")"
+expect_reason "the symlink budget refusal says to run smaller commands"             "$WGUARD" "$(wg_bash "$WGCH40" "$WGP")" "smaller commands"
+# Mutation controls for round 2. C1: cd read only as the command word again (the round-1 condition).
+wg_mutant wrapcd -e 's/if ((cc == j || cend > j) && (name == "cd"/if ((cc == j) \&\& (name == "cd"/'
+wg_flip "command cd .git && cp myconf config"          "$WGM" "$WGP" 'command cd .git && cp myconf config'
+wg_flip "builtin cd .git/hooks; cp script pre-commit"  "$WGM" "$WGP" 'builtin cd .git/hooks; cp script pre-commit'
+wg_flip "time cd .git/hooks; touch pre-commit"         "$WGM" "$WGP" 'time cd .git/hooks; touch pre-commit'
+wg_flip "command cd link && cp x pre-commit"           "$WGM" "$WGP" 'command cd link && cp x pre-commit'
+wg_flip "command cd src && cp x ../hl-config"          "$WGM" "$WGP" 'command cd src && cp x ../hl-config'
+wg_flip "eval cd link; cp x pre-commit"                "$WGM" "$WGP" 'eval cd link; cp x pre-commit'
+# eval read as a wrapper: deleted, the words after eval are not read at all.
+wg_mutant evalwords -e 's/if (name0 in WRAP || name0 == "eval") {/if (name0 in WRAP) {/'
+wg_flip "eval cd link; cp x pre-commit (eval words unread)" "$WGM" "$WGP" 'eval cd link; cp x pre-commit'
+wg_flip "eval cp x link/pre-commit"                    "$WGM" "$WGP" 'eval cp x link/pre-commit'
+# W-1: the budget raised out of reach, 40 targets through the 8-hop chain pass (each is under 8 hops on its own).
+wg_mutant hopbudget -e 's/^PH_MAX=128$/PH_MAX=100000/'
+wg_flip "40 targets through an 8-hop symlink chain"    "$WGM" "$WGP" "$WGCH40"
+wg_flip "cd into an 8-hop chain, then 31 relative targets" "$WGM" "$WGP" "cd chain0; $WGT31"
+
 echo "== orchestrator-guard.sh and write-guard.sh on the same curl command (N2): the QA reachability check passes both"
 # wg_cross <orch want> <write want> <command>: the same orchestrator call (no agent_id) through both guards. A Bash call
 # runs only when every hook allows it, so the reachability check needs ALLOW from both.
@@ -4061,18 +4136,22 @@ expect DENY  "-q-first rule deleted, orchestrator-guard refuses curl --disable -
 expect ALLOW "first-only rule deleted, orchestrator-guard passes curl -sI -q" "$OGA" "$(wg_bash 'curl -sI -q http://localhost:8080/' "$WGP")"
 
 echo "== write-guard.sh: mutation controls (each refusal deleted in a copy of the guard; the same call then passes)"
-# The hard-link check is deleted too: .git/config exists in the fixture, and it is the same file as itself, so that
-# check alone would still refuse an Edit of it (a second layer, with its own controls below).
-wg_mutant filetools -e 's/^has_git_comp() {/has_git_comp() { return 1/' -e 's/^function has_gitcomp(s,   e, t) {/& return 0/' -e 's/^hard_linked_git() {/hard_linked_git() { return 1/'
+# The lexical .git test alone. Every control here names a file that does not exist, so the hard-link check (which needs
+# an existing file) cannot refuse it, and the flip belongs to the lexical test.
+wg_mutant filetools -e 's/^has_git_comp() {/has_git_comp() { return 1/' -e 's/^function has_gitcomp(s,   e, t) {/& return 0/'
 MUT_COMP="$WGM"
 wg_flip_file "Write to .git/hooks/pre-push" "$MUT_COMP" Write "$WGP/.git/hooks/pre-push" "$WGP"
-wg_flip_file "Edit of .git/config"           "$MUT_COMP" Edit  "$WGP/.git/config" "$WGP"
 wg_flip_file "relative ../.git/x from src"   "$MUT_COMP" Write "../.git/x" "$WGP/src"
+# .git/config exists, and it is the same file as itself, so the hard-link check also refuses an Edit of it: the lexical
+# test alone deleted still refuses it, and the call passes only with both deleted (the control for the pair).
+expect DENY  "lexical test deleted alone, the hard-link check still refuses an Edit of .git/config" "$MUT_COMP" "$(wg_file Edit "$WGP/.git/config" "$WGP")"
+wg_mutant filehard -e 's/^has_git_comp() {/has_git_comp() { return 1/' -e 's/^function has_gitcomp(s,   e, t) {/& return 0/' -e 's/^hard_linked_git() {/hard_linked_git() { return 1/'
+wg_flip_file "Edit of .git/config (lexical and hard-link checks deleted)" "$WGM" Edit "$WGP/.git/config" "$WGP"
 wg_flip "cp into .git/hooks"                 "$MUT_COMP" "$WGP" 'cp x .git/hooks/pre-push'
 wg_flip "redirect into .git/hooks"           "$MUT_COMP" "$WGP" 'echo x > .git/hooks/pre-push'
 wg_flip "tee into .git/hooks"                "$MUT_COMP" "$WGP" 'echo x | tee .git/hooks/pre-push'
 wg_flip "cd into .git/hooks then cp"         "$MUT_COMP" "$WGP" 'cd .git/hooks && cp x pre-commit'
-wg_mutant physical -e 's/^phys() {/phys() { printf "%s" "$1"; return 0/'
+wg_mutant physical -e 's/^phys() {/phys() { PHYS_R="$1"; return 0/'
 wg_flip_file "Write through a symlink to .git/hooks" "$WGM" Write "$WGP/link/pre-commit" "$WGP"
 wg_flip_file "Write to a dangling symlink into .git" "$WGM" Write "$WGP/dang" "$WGP"
 wg_flip_file "Write through a relative symlink"      "$WGM" Write "$WGP/rel/pre-commit" "$WGP"
@@ -4094,10 +4173,15 @@ wg_flip "redirect with the cwd in .git/hooks" "$WGM" "$WGP/.git/hooks" 'echo x >
 wg_flip "cp with the cwd in .git/hooks"       "$WGM" "$WGP/.git/hooks" 'cp x pre-commit'
 wg_flip "tee with the cwd in .git/hooks"      "$WGM" "$WGP/.git/hooks" 'echo x | tee pre-commit'
 wg_flip "touch with the cwd in .git/hooks"    "$WGM" "$WGP/.git/hooks" 'touch pre-commit'
-# The cd-relative check (senior fix round 1) also refuses this command, by reading pre-commit inside link, so the mutant
-# deletes it as well; that check has its own controls below.
-wg_mutant cdshell -e 's/^if \[ -n "\$CD_GIT" \] && \[ "\$HAS_W" = 1 \]; then/if false; then/' -e 's/^if \[ -n "\$CDLIST" \]; then/if false; then/'
-wg_flip "cd into a symlink to .git/hooks, then cp" "$WGM" "$WGP" 'cd link && cp x pre-commit'
+# The cd-directory rule alone: the write after the cd is to an absolute path, so the cd-relative check (which reads only
+# relative targets) has nothing to read, and the flip belongs to this rule.
+wg_mutant cdshell -e 's/^if \[ -n "\$CD_GIT" \] && \[ "\$HAS_W" = 1 \]; then/if false; then/'
+wg_flip "cd into a symlink to .git/hooks, then cp to an absolute path" "$WGM" "$WGP" 'cd link && cp x /tmp/wg-out'
+# A relative target there is refused by both rules: the cd-directory rule deleted alone still refuses it, and it passes
+# only with the cd-relative check deleted too (the control for the pair).
+expect DENY  "cd-directory rule deleted alone, the cd-relative check still refuses cd link && cp x pre-commit" "$WGM" "$(wg_bash 'cd link && cp x pre-commit' "$WGP")"
+wg_mutant cdboth -e 's/^if \[ -n "\$CD_GIT" \] && \[ "\$HAS_W" = 1 \]; then/if false; then/' -e 's/^if \[ -n "\$CDLIST" \]; then/if false; then/'
+wg_flip "cd into a symlink to .git/hooks, then cp (both cd rules deleted)" "$WGM" "$WGP" 'cd link && cp x pre-commit'
 wg_mutant hookspath -e 's/if (hp && (sub_cfg || sub_c))/if (0)/'
 wg_flip "git config core.hooksPath"           "$WGM" "$WGP" 'git config core.hooksPath x'
 wg_flip "git -c core.hooksPath"               "$WGM" "$WGP" 'git -c core.hooksPath=x commit'
@@ -4579,6 +4663,10 @@ wg_awk_run() {
   expect ALLOW "[$wal] cp -rl src src2"                         "$WGUARD" "$(wg_bash 'cp -rl src src2' "$WGP")"
   expect ALLOW "[$wal] cp .git/HEAD /tmp/x"                     "$WGUARD" "$(wg_bash 'cp .git/HEAD /tmp/x' "$WGP")"
   expect ALLOW "[$wal] npx tsc --outDir dist"                   "$WGUARD" "$(wg_bash 'npx tsc --outDir dist' "$WGP")"
+  expect DENY  "[$wal] command cd .git && cp myconf config"     "$WGUARD" "$(wg_bash 'command cd .git && cp myconf config' "$WGP")"
+  expect DENY  "[$wal] builtin cd link; cp x pre-commit"        "$WGUARD" "$(wg_bash 'builtin cd link; cp x pre-commit' "$WGP")"
+  expect DENY  "[$wal] eval cd link; cp x pre-commit"           "$WGUARD" "$(wg_bash 'eval cd link; cp x pre-commit' "$WGP")"
+  expect ALLOW "[$wal] command cd src && cp x y"                "$WGUARD" "$(wg_bash 'command cd src && cp x y' "$WGP")"
   wg_timed_cases "$wal"
   RUN_PATH=""
 }

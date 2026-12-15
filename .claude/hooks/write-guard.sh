@@ -66,7 +66,10 @@
 #     - the working directory (.cwd) is inside a .git directory, or the command does cd or pushd into one, and the
 #       command then writes anything: a write-capable command, a redirect other than the ones above, a runner,
 #       or a git command that writes a named path. A relative target in a .git directory names no .git, so the
-#       directory is judged instead. The Bash tool keeps its working directory between calls, so a cd .git/hooks in
+#       directory is judged instead. A cd behind a wrapper is read as a cd: command cd, builtin cd and time cd move
+#       the shell, and a cd after any other wrapper word in the list below is read the same way (it runs an external
+#       cd that moves nothing, so this over-refuses), as is a cd among the plain words of eval (eval cd link). A cd
+#       inside a runner's quoted code (sh -c '...', eval '...') is not read; see Known limitations. The Bash tool keeps its working directory between calls, so a cd .git/hooks in
 #       one call makes the next call's cp x pre-commit the thing refused.
 #     - a write-capable command's target resolves, through an existing symlink, into a .git directory (the
 #       physical check above, run on every target and redirect target the scanner collects, whether or not the
@@ -99,7 +102,9 @@
 #     - find has any of the actions above, as a word, whatever the path or the other words. Wrapped spellings are
 #       seen: every word after env, command, xargs, nohup, nice, time, exec, builtin, setsid, stdbuf, ionice,
 #       timeout, sudo, doas and busybox is judged as a command word, so env find . -delete, command find . -exec x
-#       and xargs find -fprint f are refused. -exec, -execdir, -ok and -okdir run a program with the files found
+#       and xargs find -fprint f are refused, and command cd .git, builtin cd link and time cd .git/hooks are read as
+#       cds. The plain words after eval are read the same way (eval cd link, eval cp x link/pre-commit), since eval
+#       runs them in this shell; a quoted eval string is one word and is not read. -exec, -execdir, -ok and -okdir run a program with the files found
 #       as its arguments: find . -exec git ... is refused for being a find -exec, and the git is never reached.
 #       The string after env -S, env -iS or env --split-string (the split string env turns into a command) is read
 #       as a command of its own, with every rule here.
@@ -195,7 +200,12 @@
 # wrappers) of over 500 words, or more than 64 checks of relative paths in cd directories is refused, with a reason
 # that says to run smaller commands. A path the shell resolves (a target, a source, a cd directory, a file-tool path)
 # that is over 4096 bytes or 128 components is refused before it is walked, so the walk is bounded too. A path
-# through more than 8 symlinks reads as inside .git. The suite runs worst-case inputs under a timeout.
+# through more than 8 symlinks reads as inside .git, and a command whose paths go through more than 128 symlinks in all
+# is refused with a reason that says to run smaller commands. The path checks run in the shell itself, so the
+# processes they start are only cd -P for each directory resolved and readlink for each symlink followed: with the
+# caps above (40 targets, 40 sources, 32 cd targets, 64 cd checks) and the 128-hop budget, one command starts a
+# few hundred processes at most. The suite runs worst-case inputs under a timeout, among them 40 targets through
+# an 8-hop symlink chain and a cd into that chain followed by 31 relative targets.
 #
 # Awk. The scanner uses only POSIX awk and runs with LC_ALL=C. The suite runs a block of cases (the refusals and
 # passes for each rule, and the timed worst-case inputs) under gawk 5.2.1, mawk, busybox awk and the one-true-awk (BWK
@@ -205,7 +215,14 @@
 # Known limitations (a guard against accidental and casual planting, not a sandbox):
 #   - Text scanning. A path or command word assembled by the shell with no .git text in the command, such as
 #     .g$(echo it) or ${a}${b} built from earlier variables, is not recognised. Closing that needs a different kind
-#     of control (a wrapper in PATH, or a read-only mount of .git), not a better scanner.
+#     of control (a wrapper in PATH, or a read-only mount of .git), not a better scanner. In particular, in a command
+#     that does not trigger, an expansion in a write target is not read: cp myconf .gi$(printf t)/config passes.
+#     Accepted by the operator (2026-12-15) as a known limitation.
+#   - Runner code given inline. The text a runner is handed to run (sh -c '...', bash -c "...", eval '...', python
+#     -c '...', and the like) is not read when the command names none of the triggers: a write through a symlink or
+#     hard link inside it (sh -c 'cp x link/pre-commit'), and a cd inside it (sh -c 'cd link; cp x pre-commit',
+#     eval 'cd link'; cp x pre-commit), are not seen. eval with plain words (eval cd link) is read for its cd. With a
+#     trigger in the command the runner is refused. Not accepted: recorded for the operator to decide.
 #   - A program run from disk (a script, a make target, a package script) is not read. A script that writes a hook
 #     is not seen. make and the interpreters in the runner list are refused only when the command names a risk.
 #   - Bash targets are judged for write-capable commands in the list above, for sort, uniq and tree as described,
@@ -242,9 +259,11 @@
 #     .git other than config and hooks, and the paths a command names only through an expansion or glob. The check
 #     needs test -ef, which dash, bash, busybox sh, ksh and zsh have; a shell without it makes the check pass.
 #   - cd. A relative target after a cd is judged against each cd directory, read against .cwd and against the cd
-#     before it. A cd whose target is an expansion, a glob, cd - or a CDPATH entry is not followed (in a command that
-#     names .git an expansion or glob there is refused), and a chain of cds that branch through subshells is read as
-#     one chain, which may judge more directories than the shell enters but not fewer.
+#     before it, and a cd behind a wrapper (command cd, builtin cd, time cd) is read as a cd. Not followed: a cd
+#     whose target is an expansion or a glob (refused in a command that names .git), cd - and popd, a CDPATH entry,
+#     a bare cd (to $HOME) and cd ~user/... (a word starting ~ other than ~ and ~/ is read as a relative name), and a
+#     cd inside a runner's inline code (above). A chain of cds that branch through subshells is read as one chain,
+#     which may judge more directories than the shell enters but not fewer.
 #   - Globs and expansions in write targets are judged only in a command that names .git. cp x */pre-commit in a
 #     repository where a directory is a symlink into .git is not seen.
 #   - A heredoc whose body holds an unbalanced quote, in a command that names no .git, can hide a later redirect from
@@ -289,7 +308,12 @@
 #     holds it (seen on 2026-12-14: it judged the calls of the session that added it), and it runs whatever is on
 #     disk at each call. So an edit to this file takes effect on the next call, and a syntax error in it refuses
 #     every Edit, Write, MultiEdit, NotebookEdit and Bash call (sh exits 2 on a parse error, and the entry says
-#     onFailure block). Check an edit with sh -n on a copy before it lands.
+#     onFailure block). Check an edit with sh -n on a copy before it lands, and check that no line of the awk
+#     program (AWK_WG, in single quotes) holds an apostrophe: two of them balance, so sh -n passes and the program
+#     is cut in two. Recovery from such a lockout is out of band, since no agent can run a command or edit a file
+#     while it lasts: from a terminal outside Claude Code, git checkout -- .claude/hooks/write-guard.sh restores the
+#     last commit (or fix the line by hand), then sh -n .claude/hooks/write-guard.sh must print nothing. This
+#     happened once, on 2026-12-15, and was recovered that way.
 #   - A command that holds hookspath as plain text is judged only when it also writes a file, runs git config, or
 #     names a GIT_CONFIG_ variable. echo core.hooksPath and grep -r hooksPath docs pass.
 
@@ -414,69 +438,77 @@ has_git_comp() {
   return 1
 }
 
-# norm <absolute path>: the path with ., empty and .. components resolved lexically. Prints the result.
+# norm <absolute path>: the path with ., empty and .. components resolved lexically. Sets NORM_R to the result. It
+# runs in the calling shell (no command substitution, so no process), and uses only nm_ variables.
 norm() {
-  oldifs="$IFS"
+  nm_ifs="$IFS"
   IFS=/
   set -- $1
-  IFS="$oldifs"
-  out=""
-  for seg do
-    case "$seg" in
+  IFS="$nm_ifs"
+  nm_out=""
+  for nm_seg do
+    case "$nm_seg" in
       "" | .) ;;
-      ..) out="${out%/*}" ;;
-      *) out="$out/$seg" ;;
+      ..) nm_out="${nm_out%/*}" ;;
+      *) nm_out="$nm_out/$nm_seg" ;;
     esac
   done
-  printf '%s' "${out:-/}"
+  NORM_R="${nm_out:-/}"
 }
 
 # phys <absolute path>: the path with every symlink that exists followed, kernel style (.. after a symlink is the
 # symlink target's parent). The deepest existing ancestor is resolved with cd -P and pwd -P; the part below it,
 # which does not exist yet, is appended as written. A symlink in the last existing component is followed with
-# readlink, so a dangling link resolves to the place a write would create. Prints the result, or ?unreadable when a
-# symlink must be followed and readlink is missing (the caller treats that as inside .git).
+# readlink, so a dangling link resolves to the place a write would create. Sets PHYS_R to the result; to ?unreadable
+# when a symlink must be followed and readlink is missing, or the path goes through more than 8 symlinks (the caller
+# treats that as inside .git); or to ?budget when the whole command has gone through more than PH_MAX (128) symlinks.
+# It runs in the calling shell and uses only ph_ variables; each symlink hop costs one process (readlink), and each
+# directory resolved one more (cd -P in a command substitution). PH_HOPS counts the hops of the whole command.
 phys() {
-  head="$1"
-  tail=""
-  while [ -n "$head" ] && [ ! -e "$head" ] && [ ! -L "$head" ]; do
-    case "$head" in
+  ph_head="$1"
+  ph_tail=""
+  while [ -n "$ph_head" ] && [ ! -e "$ph_head" ] && [ ! -L "$ph_head" ]; do
+    case "$ph_head" in
       */*) ;;
       *) break ;;
     esac
-    tail="/${head##*/}$tail"
-    head="${head%/*}"
+    ph_tail="/${ph_head##*/}$ph_tail"
+    ph_head="${ph_head%/*}"
   done
-  [ -n "$head" ] || head=/
-  n=0
-  base="$head"
-  while [ "$n" -lt 40 ]; do
+  [ -n "$ph_head" ] || ph_head=/
+  ph_n=0
+  ph_base="$ph_head"
+  while [ "$ph_n" -lt 40 ]; do
     # More than 8 symlink hops is read as inside .git: each hop is a process, and the guard has a time limit.
-    if [ "$n" -gt 8 ]; then printf '%s' '?unreadable'; return 0; fi
-    if [ -L "$base" ]; then
-      command -v readlink >/dev/null 2>&1 || { printf '%s' '?unreadable'; return 0; }
-      lt="$(readlink "$base")"
-      case "$lt" in
-        /*) base="$lt" ;;
-        *) base="${base%/*}/$lt" ;;
+    if [ "$ph_n" -gt 8 ]; then PHYS_R='?unreadable'; return 0; fi
+    if [ -L "$ph_base" ]; then
+      command -v readlink >/dev/null 2>&1 || { PHYS_R='?unreadable'; return 0; }
+      PH_HOPS=$((PH_HOPS + 1))
+      if [ "$PH_HOPS" -gt "$PH_MAX" ]; then PHYS_R='?budget'; return 0; fi
+      ph_lt="$(readlink "$ph_base")"
+      case "$ph_lt" in
+        /*) ph_base="$ph_lt" ;;
+        *) ph_base="${ph_base%/*}/$ph_lt" ;;
       esac
-      n=$((n + 1))
+      ph_n=$((ph_n + 1))
       continue
     fi
-    if [ -d "$base" ]; then
-      base="$(cd -P "$base" 2>/dev/null && pwd -P)" || base="$head"
+    if [ -d "$ph_base" ]; then
+      ph_base="$(cd -P "$ph_base" 2>/dev/null && pwd -P)" || ph_base="$ph_head"
     else
-      pd="${base%/*}"
-      [ -n "$pd" ] || pd=/
-      pdp="$(cd -P "$pd" 2>/dev/null && pwd -P)" || pdp="$pd"
-      pb="${base##*/}"
-      base="${pdp%/}/$pb"
-      [ -L "$base" ] && { n=$((n + 1)); continue; }
+      ph_pd="${ph_base%/*}"
+      [ -n "$ph_pd" ] || ph_pd=/
+      ph_pdp="$(cd -P "$ph_pd" 2>/dev/null && pwd -P)" || ph_pdp="$ph_pd"
+      ph_pb="${ph_base##*/}"
+      ph_base="${ph_pdp%/}/$ph_pb"
+      [ -L "$ph_base" ] && { ph_n=$((ph_n + 1)); continue; }
     fi
     break
   done
-  printf '%s%s' "$base" "$tail"
+  PHYS_R="$ph_base$ph_tail"
 }
+PH_HOPS=0
+PH_MAX=128
 
 # same_as_git_file <path> <git dir>: 0 when path is the same file (test -ef: the same device and inode, which is what a
 # hard link is) as the config file of the git dir or one of its hooks.
@@ -522,8 +554,10 @@ hard_linked_git() {
 # in_git <path>: 0 when path, read against the working directory CWD, has a .git component lexically (. and ..
 # resolved), physically (symlinks followed), or physically after the lexical resolution; when it is a hard link to
 # .git/config, a hook or a global git config file; or when it is too long to resolve (over 4096 bytes or 128
-# components, so the work stays bounded). 1 otherwise. IG_WHY is set to the reason, as the rest of a sentence that
-# starts "the path", for the two cases that are not a .git path (too long, hard link); it is empty otherwise.
+# components) or the command has used up its symlink budget (PH_MAX hops in all), so the work stays bounded. 1
+# otherwise. IG_WHY is set to the reason, as the rest of a sentence that starts "the path", for the cases that are not
+# a .git path (too long, over the symlink budget, hard link); it is empty otherwise. Runs in the calling shell: it
+# starts a process only for cd -P and readlink inside phys.
 in_git() {
   ig="$1"
   IG_WHY=""
@@ -546,16 +580,26 @@ in_git() {
     IG_WHY="has more than 128 components, which is more than the guard will resolve; use a shorter path"
     return 0
   fi
-  ign="$(norm "$ig")"
+  norm "$ig"
+  ign="$NORM_R"
   has_git_comp "$ign" && return 0
+  igp=""
   for cand in "$ig" "$ign"; do
-    igp="$(phys "$cand")"
+    # The lexical form is the same path when the given one has no . or .. in it; resolving it twice adds processes only.
+    [ "$cand" = "$ign" ] && [ "$ig" = "$ign" ] && [ -n "$igp" ] && break
+    phys "$cand"
+    igp="$PHYS_R"
     case "$igp" in
       '?unreadable') return 0 ;;
+      '?budget')
+        IG_WHY="goes through more symlinks than the guard follows for one command ($PH_MAX in all), which is more than it will check; run the work in smaller commands"
+        return 0 ;;
     esac
     has_git_comp "$igp" && return 0
   done
-  if hard_linked_git "$ign"; then
+  # The hard-link check walks up from the path to the nearest repository. It runs on the lexical path and on the
+  # physical one, since through a symlinked directory the repository above the two can differ.
+  if hard_linked_git "$ign" || { [ "$igp" != "$ign" ] && hard_linked_git "$igp"; }; then
     IG_WHY="is a hard link to .git/config, a git hook or a global git config file (the same file under a second name), so a write to it changes what git reads or runs"
     return 0
   fi
@@ -1177,7 +1221,9 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
     if (dynword(w[j]) || globword(w[j])) { dyn_cmd = 1; continue }
     name0 = base(unq(w[j]))
     cend = j
-    if (name0 in WRAP) {
+    # eval with plain words runs them as a command in this shell (eval cd link, eval cp x y), so they are read as a
+    # wrapped command is. A quoted eval string is one word and stays unread (a known limitation).
+    if (name0 in WRAP || name0 == "eval") {
       # Every word after a wrapper is judged as a command word, and some command words read every word after them, so
       # the work for one wrapped command grows with the square of its length. A cap keeps it bounded.
       if (nw - j > 500) found("a wrapped command (env, command, xargs, sudo and the like) has more than 500 words, which is more than the guard will read; run the work in smaller commands")
@@ -1188,7 +1234,12 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
       name = base(unq(w[cc]))
       if (name in RUN) runner_seen = 1
 
-      if (cc == j && (name == "cd" || name == "pushd")) {
+      # cd and pushd as the command word, or anywhere in a wrapped segment. command cd, builtin cd and time cd change the
+      # directory of the shell exactly as cd does. After the other wrappers (env, exec, nohup, sudo and the like) an
+      # external cd runs and changes nothing; it is read the same way, which over-refuses and never under-refuses.
+      # eval with plain words (eval cd link) runs them in this shell, so a cd among them is read too; a quoted eval
+      # string is one word and is not read (a known limitation).
+      if ((cc == j || cend > j) && (name == "cd" || name == "pushd")) {
         for (k = cc + 1; k <= nw; k++) {
           u = unq(w[k])
           if (u ~ /^-/) continue
@@ -1548,6 +1599,7 @@ TAB="$(printf '\t')"
 HAS_W=0
 SAW_OK=0
 CD_GIT=""
+CD_WHY=""
 PATH_GIT=""
 PATH_WHY=""
 SRC_GIT=""
@@ -1574,7 +1626,7 @@ for line in $RES; do
     OK) SAW_OK=1 ;;
     "P$TAB"*) if [ -z "$PATH_GIT" ] && in_git "${line#P$TAB}"; then PATH_GIT="${line#P$TAB}"; PATH_WHY="$IG_WHY"; fi; rel_add "${line#P$TAB}" ;;
     "S$TAB"*) if [ -z "$SRC_GIT" ] && in_git "${line#S$TAB}"; then SRC_GIT="${line#S$TAB}"; SRC_WHY="$IG_WHY"; fi; rel_add "${line#S$TAB}" ;;
-    "C$TAB"*) if [ -z "$CD_GIT" ] && in_git "${line#C$TAB}"; then CD_GIT="${line#C$TAB}"; fi; CDLIST="$CDLIST${line#C$TAB}$NL" ;;
+    "C$TAB"*) if [ -z "$CD_GIT" ] && in_git "${line#C$TAB}"; then CD_GIT="${line#C$TAB}"; CD_WHY="$IG_WHY"; fi; CDLIST="$CDLIST${line#C$TAB}$NL" ;;
   esac
 done
 IFS="$OLDIFS"
@@ -1602,7 +1654,7 @@ if [ -n "$CDLIST" ]; then
     for cdd in "$cd1" "$cd2"; do
       NCHK=$((NCHK + 1))
       [ "$NCHK" -le 64 ] || deny "the command changes directory and then writes relative paths, which needs more than 64 checks, more than the guard will make; run the work in smaller commands"
-      if [ -z "$CD_GIT" ] && in_git "$cdd"; then CD_GIT="$cdd"; fi
+      if [ -z "$CD_GIT" ] && in_git "$cdd"; then CD_GIT="$cdd"; CD_WHY="$IG_WHY"; fi
       for relp in $RELLIST; do
         NCHK=$((NCHK + 1))
         [ "$NCHK" -le 64 ] || deny "the command changes directory and then writes relative paths, which needs more than 64 checks, more than the guard will make; run the work in smaller commands"
@@ -1621,7 +1673,7 @@ if [ -n "$SRC_GIT" ]; then
   deny "a command links to or moves a source ($SRC_GIT) that ${SRC_WHY:-resolves into a .git directory or is a git config file, through a symlink or relative path}; a link to it is a second name for a file git reads or runs, and moving it changes the git directory"
 fi
 if [ -n "$CD_GIT" ] && [ "$HAS_W" = 1 ]; then
-  deny "the command changes into a directory ($CD_GIT) that resolves into a .git directory and then writes; a relative target there plants a hook"
+  deny "the command changes into a directory ($CD_GIT) that ${CD_WHY:-resolves into a .git directory} and then writes; a relative target there plants a hook"
 fi
 
 exit 0

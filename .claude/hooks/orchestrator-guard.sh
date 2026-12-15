@@ -916,7 +916,7 @@ function find_check(from, last,   m, q, t, u, uu, x, pathsec) {
 }
 
 # check_reader(v, from, last): the argument checks for listed reader v whose arguments are w[from..last].
-function check_reader(v, from, last,   m, u, np, ok) {
+function check_reader(v, from, last,   m, u, np, ok, cfirst) {
   if (v in CHECKED) {
     for (m = from; m <= last; m++)
       if (dynword(m))
