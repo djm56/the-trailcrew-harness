@@ -176,6 +176,13 @@ prompt_is() {
   cmp -s "$CASE_DIR/expected.prompt" "$ARGV.prompt"
 }
 
+# prompt_has TEXT
+# Succeeds when the -p prompt claude received contains TEXT. Unlike argv_has_text, this does
+# not match the system prompt.
+prompt_has() {
+  grep -Fq -- "$1" "$ARGV.prompt"
+}
+
 # has_event_kind KIND
 # Succeeds when OUT holds at least one event line of KIND.
 has_event_kind() {
@@ -349,8 +356,8 @@ expect_true "done: stdout is JSON Lines" stdout_all_json
 expect_true "done: exactly one final line, last" stdout_one_final_last
 expect_eq "done: state.json status" done "$(state_field '.status')"
 expect_true "done: brief copied into the run folder" cmp -s "$BRIEF" "$RUN_DIR/brief.md"
-expect_true "done: prompt is the /mission path prompt" argv_line \
-  "/mission Read the brief at $RUN_ABS/brief.md and carry it out. The project directory is $PROJECT_ABS."
+expect_true "done: prompt is the /mission path prompt, with the mission folder" prompt_is \
+  "/mission Read the brief at $RUN_ABS/brief.md and carry it out. The project directory is $PROJECT_ABS. FLEET MISSION FOLDER: $RUN_ABS/mission. Write BRIEF.md, PROGRESS.md and DEBRIEF.md there, not in .claude/missions/."
 expect_false "done: brief text never on the argv" argv_has_text "SECRET-BRIEF-MARKER"
 expect_true "done: --add-dir for PROJECT_DIR" argv_pair --add-dir "$PROJECT_ABS"
 expect_true "done: --add-dir for FLEET_RUN_DIR" argv_pair --add-dir "$RUN_ABS"
@@ -690,6 +697,105 @@ printf 'SPACED-BRIEF do the thing\n' > "$BRIEF"
 run_hr "$PROJECT" "$BRIEF" TASK-SP-1
 expect_eq "brief path with spaces: done" done "$(last_field '.status')"
 expect_true "brief path with spaces: brief copied" cmp -s "$BRIEF" "$RUN_DIR/brief.md"
+
+echo "== mission folder in the run folder"
+
+new_case
+run_hr "$PROJECT" "$BRIEF" TASK-MF-1
+expect_eq "mission folder: fresh run exit 0" 0 "$RC"
+expect_true "mission folder: fresh run creates <run folder>/mission" test -d "$RUN_DIR/mission"
+expect_true "mission folder: the /mission prompt names it" prompt_has \
+  "FLEET MISSION FOLDER: $RUN_ABS/mission. Write BRIEF.md, PROGRESS.md and DEBRIEF.md there, not in .claude/missions/."
+expect_true "mission folder: the system prompt names it" argv_has_text \
+  "FLEET MISSION FOLDER: $RUN_ABS/mission. Write BRIEF.md, PROGRESS.md and DEBRIEF.md there"
+expect_eq "mission folder: state.json holds mission_dir" "$RUN_ABS/mission" "$(state_field '.mission_dir')"
+expect_true "mission folder: sits under FLEET_RUN_DIR, which is passed with --add-dir" argv_pair --add-dir "$RUN_ABS"
+
+new_case
+block_case TASK-MF-2
+printf 'keep\n' > "$RUN_DIR/mission/marker.txt"
+write_answer donovan "Use the registry."
+run_hr "$PROJECT" "$BRIEF" TASK-MF-2 --answer-file "$ANSWER_FILE"
+expect_eq "mission resume: exit 0" 0 "$RC"
+expect_eq "mission resume: run done" done "$(last_field '.status')"
+expect_eq "mission resume: the same folder is reused (marker kept)" keep "$(cat "$RUN_DIR/mission/marker.txt")"
+expect_true "mission resume: the system prompt names the folder again" argv_has_text \
+  "FLEET MISSION FOLDER: $RUN_ABS/mission. Write BRIEF.md, PROGRESS.md and DEBRIEF.md there"
+expect_eq "mission resume: state.json keeps mission_dir" "$RUN_ABS/mission" "$(state_field '.mission_dir')"
+
+new_case
+block_case TASK-MF-3
+jq -c 'del(.mission_dir)' "$RUN_DIR/state.json" > "$CASE_DIR/state.nomd"
+cp "$CASE_DIR/state.nomd" "$RUN_DIR/state.json"
+rm -rf "$RUN_DIR/mission"
+expect_eq "old state: no mission_dir before the resume" "" "$(state_field '.mission_dir // ""')"
+write_answer donovan "Use the registry."
+run_hr "$PROJECT" "$BRIEF" TASK-MF-3 --answer-file "$ANSWER_FILE"
+expect_eq "old state: resume exit 0" 0 "$RC"
+expect_eq "old state: run done" done "$(last_field '.status')"
+expect_true "old state: the default mission folder is created" test -d "$RUN_DIR/mission"
+expect_true "old state: the system prompt names the default folder" argv_has_text \
+  "FLEET MISSION FOLDER: $RUN_ABS/mission. Write BRIEF.md"
+expect_eq "old state: state.json now holds the default mission_dir" "$RUN_ABS/mission" "$(state_field '.mission_dir')"
+
+new_case
+block_case TASK-MF-4
+mkdir -p "$CASE_DIR/elsewhere"
+jq -c --arg m "$CASE_DIR/elsewhere" '.mission_dir = $m' "$RUN_DIR/state.json" > "$CASE_DIR/state.elsewhere"
+cp "$CASE_DIR/state.elsewhere" "$RUN_DIR/state.json"
+state_snapshot
+write_answer donovan "Use the registry."
+run_hr "$PROJECT" "$BRIEF" TASK-MF-4 --answer-file "$ANSWER_FILE"
+expect_eq "mission_dir outside the run folder: exit 1" 1 "$RC"
+expect_eq "mission_dir outside the run folder: failed" failed "$(last_field '.status')"
+expect_eq "mission_dir outside the run folder: reason" \
+  "state.json names a mission folder outside the run folder's mission; refusing to use it" "$(last_field '.reason')"
+expect_true "mission_dir outside the run folder: claude never invoked" argv_absent
+expect_true "mission_dir outside the run folder: state.json unchanged" state_unchanged
+expect_eq "mission_dir outside the run folder: the other folder stays empty" "" "$(ls -A "$CASE_DIR/elsewhere")"
+
+new_case
+mkdir -p "$CASE_DIR/outside-mission"
+printf 'keep\n' > "$CASE_DIR/outside-mission/keep.txt"
+ln -s "$CASE_DIR/outside-mission" "$RUN_DIR/mission"
+run_hr "$PROJECT" "$BRIEF" TASK-MF-5
+expect_eq "symlinked mission folder: exit 1" 1 "$RC"
+expect_eq "symlinked mission folder: failed" failed "$(last_field '.status')"
+expect_eq "symlinked mission folder: reason" \
+  "refusing to use a symlink as the mission folder in FLEET_RUN_DIR" "$(last_field '.reason')"
+expect_true "symlinked mission folder: stdout holds one final line, last" stdout_one_final_last
+expect_eq "symlinked mission folder: target not written" keep "$(cat "$CASE_DIR/outside-mission/keep.txt")"
+expect_eq "symlinked mission folder: target holds only its file" keep.txt "$(ls -A "$CASE_DIR/outside-mission")"
+expect_true "symlinked mission folder: no brief copied" test ! -e "$RUN_DIR/brief.md"
+expect_true "symlinked mission folder: no state.json written" test ! -e "$RUN_DIR/state.json"
+expect_true "symlinked mission folder: claude never invoked" argv_absent
+
+new_case
+block_case TASK-MF-6
+rm -rf "$RUN_DIR/mission"
+mkdir -p "$CASE_DIR/outside-mission"
+printf 'keep\n' > "$CASE_DIR/outside-mission/keep.txt"
+ln -s "$CASE_DIR/outside-mission" "$RUN_DIR/mission"
+state_snapshot
+write_answer donovan "Use the registry."
+run_hr "$PROJECT" "$BRIEF" TASK-MF-6 --answer-file "$ANSWER_FILE"
+expect_eq "symlinked mission folder on resume: exit 1" 1 "$RC"
+expect_eq "symlinked mission folder on resume: reason" \
+  "refusing to use a symlink as the mission folder in FLEET_RUN_DIR" "$(last_field '.reason')"
+expect_eq "symlinked mission folder on resume: target holds only its file" keep.txt "$(ls -A "$CASE_DIR/outside-mission")"
+expect_true "symlinked mission folder on resume: state.json unchanged" state_unchanged
+expect_true "symlinked mission folder on resume: claude never invoked" argv_absent
+
+new_case
+printf 'x\n' > "$RUN_DIR/mission"
+run_hr "$PROJECT" "$BRIEF" TASK-MF-7
+expect_eq "mission path is a file: exit 1" 1 "$RC"
+expect_eq "mission path is a file: failed" failed "$(last_field '.status')"
+expect_eq "mission path is a file: reason" \
+  "the mission path in FLEET_RUN_DIR exists and is not a folder" "$(last_field '.reason')"
+expect_eq "mission path is a file: file left as it was" x "$(cat "$RUN_DIR/mission")"
+expect_true "mission path is a file: no brief copied" test ! -e "$RUN_DIR/brief.md"
+expect_true "mission path is a file: claude never invoked" argv_absent
 
 echo "== usage errors (exit 2, no final line)"
 
