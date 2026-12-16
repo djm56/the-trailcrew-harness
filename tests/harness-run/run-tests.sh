@@ -289,6 +289,23 @@ refusal_case() {
   expect_true "fresh run on $1: state.json unchanged" state_unchanged
 }
 
+# other_task_mission_case STATUS
+# Writes a state.json for TASK-OTHER with STATUS and a mission_dir outside the run folder, then
+# starts a fresh run for TASK-MINE. Expects the run to start: a stored mission_dir never
+# refuses a run for another task, and this run uses its own mission folder.
+other_task_mission_case() {
+  new_case
+  mkdir -p "$CASE_DIR/elsewhere"
+  printf '{"task_id":"TASK-OTHER","session_id":"sess-o","status":"%s","question":"","gate_class":"","reason":"","mission_dir":"%s"}\n' \
+    "$1" "$CASE_DIR/elsewhere" > "$RUN_DIR/state.json"
+  run_hr "$PROJECT" "$BRIEF" TASK-MINE
+  expect_eq "other task $1, other mission_dir: fresh run starts, exit 0" 0 "$RC"
+  expect_eq "other task $1, other mission_dir: run done" done "$(last_field '.status')"
+  expect_eq "other task $1, other mission_dir: state holds this run's mission_dir" "$RUN_ABS/mission" "$(state_field '.mission_dir')"
+  expect_true "other task $1, other mission_dir: this run's mission folder created" test -d "$RUN_DIR/mission"
+  expect_true "other task $1, other mission_dir: the other folder stays empty" test -z "$(ls -A "$CASE_DIR/elsewhere")"
+}
+
 # unknown_gate_case GATE
 # Stores a blocked state whose gate_class is GATE ("" for none), then resumes it with an
 # answerer answer. Expects the answer to be refused as human_required, without claude and
@@ -485,6 +502,9 @@ run_hr "$PROJECT" "$BRIEF" TASK-B
 expect_eq "other task done: fresh run starts, exit 0" 0 "$RC"
 expect_eq "other task done: fresh run ends done" done "$(last_field '.status')"
 expect_eq "other task done: state now holds TASK-B" TASK-B "$(state_field '.task_id')"
+
+other_task_mission_case done
+other_task_mission_case failed
 
 echo "== resume"
 
@@ -698,6 +718,22 @@ run_hr "$PROJECT" "$BRIEF" TASK-SP-1
 expect_eq "brief path with spaces: done" done "$(last_field '.status')"
 expect_true "brief path with spaces: brief copied" cmp -s "$BRIEF" "$RUN_DIR/brief.md"
 
+new_case
+RUN_DIR="$CASE_DIR/run with spaces"
+mkdir -p "$RUN_DIR"
+RUN_ABS="$(cd "$RUN_DIR" && pwd)"
+export FLEET_RUN_DIR="$RUN_DIR"
+run_hr "$PROJECT" "$BRIEF" TASK-SP-2
+expect_eq "run folder with spaces: done" done "$(last_field '.status')"
+expect_true "run folder with spaces: mission folder created" test -d "$RUN_DIR/mission"
+expect_true "run folder with spaces: the /mission prompt names the folder" prompt_has \
+  "FLEET MISSION FOLDER: $RUN_ABS/mission. Write BRIEF.md"
+expect_true "run folder with spaces: the system prompt names the folder" argv_has_text \
+  "FLEET MISSION FOLDER: $RUN_ABS/mission. Write BRIEF.md"
+expect_true "run folder with spaces: --add-dir names the run folder" argv_pair --add-dir "$RUN_ABS"
+expect_true "run folder with spaces: brief copied" cmp -s "$BRIEF" "$RUN_DIR/brief.md"
+expect_eq "run folder with spaces: state.json holds mission_dir" "$RUN_ABS/mission" "$(state_field '.mission_dir')"
+
 echo "== mission folder in the run folder"
 
 new_case
@@ -743,16 +779,36 @@ block_case TASK-MF-4
 mkdir -p "$CASE_DIR/elsewhere"
 jq -c --arg m "$CASE_DIR/elsewhere" '.mission_dir = $m' "$RUN_DIR/state.json" > "$CASE_DIR/state.elsewhere"
 cp "$CASE_DIR/state.elsewhere" "$RUN_DIR/state.json"
-state_snapshot
 write_answer donovan "Use the registry."
 run_hr "$PROJECT" "$BRIEF" TASK-MF-4 --answer-file "$ANSWER_FILE"
-expect_eq "mission_dir outside the run folder: exit 1" 1 "$RC"
-expect_eq "mission_dir outside the run folder: failed" failed "$(last_field '.status')"
-expect_eq "mission_dir outside the run folder: reason" \
-  "state.json names a mission folder outside the run folder's mission; refusing to use it" "$(last_field '.reason')"
-expect_true "mission_dir outside the run folder: claude never invoked" argv_absent
-expect_true "mission_dir outside the run folder: state.json unchanged" state_unchanged
+expect_eq "mission_dir outside the run folder: exit 0" 0 "$RC"
+expect_eq "mission_dir outside the run folder: run done" done "$(last_field '.status')"
+expect_true "mission_dir outside the run folder: the run's own mission folder is named" argv_has_text \
+  "FLEET MISSION FOLDER: $RUN_ABS/mission. Write BRIEF.md"
+expect_eq "mission_dir outside the run folder: state.json holds the run's mission_dir" "$RUN_ABS/mission" "$(state_field '.mission_dir')"
 expect_eq "mission_dir outside the run folder: the other folder stays empty" "" "$(ls -A "$CASE_DIR/elsewhere")"
+
+new_case
+mkdir -p "$CASE_DIR/real"
+mv "$RUN_DIR" "$CASE_DIR/real/run"
+RUN_DIR="$CASE_DIR/real/run"
+RUN_ABS="$(cd "$RUN_DIR" && pwd)"
+ln -s "$CASE_DIR/real" "$CASE_DIR/alias"
+export FLEET_RUN_DIR="$RUN_DIR"
+block_case TASK-SPELL-1
+expect_eq "symlinked parent: state stores the real spelling of the mission folder" \
+  "$RUN_ABS/mission" "$(state_field '.mission_dir')"
+ALIAS_RUN="$(cd "$CASE_DIR/alias/run" && pwd)"
+export FLEET_RUN_DIR="$CASE_DIR/alias/run"
+write_answer donovan "Use the registry."
+run_hr "$PROJECT" "$BRIEF" TASK-SPELL-1 --answer-file "$ANSWER_FILE"
+expect_eq "symlinked parent on resume: exit 0" 0 "$RC"
+expect_eq "symlinked parent on resume: run done" done "$(last_field '.status')"
+expect_true "symlinked parent on resume: resumes the stored session" argv_pair --resume sess-blocked-1
+expect_true "symlinked parent on resume: the system prompt names the folder by the alias" argv_has_text \
+  "FLEET MISSION FOLDER: $ALIAS_RUN/mission. Write BRIEF.md"
+expect_true "symlinked parent on resume: the same mission folder is used" \
+  test "$(cd "$CASE_DIR/alias/run/mission" && pwd -P)" = "$(cd "$RUN_DIR/mission" && pwd -P)"
 
 new_case
 mkdir -p "$CASE_DIR/outside-mission"
@@ -796,6 +852,37 @@ expect_eq "mission path is a file: reason" \
 expect_eq "mission path is a file: file left as it was" x "$(cat "$RUN_DIR/mission")"
 expect_true "mission path is a file: no brief copied" test ! -e "$RUN_DIR/brief.md"
 expect_true "mission path is a file: claude never invoked" argv_absent
+
+# A read-only FLEET_RUN_DIR fails at preflight (exit 3, above), so it cannot reach the mkdir
+# branch. A shim named mkdir, first on PATH, refuses only the mission folder and passes every
+# other call to /bin/mkdir. This is deterministic, and it works when run as root.
+new_case
+SHIM_DIR="$CASE_DIR/bin-mkdir-fails"
+mkdir -p "$SHIM_DIR"
+printf '#!/bin/bash\ncase "$*" in\n  *"/mission") exit 1 ;;\n  *) exec /bin/mkdir "$@" ;;\nesac\n' > "$SHIM_DIR/mkdir"
+chmod +x "$SHIM_DIR/mkdir"
+export PATH="$SHIM_DIR:$PATH"
+run_hr "$PROJECT" "$BRIEF" TASK-MKD-1
+export PATH="$FAKE_BIN:$BASE_PATH"
+expect_eq "mkdir fails: exit 1" 1 "$RC"
+expect_eq "mkdir fails: failed" failed "$(last_field '.status')"
+expect_eq "mkdir fails: reason" "could not create the mission folder in FLEET_RUN_DIR" "$(last_field '.reason')"
+expect_true "mkdir fails: stdout holds one final line, last" stdout_one_final_last
+expect_true "mkdir fails: no mission folder left" test ! -e "$RUN_DIR/mission"
+expect_true "mkdir fails: no brief copied" test ! -e "$RUN_DIR/brief.md"
+expect_true "mkdir fails: no state.json written" test ! -e "$RUN_DIR/state.json"
+expect_true "mkdir fails: claude never invoked" argv_absent
+
+# The brief.md symlink is caught before anything is created, so no mission folder is left behind.
+new_case
+printf 'keep\n' > "$CASE_DIR/outside-brief"
+ln -s "$CASE_DIR/outside-brief" "$RUN_DIR/brief.md"
+run_hr "$PROJECT" "$BRIEF" TASK-MF-9
+expect_eq "symlinked brief.md: exit 1" 1 "$RC"
+expect_eq "symlinked brief.md: reason" "refusing to write through a symlink in FLEET_RUN_DIR" "$(last_field '.reason')"
+expect_true "symlinked brief.md: no mission folder left behind" test ! -e "$RUN_DIR/mission"
+expect_eq "symlinked brief.md: target not written" keep "$(cat "$CASE_DIR/outside-brief")"
+expect_true "symlinked brief.md: claude never invoked" argv_absent
 
 echo "== usage errors (exit 2, no final line)"
 

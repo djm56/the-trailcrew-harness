@@ -135,7 +135,6 @@ ST_SESSION=""
 ST_STATUS=""
 ST_QUESTION=""
 ST_GATE=""
-ST_MISSION=""
 
 # now
 # Prints the current UTC time as an ISO 8601 string, for example 2026-12-15T12:00:00Z.
@@ -258,17 +257,14 @@ check_links() {
 # ensure_mission_dir
 # Makes sure the run's mission folder exists, creating it with mkdir when it is missing.
 # Called by fresh_run and resume_run after their refusal checks, and before anything is
-# written. The folder is always MISSION_ABS, inside FLEET_RUN_DIR. A mission_dir stored in
-# state.json that names
-# any other path is refused, because claude is only given --add-dir for FLEET_RUN_DIR.
+# written. The folder is always MISSION_ABS, inside FLEET_RUN_DIR, and claude is only given
+# --add-dir for FLEET_RUN_DIR. The mission_dir stored in state.json is written for the record
+# and never read back: it may name another spelling of the same folder, a folder that has
+# moved, or another task's folder, and none of those should block a run.
 # This is a check, not a lock: a link planted between this check and the mkdir is not caught.
-# Side effects: may create MISSION_ABS. Ends the run as failed, changing nothing, when the
-# stored mission_dir differs, when MISSION_ABS is a symlink, when it exists and is not a folder,
-# or when mkdir fails.
+# Side effects: may create MISSION_ABS. Ends the run as failed, changing nothing, when
+# MISSION_ABS is a symlink, when it exists and is not a folder, or when mkdir fails.
 ensure_mission_dir() {
-  if [ "$ST_EXISTS" = 1 ] && [ -n "$ST_MISSION" ] && [ "$ST_MISSION" != "$MISSION_ABS" ]; then
-    end_failed "state.json names a mission folder outside the run folder's mission; refusing to use it"
-  fi
   if [ -L "$MISSION_ABS" ]; then
     end_failed "refusing to use a symlink as the mission folder in FLEET_RUN_DIR"
   fi
@@ -314,7 +310,6 @@ read_state() {
   ST_STATUS=""
   ST_QUESTION=""
   ST_GATE=""
-  ST_MISSION=""
   if [ ! -f "$STATE" ]; then
     return 0
   fi
@@ -327,8 +322,6 @@ read_state() {
   ST_STATUS=$(jq -r '.status // ""' "$STATE")
   ST_QUESTION=$(jq -r '.question // ""' "$STATE")
   ST_GATE=$(jq -r '.gate_class // ""' "$STATE")
-  # Older state files have no mission_dir; ST_MISSION stays "" and the default is used.
-  ST_MISSION=$(jq -r '.mission_dir // ""' "$STATE")
   case "$ST_GATE" in
     routine|human_required) ;;
     *) ST_GATE="human_required" ;;
@@ -831,8 +824,8 @@ fresh_run() {
 
   emit_event progress "harness-run started for task $TASK_ID"
 
-  ensure_mission_dir
   check_links
+  ensure_mission_dir
   if [ "$BRIEF_ABS" -ef "$BRIEF_RUN" ]; then
     :
   elif ! cp "$BRIEF_ABS" "$BRIEF_RUN"; then
