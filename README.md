@@ -51,6 +51,18 @@ Setup, permissions, the QA browser, interactive and headless runs, and the check
 - `.mcp.json` registers the `playwright` MCP server. See [INSTALL.md](INSTALL.md#4-browser-for-qa-optional).
 - `run-headless.sh` starts an unattended run. See [INSTALL.md](INSTALL.md#7-running-headless).
 
+## Fleet runs (harness-run)
+
+`harness-run` runs one `/mission` for a task that the agent-fleet dispatcher hands it. It runs headless and reports the outcome as JSON Lines on standard output. Use it when the dispatcher drives the harness; for a mission you start yourself, use `/mission` or `run-headless.sh`.
+
+    harness-run PROJECT_DIR BRIEF_FILE TASK_ID [--answer-file FILE]
+
+The interface it keeps is `HARNESS-CONTRACT.md` in the agent-fleet repository. The contract names the exit codes, the final line and the gate classes. Standard output holds progress events and then exactly one final line, `status` `done`, `blocked` or `failed`. The orchestrator ends its output with a marker line that `harness-run` reads. `FLEET-DONE: {...}` is written only when the mission's DEBRIEF.md `Outcome` reads `done`. `FLEET-STOP: {...}` is written on every stop that asks the operator, carrying `gate_class` `routine` or `human_required`. A run that ends with neither marker, or whose marker does not parse, is reported as failed.
+
+Each run writes to its `FLEET_RUN_DIR`: `claude-stream.jsonl` (the raw stream), `harness-run.log` (human-readable, with every answer and its source), `state.json` (the status, question and gate class) and `brief.md` (a copy of the brief). The dispatcher sets `FLEET_RUN_DIR` and `FLEET_SLOT`.
+
+Its offline tests use a fake `claude` and make no network call: `tests/harness-run/run-tests.sh`. Phase 0 acceptance is checked by hand with `scripts/fleet-live-check.sh`, which runs the real `claude` and costs usage. A check can leave a new mission folder and hook mode changes in this checkout, because `claude` starts in the harness root. The script deletes nothing. See [INSTALL.md](INSTALL.md#9-fleet-runs-harness-run) for the tidy-up.
+
 ## The Orchestrator Guard
 
 `.claude/hooks/orchestrator-guard.sh` is registered in `.claude/settings.json`. It refuses the orchestrator's file writes except to plan files, this project's Claude Code memory folder and this session's scratchpad, and limits its `Bash` to a read-only allowlist with no output redirects to files. The scratchpad is accepted in both of Claude Code's layouts, under `/tmp` or `/private/tmp`: the old one (`/tmp/claude-<N>/<project>/<session-id>/scratchpad`) and the current one (`/tmp/claude-<uid>/s/<digits>/scratchpad`). Project files always go to doc-writer or junior-developer. The orchestrator's GitHub reads are the read tier of the gh rules (see [The GitHub Guard](#the-github-guard)). The orchestrator cannot use `cd` at all, so it reads with absolute paths and `git -C <path>`. The allowlist also admits one shape of `git clone`: a shallow clone of a GitHub wiki into a new folder directly under this session's scratchpad. Nothing runs inside that clone, and each clone prompts for approval. Wiki pages are read again with a fresh clone, not a pull. The Bash allowlist is a best-effort backstop, not a sandbox. The current layout is not tied to this session: nothing in the hook input names its folder, so the guard accepts any scratchpad of the same user in that layout. That loosens the rule. It is not a project write, and it is flagged to the operator as an open decision. Its known limitations are listed in the hook header, and the operator accepted them on 2026-12-04. The symlink risk in the scratchpad and memory folder is listed in the hook header as known and not mitigated; accepting it is the operator's decision.

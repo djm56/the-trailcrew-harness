@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# fake-bin/claude — stands in for the real claude CLI in the harness-run tests.
+#
+# Records each argument on its own line in $FAKE_CLAUDE_ARGV, and the physical
+# directory it was started in in $FAKE_CLAUDE_ARGV.cwd. The argument after -p is also
+# written, with no added newline, to $FAKE_CLAUDE_ARGV.prompt, so a test can compare the
+# prompt exactly even when it holds newlines. Then prints canned stream-json chosen by
+# $FAKE_CLAUDE_SCENARIO and exits with the code that scenario implies.
+#
+# Scenarios:
+#   done            init, one Agent hand-off, success, FLEET-DONE marker
+#   blocked_routine success, FLEET-STOP with gate_class routine
+#   blocked_human   success, FLEET-STOP with gate_class human_required
+#   blocked_nogate  success, FLEET-STOP with no gate_class
+#   blocked_badgate success, FLEET-STOP with gate_class "maybe"
+#   error_max_turns error result, subtype error_max_turns
+#   no_marker       success with no marker in the result
+#   bad_marker      success with a FLEET-DONE marker whose JSON is cut short
+#   exit_nonzero    success with a FLEET-DONE marker, then exit 7
+#   no_result       init line, then exit 4 with no result line
+#   resume_exit     init line, then exit 7 with no result line (a failed resume)
+#   sleep           init line, then sleep 30 (used by the signal tests)
+#   sleep_child     init line, a child sleep 30 whose pid goes to $FAKE_CLAUDE_ARGV.child,
+#                   then wait (used to check that a signal reaches claude's children)
+#   plant_gitdir    rewrites the .git file of PROJECT_DIR to name $FAKE_CLAUDE_PLANT_TARGET
+#                   (the file is $FAKE_CLAUDE_PLANT_FILE), then the done outcome
+#   done_debrief    the done outcome, and first a new mission folder with a DEBRIEF.md
+#                   under $FAKE_CLAUDE_MISSIONS_DIR (used by fleet-live-check tests)
+#   block_then_other  a fresh run stops on one routine question; a --resume run stops on
+#                   a different routine question (the live check's resume PASS path)
+#   block_then_done a fresh run stops on a routine question; a --resume run ends done
+#
+# The session id: with --resume, $FAKE_CLAUDE_RESUME_SESSION if set, otherwise the --resume
+# id. Without it, $FAKE_CLAUDE_SESSION, otherwise sess-fake-1. A resume that reports a new
+# id therefore differs from the --resume argument.
+set -u
+
+: "${FAKE_CLAUDE_ARGV:?FAKE_CLAUDE_ARGV must name the argv record file}"
+
+: > "$FAKE_CLAUDE_ARGV"
+for arg in "$@"; do
+  printf '%s\n' "$arg" >> "$FAKE_CLAUDE_ARGV"
+done
+pwd -P > "$FAKE_CLAUDE_ARGV.cwd"
+
+RESUME=""
+PROMPT=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--resume" ]; then
+    RESUME="$arg"
+  fi
+  if [ "$prev" = "-p" ]; then
+    PROMPT="$arg"
+  fi
+  prev="$arg"
+done
+printf '%s' "$PROMPT" > "$FAKE_CLAUDE_ARGV.prompt"
+
+if [ -n "$RESUME" ]; then
+  SESS="${FAKE_CLAUDE_RESUME_SESSION:-$RESUME}"
+else
+  SESS="${FAKE_CLAUDE_SESSION:-sess-fake-1}"
+fi
+
+# emit_init
+# Prints the stream-json init line that carries the session id.
+emit_init() {
+  printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$SESS"
+}
+
+# emit_agent SUBAGENT_TYPE
+# Prints an assistant line with one Agent tool_use hand-off.
+emit_agent() {
+  printf '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Agent","input":{"subagent_type":"%s"}}]}}\n' "$1"
+}
+
+# emit_result SUBTYPE IS_ERROR RESULT_TEXT
+# Prints the stream-json result line. RESULT_TEXT is the body of a JSON string, already escaped.
+emit_result() {
+  printf '{"type":"result","subtype":"%s","is_error":%s,"session_id":"%s","result":"%s"}\n' "$1" "$2" "$SESS" "$3"
+}
+
+case "${FAKE_CLAUDE_SCENARIO:-done}" in
+  done)
+    emit_init
+    emit_agent junior-developer
+    emit_result success false 'Work finished.\nFLEET-DONE: {\"summary\":\"did it\"}'
+    ;;
+  plant_gitdir)
+    printf 'gitdir: %s\n' "$FAKE_CLAUDE_PLANT_TARGET" > "$FAKE_CLAUDE_PLANT_FILE"
+    emit_init
+    emit_result success false 'Work finished.\nFLEET-DONE: {\"summary\":\"planted\"}'
+    ;;
+  done_debrief)
+    # A new mission folder with a DEBRIEF.md, as a closed /mission leaves it.
+    mkdir -p "${FAKE_CLAUDE_MISSIONS_DIR:?FAKE_CLAUDE_MISSIONS_DIR must name the missions folder}/2026-12-15-fake-live-check"
+    printf '# DEBRIEF\n\nOutcome: done\n' > "$FAKE_CLAUDE_MISSIONS_DIR/2026-12-15-fake-live-check/DEBRIEF.md"
+    emit_init
+    emit_agent junior-developer
+    emit_result success false 'Work finished.\nFLEET-DONE: {\"summary\":\"did it\"}'
+    ;;
+  block_then_other)
+    emit_init
+    if [ -n "$RESUME" ]; then
+      emit_result success false 'Still need a decision.\nFLEET-STOP: {\"question\":\"Confirm the staging target?\",\"gate_class\":\"routine\"}'
+    else
+      emit_result success false 'Need a decision.\nFLEET-STOP: {\"question\":\"Use the registry?\",\"gate_class\":\"routine\"}'
+    fi
+    ;;
+  block_then_done)
+    emit_init
+    if [ -n "$RESUME" ]; then
+      emit_result success false 'Work finished.\nFLEET-DONE: {\"summary\":\"resumed\"}'
+    else
+      emit_result success false 'Need a decision.\nFLEET-STOP: {\"question\":\"Use the registry?\",\"gate_class\":\"routine\"}'
+    fi
+    ;;
+  blocked_routine)
+    emit_init
+    emit_result success false 'Need a decision.\nFLEET-STOP: {\"question\":\"Use the registry?\",\"gate_class\":\"routine\"}'
+    ;;
+  blocked_human)
+    emit_init
+    emit_result success false 'Need a decision.\nFLEET-STOP: {\"question\":\"Ship to production?\",\"gate_class\":\"human_required\"}'
+    ;;
+  blocked_nogate)
+    emit_init
+    emit_result success false 'Need a decision.\nFLEET-STOP: {\"question\":\"Which one?\"}'
+    ;;
+  blocked_badgate)
+    emit_init
+    emit_result success false 'Need a decision.\nFLEET-STOP: {\"question\":\"Which one?\",\"gate_class\":\"maybe\"}'
+    ;;
+  error_max_turns)
+    emit_init
+    emit_result error_max_turns true ''
+    ;;
+  no_marker)
+    emit_init
+    emit_result success false 'All done, but no marker here.'
+    ;;
+  bad_marker)
+    emit_init
+    emit_result success false 'Done.\nFLEET-DONE: {\"summary\":'
+    ;;
+  exit_nonzero)
+    emit_init
+    emit_result success false 'Done.\nFLEET-DONE: {\"summary\":\"did it\"}'
+    exit 7
+    ;;
+  no_result)
+    emit_init
+    exit 4
+    ;;
+  resume_exit)
+    emit_init
+    exit 7
+    ;;
+  sleep)
+    emit_init
+    exec sleep 30
+    ;;
+  sleep_child)
+    emit_init
+    sleep 30 &
+    printf '%s' "$!" > "$FAKE_CLAUDE_ARGV.child"
+    wait
+    ;;
+  *)
+    echo "fake claude: unknown scenario ${FAKE_CLAUDE_SCENARIO}" >&2
+    exit 9
+    ;;
+esac
+
+exit 0

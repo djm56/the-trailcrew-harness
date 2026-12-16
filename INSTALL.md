@@ -282,3 +282,34 @@ V1 and V2 are name and pronoun greps for the harness maintainers and are not rep
   Before the next commit, run `git status` and read the change to the hook. A restored file is an unstaged change against HEAD, and a plain `git commit` does not include it. To keep the fix, run `git add <hook file>`, check `git status` again, and commit. HEAD still holds the broken hook until that commit lands. If you do not commit it, a later `git checkout HEAD -- <hook file>` recovery brings the broken file back. Stage and commit it only when that restore is what you mean to keep.
 
   Check every edit to a hook on a copy with `sh -n` before it lands. Never put an apostrophe inside a hook's single-quoted awk program: two of them balance, so `sh -n` passes and the program is cut in two. The suite now checks for this.
+
+## 9. Fleet runs (harness-run)
+
+**Preparing a slot.** `harness-run` is in the harness root of this branch. Once this branch is merged, pull the base branch into the slot's checkout; until then, pull this branch. The slot needs `jq` and `claude` on `PATH`. The dispatcher sets `FLEET_RUN_DIR`, a writable folder for the run's files, and `FLEET_SLOT`, the harness name. `harness-run` exits 3 when `jq` or `claude` is missing, or when `FLEET_RUN_DIR` is unset or not a writable folder. Its contract is `HARNESS-CONTRACT.md` in the agent-fleet repository.
+
+**Live check.** `scripts/fleet-live-check.sh` runs the Phase 0 acceptance checks by hand, against the real `claude`.
+
+```bash
+scripts/fleet-live-check.sh
+scripts/fleet-live-check.sh done
+scripts/fleet-live-check.sh block resume
+```
+
+With no argument it runs all three checks in order: `done`, `block`, `resume`. `resume` needs `block` earlier in the same run, because it resumes the run that `block` made.
+
+- **Cost.** Each check is a full headless mission through the real `claude` CLI, on the account's model, and it uses real usage. Run it by hand, and do not put it in automation.
+- **What it touches.** The script makes a scratch git repository (one empty commit), its briefs, an answer file and one run folder per check, all under a fresh `mktemp -d` folder, and prints the paths. The scratch repository is the project `harness-run` works in, but `claude` starts in the harness root, the folder this file is in. So a check can leave files in this checkout as well:
+  - a new mission folder under `.claude/missions/`, with the mission's files, or under `FLEET_LIVE_CHECK_MISSIONS_DIR` when that is set;
+  - Cairnbook records, when the Cairnbook connection is in use;
+  - a mode change on `.claude/hooks/*.sh`, because `harness-run` makes the hooks executable as `run-headless.sh` does. Git may show the hooks as changed.
+
+  The script deletes nothing. To tidy up by hand, remove each new mission folder the script printed, and run `git checkout -- .claude/hooks` in the harness root to revert the mode change; the content is unchanged. Keep the `mktemp -d` folder if you want to read the result.
+- **`FLEET_LIVE_CHECK_MISSIONS_DIR`.** Optional. It names the folder the done check looks in for new mission folders, in place of `.claude/missions` under the harness root. It changes only where the script looks. A real run still writes its mission where `claude` runs, so set it only when a test puts the mission in that folder too.
+- **Output.** Each check prints `PASS` or `FAIL` with its final line or its reason. The script exits 0 when every selected check passes, 1 when any fails or a prerequisite is missing, and 2 on bad usage. A failed `mktemp -d` stops it with exit 1 before any run starts.
+
+The four Phase 0 acceptance checks:
+
+- **done reaches DEBRIEF.** The `done` check passes when `harness-run` exits 0, the final line says `done`, and at least one mission folder that did not exist before the run holds a `DEBRIEF.md`. The script prints each such new folder. A `done` run with no new DEBRIEF folder fails, with that reason.
+- **An ambiguous brief blocks.** The `block` check passes when the run exits 0, ends `blocked`, and gives a non-empty question. The script prints the question and the gate class, and keeps the question for the resume check.
+- **Resume carries on.** The `resume` check answers the block check's question from a `donovan` answer file. It passes when the run exits 0 and ends `done`, or ends `blocked` with a question that differs from the block check's. A run that ends `blocked` on the same question fails with "run blocked again on the same question; answer not taken".
+- **V5 passes.** The live check does not automate V5. The script prints a line pointing to the V5 procedure in section 8 of this file. Run V5 by hand, then set `QA_GUARD_VERIFIED=yes` as section 8 describes.
