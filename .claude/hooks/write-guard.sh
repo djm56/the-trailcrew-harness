@@ -140,9 +140,17 @@
 #       --get, git config alias.x VALUE --list and git config core.pager x --unset are sets and are refused (review 2.1
 #       C-1). The words before the first operand are read as options; --file F, -f F, --blob B, --type T, --default D,
 #       --comment C and --value V take the next word as their argument, so F is not the first operand; -- ends the options,
-#       so a flag after it counts for nothing; an unknown option is skipped as a flag; an abbreviated long option or a
-#       cluster (-lz) is not a read flag; an expansion or glob where the first operand would be ends the options. All of
-#       this fails closed: where the guard is unsure, the command is read as a set and judged by its keys.
+#       so a flag after it counts for nothing; an expansion or glob where the first operand would be ends the options (the
+#       command is a set). Before the first operand only an allowlist of option words is accepted: the read flags in their
+#       full spelling, --global, --system, --local, --worktree, --file, -f, --blob, --type, --default, --comment, --value,
+#       --fixed-value, --show-origin, --show-scope, --null, -z, --name-only, --includes, --bool, --int, --bool-or-int,
+#       --path and --expiry-date. Any other option word there ends the read and the command is judged as a set: every
+#       --no-* (also --no-includes, an over-refusal kept on purpose), an abbreviation (--no-get-r, --get-r), a cluster
+#       (-lz), and an unknown option (--file=F, --blob=B, --type=T, --default=D, --comment=C and --value=V pass). The reason is that git before 2.46 declares its actions (--get, --list,
+#       --unset and the rest) with OPT_BIT, so a negation clears the action again: git config --get --no-get
+#       core.fsmonitor /tmp/x sets core.fsmonitor (review 2.2 CR-1). Two different read flags before the first operand
+#       (--get --list; -l and --list count as one) also end the read, since the guard does not rely on git rejecting the
+#       mix. All of this fails closed: where the guard is unsure, the command is read as a set and judged by its keys.
 #     - a command assigns one of GIT_EXTERNAL_DIFF, GIT_SSH_COMMAND, GIT_SSH, GIT_PAGER, PAGER, GIT_EDITOR, EDITOR, VISUAL,
 #       GIT_SEQUENCE_EDITOR, GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM, GIT_CONFIG, GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT,
 #       GIT_CONFIG_KEY_n, GIT_CONFIG_VALUE_n, GIT_TEMPLATE_DIR, GIT_ASKPASS, SSH_ASKPASS, GIT_PROXY_COMMAND, GIT_EXEC_PATH,
@@ -553,7 +561,11 @@
 #     value (git -c core.pager=cat log); git config with one key and no read flag (git config core.pager) is refused,
 #     since to the guard it is a set form with no value (git config --get core.pager reads); get and list pass only as
 #     the first word after config and the scope flags, so git config --file F get core.pager is refused (git config
-#     --file F --get core.pager passes); every word of a non-read git config is tested as a key, so a value shaped like
+#     --file F --get core.pager passes); git config with an option that is not on the cfgread allowlist, a --no-* among
+#     them, before the key (git config --get --no-includes core.pager, git config --get --frobnicate core.pager), or with an
+#     expansion before the first operand (git config "$scope" --get core.pager), is read as a set and refused; so is a
+#     single-key read with a type or origin option (git config --show-origin core.pager, git config --type bool
+#     core.pager); every word of a non-read git config is tested as a key, so a value shaped like
 #     one (git config user.name pager.x) is refused, and so is a value that is exactly edit; -c or --config followed by
 #     a word with an expansion in its key part is refused wherever it stands in a git command (git show -c "$x" was
 #     already refused by the hooksPath rule); a git word after a wrapper (xargs echo git -c core.pager=x) is read as a
@@ -578,7 +590,9 @@
 #     which are not text. A rule that would name a redirect (* > *.git/*) is left out on
 #     purpose: it would also refuse a commit message or a gh body that quotes the text. The deny rules over-block a
 #     git --output-indicator-* option (--output*), and cp, mv, ln or install with a .git path as a source (a rule
-#     cannot tell source from target). The one file-tool rule is Edit(**/.git/**): Claude Code applies an Edit rule
+#     cannot tell source from target). The rule 4 deny rules Bash(git config pager.*) and Bash(git config core.pager*)
+#     also match a single-operand read such as git config pager.log or git config core.pager, which the hook refuses
+#     too (a read needs --get). The one file-tool rule is Edit(**/.git/**): Claude Code applies an Edit rule
 #     to every file-editing tool, so a separate Write rule never matches and is not kept. NotebookEdit and
 #     MultiEdit rely on the Edit rule and on this hook.
 #     Deny rules for rule 4 (added 2026-12-17): git config KEY* and git -c KEY* for core.pager, core.editor,
@@ -1708,26 +1722,42 @@ function envops(name, w, cc, nw,   k, u) {
 # --get-urlmatch, --get-color, --get-colorbool, --list, -l, --unset, --unset-all or --remove-section, or the subcommand get,
 # list, unset or remove-section as the first word after the scope flags. Legacy git config parses options only up to its
 # first operand (PARSE_OPT_STOP_AT_NON_OPTION), so a read flag after the key is a value or a value pattern and counts for
-# nothing (git config --global core.fsmonitor /tmp/x --get sets core.fsmonitor), and so does a flag after --. The options
-# that take the next word as their argument (-f F, --file F, --blob B, --type T, --default D, --comment C, --value V) skip
-# it, so F is not taken for the first operand. Fail closed: an unknown option is skipped as a flag, an abbreviated long
-# option or a cluster (-lz) is not a read flag, and an expansion or glob counts as an operand, so the command is read as a
-# set and judged by its keys.
-function cfgread(w, c1, nw,   k, u) {
+# nothing (git config --global core.fsmonitor /tmp/x --get sets core.fsmonitor), and so does a flag after --. Before the
+# first operand only an allowlist of options is accepted: the read flags above in their full spelling, the scopes
+# (--global, --system, --local, --worktree), --fixed-value, --show-origin, --show-scope, --null, -z, --name-only,
+# --includes and the type shorthands (--bool, --int, --bool-or-int, --path, --expiry-date), and the options that take the
+# next word as their argument (-f F, --file F, --blob B, --type T, --default D, --comment C, --value V), which skip it so
+# F is not taken for the first operand. Any other option word before the first operand ends the read (the command is
+# read as a set): every --no-* (git before 2.46 declares its actions with OPT_BIT, so --get --no-get clears the action
+# again and git config --get --no-get core.fsmonitor /tmp/x sets the key), an abbreviation, a cluster (-lz), and an
+# unknown option (--file=F, --blob=B, --type=T, --default=D, --comment=C and --value=V in full spelling are on the list). Two different read flags before the first operand also end the read. An expansion or glob counts
+# as an operand. So the command is judged by its keys, as a set.
+function cfgread(w, c1, nw,   k, u, act) {
   for (k = c1 + 1; k <= nw; k++) {
     u = unq(w[k])
     if (u ~ /^--(global|system|local|worktree)$/) continue
     if (u == "get" || u == "list" || u == "unset" || u == "remove-section") return 1
     break
   }
+  act = ""
   for (k = c1 + 1; k <= nw; k++) {
     u = unq(w[k])
     if (u == "--") return 0
-    if (u !~ /^-./ || dynword(w[k]) || globword(w[k])) return 0
-    if (u ~ /^--(get|get-all|get-regexp|get-urlmatch|get-color|get-colorbool|list|unset|unset-all|remove-section)$/ || u == "-l") return 1
-    if (u == "-f" || u == "--file" || u == "--blob" || u == "--type" || u == "--default" || u == "--comment" || u == "--value") k++
+    if (dynword(w[k]) || globword(w[k])) return 0
+    if (u !~ /^-./) break
+    if (u ~ /^--(get|get-all|get-regexp|get-urlmatch|get-color|get-colorbool|list|unset|unset-all|remove-section)$/ || u == "-l") {
+      if (u == "-l") u = "--list"
+      if (act != "" && act != u) return 0
+      act = u
+      continue
+    }
+    if (u ~ /^--(global|system|local|worktree|fixed-value|show-origin|show-scope|null|name-only|includes|bool|int|bool-or-int|path|expiry-date)$/ || u == "-z") continue
+    if (u ~ /^--(file|blob|type|default|comment|value)=/) continue
+    if (u == "-f" || u == "--file" || u == "--blob" || u == "--type" || u == "--default" || u == "--comment" || u == "--value") { k++; continue }
+    # Any other option word could cancel the action or set the key.
+    return 0
   }
-  return 0
+  return (act != "")
 }
 
 # gitprog(w, cc, nw, skipw): one git command, the command word at w[cc] and the last word at w[nw]. Refuses the routes
