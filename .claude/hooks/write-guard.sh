@@ -105,7 +105,8 @@
 #       ='x'", GIT_CONFIG_KEY_0=core.hooksPath). A git config key built from an expansion (git config core.$k x,
 #       git -c "$k=x" ...) is refused, since it can be hooksPath.
 #     - a git command defines an alias: git -c alias.NAME=..., git -calias.NAME=..., --config-env=alias.NAME=VAR,
-#       or git config (without a read flag) with a key that starts alias. An alias can run a program or add
+#       or git config (not a read: a read flag counts before the first operand only, see the next item) with a key that
+#       starts alias, so git config alias.x VALUE --get is refused. An alias can run a program or add
 #       --output to a command the permission rules allow. A command that holds alias. and a GIT_CONFIG_ variable
 #       name is refused too.
 #     - a git command sets a program-running config key (rule 4). The key is read in any letter case in its section and
@@ -120,8 +121,10 @@
 #       credential.NAME.helper, gpg.program, gpg.NAME.program, gpg.NAME.defaultKeyCommand, uploadpack.packObjectsHook,
 #       imap.tunnel, web.browser, help.browser, instaweb.httpd, difftool.NAME.cmd and .path, mergetool.NAME.cmd and
 #       .path, guitool.NAME.cmd, trailer.NAME.cmd and .command, browser.NAME.cmd and .path, man.NAME.cmd and .path,
-#       submodule.NAME.update, remote.NAME.uploadpack, .receivepack and .vcs, tar.NAME.command, and sendemail.smtpServer,
-#       .toCmd and .ccCmd (with or without an identity before them). The value is not read: git -c core.pager=cat is
+#       submodule.NAME.update, remote.NAME.uploadpack, .receivepack and .vcs, tar.NAME.command, sendemail.smtpServer,
+#       .toCmd, .ccCmd, .sendmailCmd and .headerCmd (with or without an identity before them), and protocol.allow and
+#       protocol.NAME.allow (whatever the value: protocol.ext.allow=always turns on the ext:: transport, which runs a
+#       program named in a remote URL). The value is not read: git -c core.pager=cat is
 #       refused as git -c core.pager=less is (git --no-pager passes). A key given to -c, --config-env or --config that holds
 #       an expansion or a glob (git -c "core.$k=x") is refused, since it could be one of these; so is an expansion or
 #       glob in a git config word that is neither the first operand (the hooksPath rule judges that one) nor the last (a
@@ -132,20 +135,31 @@
 #       --unset-all, --remove-section, unset and remove-section, git -c with any other key, and git config with a key that
 #       runs nothing (user.name, safe.directory; alias.* has its own rule above). git config with no read flag and a single
 #       key (git config core.pager) is refused as well: it is a read to git, and to the guard a set form with no value.
+#       A read flag counts only where git reads it as an option: legacy git config stops reading options at its first
+#       operand, so a flag after the key is a value or a value pattern, and git config --global core.fsmonitor /tmp/x
+#       --get, git config alias.x VALUE --list and git config core.pager x --unset are sets and are refused (review 2.1
+#       C-1). The words before the first operand are read as options; --file F, -f F, --blob B, --type T, --default D,
+#       --comment C and --value V take the next word as their argument, so F is not the first operand; -- ends the options,
+#       so a flag after it counts for nothing; an unknown option is skipped as a flag; an abbreviated long option or a
+#       cluster (-lz) is not a read flag; an expansion or glob where the first operand would be ends the options. All of
+#       this fails closed: where the guard is unsure, the command is read as a set and judged by its keys.
 #     - a command assigns one of GIT_EXTERNAL_DIFF, GIT_SSH_COMMAND, GIT_SSH, GIT_PAGER, PAGER, GIT_EDITOR, EDITOR, VISUAL,
 #       GIT_SEQUENCE_EDITOR, GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM, GIT_CONFIG, GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT,
-#       GIT_CONFIG_KEY_n, GIT_CONFIG_VALUE_n, GIT_TEMPLATE_DIR, GIT_ASKPASS, SSH_ASKPASS, GIT_PROXY_COMMAND or
-#       GIT_EXEC_PATH (names are case sensitive, as in the shell): as a VAR=value or VAR+=value prefix of any command or
+#       GIT_CONFIG_KEY_n, GIT_CONFIG_VALUE_n, GIT_TEMPLATE_DIR, GIT_ASKPASS, SSH_ASKPASS, GIT_PROXY_COMMAND, GIT_EXEC_PATH,
+#       GIT_ALLOW_PROTOCOL (ext:: is a transport that runs a program), LESSOPEN or LESSCLOSE (less runs them as git pager;
+#       names are case sensitive, as in the shell): as a VAR=value or VAR+=value prefix of any command or
 #       standing alone, as a word after env (also in an env -S string, which is decoded and read as a command of its own),
-#       and as an operand of export, declare, typeset, readonly or local. GIT_PAGER and PAGER set to nothing or to exactly
+#       and as an operand of export, declare, typeset, readonly or local. An element assignment, NAME[SUBSCRIPT]=value
+#       (zsh EDITOR[1,-1]=x, bash EDITOR[0]=x), is refused whatever the value, as a prefix, standing alone or after
+#       export and the like (review 2.1 W-5). GIT_PAGER and PAGER set to nothing or to exactly
 #       cat pass (GIT_PAGER=, GIT_PAGER='', PAGER=cat, PAGER="cat"); PAGER+=cat does not. unset NAME and env -u NAME pass,
 #       since they assign nothing. Other variables, and a name that merely starts with one (EDITORX=1), pass.
 #     - git init or git clone is given --template, --template=DIR or an abbreviation git accepts (three characters or
 #       more, --tem, --t): hooks and config are copied from the template into the new repository. git init and git clone
 #       without it pass.
 #     - a git command that writes a path it is given (init, clone, checkout-index, archive, format-patch, bundle,
-#       worktree, submodule, apply, am), or git config without a read flag (--get*, --list, -l, --show-origin),
-#       names a .git component in any argument.
+#       worktree, submodule, apply, am), or git config that is not a read (a read flag before its first operand, as
+#       above), names a .git component in any argument.
 #     - find has any of the actions above, as a word, whatever the path or the other words. Wrapped spellings are
 #       seen: every word after env, command, xargs, nohup, nice, time, exec, builtin, setsid, stdbuf, ionice,
 #       timeout, sudo, doas and busybox is judged as a command word, so env find . -delete, command find . -exec x
@@ -233,6 +247,15 @@
 #   - it is a Bash command (without jq: any input that names Bash) and could name .git by any spelling the scanner
 #     reads: it holds a quote, a backslash, $, a backtick, a glob character (* ? [), a brace, or a > (a redirect), or
 #     a write-capable word (cp, mv, tee, sort, uniq, tree, env, git config and the others in the list above); or
+#   - it is a Bash command that could carry a route of rule 4 (raw_gitprog, added in review 2.1, C-2): the text holds,
+#     as a plain substring, one of the variables of rule 4 followed by = or += (EDITOR=, PAGER=cat too, GIT_CONFIG_KEY_0=;
+#     the same names the scanner refuses, anywhere in the text, after export, declare, env and the like), or holds git as
+#     a substring and also a word that is -c or starts with -c, a short-option cluster with a c in it (-qc), --c, --co,
+#     --con, anything starting --conf (--config, --config-env), --t, --te, anything starting --tem (--template), or the
+#     word config. This is a word test, not a reading of the syntax, so it over-refuses: any command over 32768 bytes
+#     that holds git and (say) find -exec, git log --stat -c, or git config --get is refused, and so is PAGER=cat. A
+#     plain command with none of these passes (git log --oneline padded to 200 KB). The same test runs when awk is
+#     missing or fails, and, with the JSON text read after the command key, when jq is missing; or
 #   - the working directory is inside a .git directory (known when jq works and awk fails).
 # Any other call passes with a note on stderr. This is the gh-guard.sh and push-guard.sh behaviour, and it
 # over-refuses: without jq a Write whose content mentions --output or .git/hooks is refused too, and a Bash command
@@ -245,7 +268,8 @@
 # refusal unless the settings entry says "onFailure": "block" (Claude Code reads that key from v2.1.295; with an
 # older Claude Code a timeout lets the call through, so the minimum version is v2.1.295). The entry carries it. The
 # work is also bounded: a command over 32768 bytes is not scanned (it takes the fail-closed path, which refuses it when
-# it could name .git, hooksPath or a protected target and lets plain text through); the glob matcher walks the pattern
+# it could name .git, hooksPath or a protected target, or could carry a route of rule 4 (see above), and lets plain text
+# through); the glob matcher walks the pattern
 # once (no backtracking); a glob component over 200 characters, or a word of over 40 components, reads as matching;
 # and a command with over 4000 words, 2000 simple commands, 300 glob words, 1000 quoted parts, 500 or 1500 redirects,
 # 40 write targets, 40 link or move sources, 32 cd targets, a wrapped command (env, xargs, sudo and the other
@@ -260,9 +284,12 @@
 # an 8-hop symlink chain and a cd into that chain followed by 31 relative targets.
 #
 # Awk. The scanner uses only POSIX awk and runs with LC_ALL=C. The suite runs a block of cases (the refusals and
-# passes for each rule, and the timed worst-case inputs) under gawk 5.2.1, mawk, busybox awk and the one-true-awk (BWK
-# awk, original-awk 2023-11-27, named by WG_ORIGINAL_AWK), and runs the WHOLE suite when an awk is put first on PATH
-# (see tests/run-hook-tests.sh). A different awk that reads the program differently is caught by the OK-line rule.
+# passes for each rule, and the timed worst-case inputs) under gawk 5.2.1, mawk and busybox awk, and under the
+# one-true-awk (BWK awk, original-awk 2023-11-27, named by WG_ORIGINAL_AWK) when it is installed: the block says
+# "skip" for an awk that is not there, and original-awk was not installed when rule 4 was added (2026-12-17) or when its
+# review was answered, so that block has not run under it for rule 4. The suite runs the WHOLE suite when an awk is put
+# first on PATH (see tests/run-hook-tests.sh). A different awk that reads the program differently is caught by the
+# OK-line rule.
 #
 # Known limitations (a guard against accidental and casual planting, not a sandbox):
 #   - Text scanning. A path or command word assembled by the shell with no .git text in the command, such as
@@ -506,9 +533,18 @@
 #       * A subcommand built from an expansion (git $c ...) is read as git config for the key words and as git init
 #         or git clone for --template (it over-refuses). A git that the guard does not see as the command word (an
 #         expansion or a glob as the command word, outside a command that names .git) is not read.
-#       * jq or awk missing. The checks of rule 4 run in the scanner, so with no awk the refusals do not run, and the
-#         fail-closed text test names .git, hooksPath, find actions and --output only: git -c core.pager=x log passes with
-#         a note then, as other Bash commands do.
+#       * Remote URLs and transports. url.NAME.insteadOf, url.NAME.pushInsteadOf, remote.NAME.url and remote.NAME.pushurl
+#         are not refused: a plain URL is not a program. The ext:: transport, which would run a program named in a URL, is
+#         off by default (protocol.ext.allow is never) and is turned on only by protocol.allow, protocol.NAME.allow or
+#         GIT_ALLOW_PROTOCOL, which are refused (review 2.1 W-1). A URL of the form NAME::ADDRESS runs the program
+#         git-remote-NAME found on PATH, so it needs that program to exist; a program written by a route the guard does
+#         not read (see A program run from disk) can supply it. Not closed, named here.
+#       * The scanner not running (a command over 32768 bytes, awk missing or failing, jq missing). The checks of rule 4 run
+#         in the scanner. The fail-closed path has its own word test for rule 4 (raw_gitprog, described under Failing
+#         closed above): it refuses a listed variable name followed by = or +=, and a command that holds git and
+#         also -c, --config-env, --config, --template or config as a word. It over-refuses (PAGER=cat, git log --stat -c)
+#         and reads words, not syntax. What it leaves open is what the scanner leaves open too: git run under a name that
+#         holds no git (an alias or a wrapper script), and a key or variable the list does not name.
 #   - Out of scope for this mission, by the operator's decision (2026-12-14): a hook that already exists in a
 #     repository (husky, pre-commit) is not refused and not examined (this guard stops new ones being planted by an
 #     agent; it does not stop git running one that is there); and specialists may still Edit and Write under
@@ -521,8 +557,11 @@
 #     one (git config user.name pager.x) is refused, and so is a value that is exactly edit; -c or --config followed by
 #     a word with an expansion in its key part is refused wherever it stands in a git command (git show -c "$x" was
 #     already refused by the hooksPath rule); a git word after a wrapper (xargs echo git -c core.pager=x) is read as a
-#     git command; a PAGER+=cat append is refused. Everything the list names is refused by its name in any letter
-#     case; pager.NAME is any one-word name.
+#     git command; a PAGER+=cat append is refused; an element assignment such as PAGER[0]=cat is refused whatever the
+#     value; protocol.allow and protocol.NAME.allow are refused whatever the value (never included), and a command
+#     over 32768 bytes (or one run with awk failing) is refused for PAGER=cat, git log --stat -c and the like (see
+#     Failing closed). Everything the list names is refused by its name in any letter case; pager.NAME is any one-word
+#     name.
 #   - Wrapped commands and a "." word. Every word after env, command, xargs and the other wrappers is judged as a
 #     command word, so a "." there (env find . -delete) reads as the source command and is refused as a runner. It
 #     over-refuses; it never under-refuses.
@@ -554,8 +593,9 @@
 #     core.pager, a read that passes); any other letter case than the one written (core.sshCommand, not
 #     core.sshcommand); --config-env, git clone -c and --config, git config --edit and rename-section; the keys of
 #     the list that are not named above (credential.NAME.helper, gpg.NAME.program, the *.cmd and *.path keys,
-#     submodule.NAME.update, remote.NAME.*, tar.NAME.command, imap, web, help, instaweb, sendemail and core.alternateRefsCommand);
-#     a variable after a wrapper other than env, or after another assignment (A=1 EDITOR=vim git commit); a variable
+#     submodule.NAME.update, remote.NAME.*, tar.NAME.command, imap, web, help, instaweb, sendemail, protocol.allow,
+#     protocol.NAME.allow and core.alternateRefsCommand); GIT_ALLOW_PROTOCOL, LESSOPEN and LESSCLOSE (added in review 2.1,
+#     W-1, to the hook only); a variable after a wrapper other than env, or after another assignment (A=1 EDITOR=vim git commit); a variable
 #     named by an expansion. Claude Code reads these patterns as it reads the others; whether it applies them to a
 #     leading NAME=value is not something the suite proves, since the suite models the matcher.
 #   - Bare repositories. A path such as repo.git/hooks has no component equal to .git and passes. The same holds for
@@ -666,10 +706,56 @@ raw_shell_meta() {
   return 1
 }
 
+# The variables of rule 4 (the list in the scanner, BADENV, with the same names), for raw_gitprog.
+RAW_GITVARS="GIT_EXTERNAL_DIFF GIT_SSH_COMMAND GIT_SSH GIT_PAGER PAGER GIT_EDITOR EDITOR VISUAL GIT_SEQUENCE_EDITOR GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_TEMPLATE_DIR GIT_ASKPASS SSH_ASKPASS GIT_PROXY_COMMAND GIT_EXEC_PATH GIT_ALLOW_PROTOCOL LESSOPEN LESSCLOSE"
+
+# raw_gitprog <text> <dec|raw>: 0 when a Bash command could carry a route of rule 4 (program-running git configuration),
+# for the case where the scanner cannot run (a command over 32768 bytes, awk missing or failing, jq missing). It runs
+# without awk or jq and reads words, not syntax, so it over-refuses by design. A listed variable name followed by = or +=
+# anywhere in the text (also after export, declare, typeset, readonly, local or env, and PAGER=cat, which the scanner
+# would pass); and, when the text holds git at all, a word that is -c or starts with -c, a short-option cluster that holds
+# a c (-qc), --c, --co, --con or anything starting --conf (--config, --config-env), --t, --te or anything starting --tem
+# (--template), each also with an = after it, or the word config. raw_shell_meta has already refused a quote, a
+# backslash, an expansion, a glob and a brace, so what reaches here is plain text. <raw> is JSON text: only the text after
+# the command key is read, and each double quote is read as a blank.
+raw_gitprog() {
+  gp0="$1"
+  if [ "$2" = raw ]; then
+    case "$1" in
+      *\"command\"*) gp0="${1#*\"command\"}" ;;
+      *) return 1 ;;
+    esac
+    gp1=""
+    while :; do
+      case "$gp0" in
+        *\"*) gp1="$gp1 ${gp0%%\"*}"; gp0="${gp0#*\"}" ;;
+        *) gp0="$gp1 $gp0"; break ;;
+      esac
+    done
+  fi
+  for gp_v in $RAW_GITVARS; do
+    case "$gp0" in
+      *"$gp_v"=* | *"$gp_v"+=*) return 0 ;;
+    esac
+  done
+  case "$gp0" in
+    *GIT_CONFIG_KEY_*=* | *GIT_CONFIG_VALUE_*=*) return 0 ;;
+    *git*) ;;
+    *) return 1 ;;
+  esac
+  for gp_w in $gp0; do
+    case "$gp_w" in
+      config | -c* | -[!-]*c* | --c | --c=* | --co | --co=* | --con | --con=* | --conf* | --t | --t=* | --te | --te=* | --tem*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
 # failsafe <note> [text [dec|raw]]: the check cannot run. A call whose text could hold a risk is refused; any other
 # call passes. With a third argument the text is a Bash command (dec: decoded by jq; raw: JSON text), and it is
-# refused too when raw_shell_meta says it could name .git or write a file by a spelling the scanner reads. When jq
-# worked and the working directory is inside .git (CWDGIT is 1), any Bash command is refused.
+# refused too when raw_shell_meta says it could name .git or write a file by a spelling the scanner reads, or when
+# raw_gitprog says it could carry a route of rule 4. When jq worked and the working directory is inside .git (CWDGIT is
+# 1), any Bash command is refused.
 failsafe() {
   fs_text="${2-$INPUT}"
   if raw_risky "$fs_text"; then
@@ -681,6 +767,9 @@ failsafe() {
     fi
     if raw_shell_meta "$fs_text" "$3"; then
       deny "could not finish its check ($1), and the command holds a quote, backslash, expansion, glob, brace, redirect or write-capable word that can name .git or write a file in a way only the check reads, so it is refused until the check can run. Install jq and awk"
+    fi
+    if raw_gitprog "$fs_text" "$3"; then
+      deny "could not finish its check ($1), and the command could set a program-running git setting (rule 4): it assigns a variable such as EDITOR, PAGER or GIT_SSH_COMMAND, or holds git with -c, --config-env, --config, --template or config, so it is refused until the check can run. What passes in that case: a command with none of these. Install jq and awk, or run the work in smaller commands"
     fi
   fi
   printf '[write-guard.sh] check skipped: %s\n' "$1" >&2
@@ -1544,7 +1633,10 @@ function cfgprog(k) {
   if (k ~ /^submodule[.].+[.]update$/) return 1
   if (k ~ /^remote[.].+[.](uploadpack|receivepack|vcs)$/) return 1
   if (k ~ /^tar[.].+[.]command$/) return 1
-  if (k ~ /^sendemail[.](.+[.])?(smtpserver|tocmd|cccmd)$/) return 1
+  if (k ~ /^sendemail[.](.+[.])?(smtpserver|tocmd|cccmd|sendmailcmd|headercmd)$/) return 1
+  # protocol.allow and protocol.NAME.allow, whatever the value: protocol.ext.allow=always (or protocol.allow=always) turns on
+  # the ext:: transport, which runs a program named in a remote URL, so a pre-allowed git fetch origin runs it.
+  if (k ~ /^protocol[.](.+[.])?allow$/) return 1
   return 0
 }
 
@@ -1576,10 +1668,15 @@ function envbad(nm) { return ((nm in BADENV) || nm ~ /^GIT_CONFIG_(KEY|VALUE)_/)
 # a word after env, or as an operand of export, declare, typeset, readonly or local. Refused when NAME is one of the
 # variables that make git run a program or read another config file. PAGER and GIT_PAGER set to nothing, or to exactly
 # cat, run no program and pass (an append, PAGER+=cat, is not that and is refused). how names the route.
-function envassign(raw, how,   u, e, nm, val, pl) {
+function envassign(raw, how,   u, e, nm, val, pl, b) {
   u = unq(raw)
   e = index(u, "=")
   if (e < 2) return
+  # An element assignment to one of the variables (NAME[SUBSCRIPT]=value, as bash and zsh read it: EDITOR[1,-1]=x or
+  # EDITOR[0]=x sets EDITOR) is refused whatever the value, fail closed.
+  b = index(u, "[")
+  if (b > 1 && b < e && substr(u, 1, b - 1) ~ /^[A-Za-z_][A-Za-z0-9_]*$/ && envbad(substr(u, 1, b - 1)))
+    found("assigning " substr(u, 1, b - 1) " by an array subscript (" how "), a variable that makes git run a program or read another config file outside every guard (" ENVLIST "). What passes: GIT_PAGER and PAGER set to nothing or to cat, unset NAME, env -u NAME, and other variables; the operator sets these variables")
   nm = substr(u, 1, e - 1)
   pl = 0
   if (substr(nm, length(nm)) == "+") { pl = 1; nm = substr(nm, 1, length(nm) - 1) }
@@ -1606,6 +1703,33 @@ function envops(name, w, cc, nw,   k, u) {
   }
 }
 
+# cfgread(w, c1, nw): the words after the config word w[c1], up to the last word w[nw], read as git config reads them.
+# True only when the command is a read or a removal, which sets nothing: an option --get, --get-all, --get-regexp,
+# --get-urlmatch, --get-color, --get-colorbool, --list, -l, --unset, --unset-all or --remove-section, or the subcommand get,
+# list, unset or remove-section as the first word after the scope flags. Legacy git config parses options only up to its
+# first operand (PARSE_OPT_STOP_AT_NON_OPTION), so a read flag after the key is a value or a value pattern and counts for
+# nothing (git config --global core.fsmonitor /tmp/x --get sets core.fsmonitor), and so does a flag after --. The options
+# that take the next word as their argument (-f F, --file F, --blob B, --type T, --default D, --comment C, --value V) skip
+# it, so F is not taken for the first operand. Fail closed: an unknown option is skipped as a flag, an abbreviated long
+# option or a cluster (-lz) is not a read flag, and an expansion or glob counts as an operand, so the command is read as a
+# set and judged by its keys.
+function cfgread(w, c1, nw,   k, u) {
+  for (k = c1 + 1; k <= nw; k++) {
+    u = unq(w[k])
+    if (u ~ /^--(global|system|local|worktree)$/) continue
+    if (u == "get" || u == "list" || u == "unset" || u == "remove-section") return 1
+    break
+  }
+  for (k = c1 + 1; k <= nw; k++) {
+    u = unq(w[k])
+    if (u == "--") return 0
+    if (u !~ /^-./ || dynword(w[k]) || globword(w[k])) return 0
+    if (u ~ /^--(get|get-all|get-regexp|get-urlmatch|get-color|get-colorbool|list|unset|unset-all|remove-section)$/ || u == "-l") return 1
+    if (u == "-f" || u == "--file" || u == "--blob" || u == "--type" || u == "--default" || u == "--comment" || u == "--value") k++
+  }
+  return 0
+}
+
 # gitprog(w, cc, nw, skipw): one git command, the command word at w[cc] and the last word at w[nw]. Refuses the routes
 # that make git run a program or read another config file (see the header, rule 4):
 #   - a config key named by git -c NAME=VALUE (also -cNAME=VALUE, in a cluster as -qc, and the word after), by
@@ -1618,7 +1742,7 @@ function envops(name, w, cc, nw,   k, u) {
 #   - git init and git clone with --template, or an abbreviation of it that git accepts (three characters or more).
 # skipw is the index of the word the hooksPath rule has already judged for an expansion in its key (0 for none).
 # Side effect: found() ends the scan on a refusal.
-function gitprog(w, cc, nw, skipw,   k, u, l, e, sc, scw, scdyn, c1, fnd, last, rdd) {
+function gitprog(w, cc, nw, skipw,   k, u, l, e, sc, scw, scdyn, c1, fnd, last) {
   for (k = cc + 1; k <= nw; k++) {
     u = unq(w[k])
     if (u ~ /^--config-env=/) { cfgarg(substr(u, 14), "git --config-env", (k != skipw)); continue }
@@ -1664,19 +1788,7 @@ function gitprog(w, cc, nw, skipw,   k, u, l, e, sc, scw, scdyn, c1, fnd, last, 
   for (k = cc + 1; k <= nw; k++) if (unq(w[k]) == "config") { c1 = k; break }
   if (c1 == 0 && scdyn) c1 = sc
   if (c1 == 0) return
-  rdd = 0
-  for (k = c1 + 1; k <= nw; k++) {
-    u = unq(w[k])
-    if (u == "--") break
-    if (u ~ /^--(get|get-all|get-regexp|get-urlmatch|get-color|get-colorbool|list|unset|unset-all|remove-section)$/ || u == "-l") rdd = 1
-  }
-  for (k = c1 + 1; k <= nw; k++) {
-    u = unq(w[k])
-    if (u ~ /^--(global|system|local|worktree)$/) continue
-    if (u == "get" || u == "list" || u == "unset" || u == "remove-section") rdd = 1
-    break
-  }
-  if (rdd) return
+  if (cfgread(w, c1, nw)) return
   # A key is the first operand and a value the second, so an expansion is read as a possible key unless it is the first
   # operand (judged by the hooksPath rule in scan) or the last one.
   fnd = 0; last = 0
@@ -1718,7 +1830,7 @@ function rawredirs(   s, m) {
 
 # scan(c): reads the command text c: words, single and double quotes, and nothing else (see the header), then judges
 # every simple command. State is global: wrote, cdgit, runner_seen, dyn_cmd, the target and cd lists, unread.
-function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, nw, j, cc, cend, name, name0, kw, rd, sub_cfg, sub_c, gsub_w, e, last, lastraw, nn, v, i3, u2, dbl, aop, nsub, subparts, nop, oarg, dy, aarg, an) {
+function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, nw, j, cc, cend, name, name0, kw, rd, sub_cfg, sub_c, gsub_w, e, last, lastraw, nn, v, i3, u2, dbl, aop, nsub, subparts, nop, oarg, dy, aarg, an, c0) {
   gsub(/[\001-\006]/, "?", c)
   n = length(c)
   sk = ""; st = 0; qt = ""
@@ -1859,6 +1971,9 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
     while (j <= nw && w[j] == "") j++
     if (j > nw) continue
     while (j <= nw) {
+      # NAME[SUBSCRIPT]=value is judged for the variables of rule 4 (envassign), and then read as before: its [ makes it a glob
+      # command word, which the setter rule counts.
+      if (w[j] ~ /^[A-Za-z_][A-Za-z0-9_]*\[/) envassign(w[j], "a VAR[subscript]=value prefix or assignment")
       if (w[j] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) { envassign(w[j], "a VAR=value prefix or assignment"); j++; continue }
       if (w[j] == "function") { j += 2; continue }
       if (w[j] in KEYW) { j++; continue }
@@ -2071,7 +2186,7 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
       }
 
       if (name == "git") {
-        sub_cfg = 0; sub_c = 0; gsub_w = ""; rd = 0
+        sub_cfg = 0; sub_c = 0; gsub_w = ""; rd = 0; c0 = 0
         for (k = cc + 1; k <= nw; k++) {
           u = unq(w[k])
           # git push, fetch and pull --receive-pack, --exec and --upload-pack name a program that git runs.
@@ -2079,11 +2194,13 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
             found("git " u " names a program that git runs; git push, fetch and pull without --receive-pack, --exec and --upload-pack are allowed")
           if (u == "--output" || u ~ /^--output=/ || (longopt(u, "output") && length(u) >= 5))
             found("git " u " writes its output to a file; git log, git diff and git show without --output are allowed")
-          if (u == "config") sub_cfg = k
+          if (u == "config") { sub_cfg = k; if (c0 == 0) c0 = k }
           if (u ~ /^-c/ && u !~ /^-C/ || u ~ /^--config-env/) sub_c = k
           if (gsub_w == "" && (u in GITW)) gsub_w = u
-          if (u ~ /^(--get|--list|-l$|--show-origin)/) rd = 1
         }
+        # rd: git config is a read or a removal (cfgread: a read flag counts only where git reads it as an option, so a
+        # flag after the key, as in git config alias.x VALUE --get, is a value and sets the key).
+        if (c0 > 0) rd = cfgread(w, c0, nw)
         # core.hooksPath. A git config, -c or --config-env that names hooksPath, in any letter case.
         if (hp && (sub_cfg || sub_c))
           found("git config, git -c or --config-env that names core.hooksPath would point git at a directory of hooks, which run on commit, checkout, merge and push")
@@ -2254,10 +2371,10 @@ BEGIN {
   # BADENV: the variables that make git run a program or read another config file (rule 4). GIT_CONFIG_KEY_n and
   # GIT_CONFIG_VALUE_n are matched by prefix in envbad. ENVLIST is the same list, for the refusal text; PROGWHY and
   # PROGPASS are the text of a refused config key.
-  split("GIT_EXTERNAL_DIFF GIT_SSH_COMMAND GIT_SSH GIT_PAGER PAGER GIT_EDITOR EDITOR VISUAL GIT_SEQUENCE_EDITOR GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_TEMPLATE_DIR GIT_ASKPASS SSH_ASKPASS GIT_PROXY_COMMAND GIT_EXEC_PATH", a, " ")
+  split("GIT_EXTERNAL_DIFF GIT_SSH_COMMAND GIT_SSH GIT_PAGER PAGER GIT_EDITOR EDITOR VISUAL GIT_SEQUENCE_EDITOR GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_TEMPLATE_DIR GIT_ASKPASS SSH_ASKPASS GIT_PROXY_COMMAND GIT_EXEC_PATH GIT_ALLOW_PROTOCOL LESSOPEN LESSCLOSE", a, " ")
   for (k in a) BADENV[a[k]] = 1
-  ENVLIST = "GIT_EXTERNAL_DIFF, GIT_SSH_COMMAND, GIT_SSH, GIT_PAGER, PAGER, GIT_EDITOR, EDITOR, VISUAL, GIT_SEQUENCE_EDITOR, GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM, GIT_CONFIG, GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT, GIT_CONFIG_KEY_n, GIT_CONFIG_VALUE_n, GIT_TEMPLATE_DIR, GIT_ASKPASS, SSH_ASKPASS, GIT_PROXY_COMMAND, GIT_EXEC_PATH"
-  PROGWHY = "a git setting that makes git run a program, or read another config file, outside every guard, through a git command the permission rules allow (core.pager, pager.*, core.editor, sequence.editor, core.fsmonitor, core.sshCommand, core.askPass, core.gitProxy, diff.external, diff.*.textconv, diff.*.command, filter.*.clean, filter.*.smudge, filter.*.process, merge.*.driver, credential.helper, gpg.program, include.path, includeIf.*.path, init.templateDir, uploadpack.packObjectsHook, interactive.diffFilter, and the others named in the header)."
+  ENVLIST = "GIT_EXTERNAL_DIFF, GIT_SSH_COMMAND, GIT_SSH, GIT_PAGER, PAGER, GIT_EDITOR, EDITOR, VISUAL, GIT_SEQUENCE_EDITOR, GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM, GIT_CONFIG, GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT, GIT_CONFIG_KEY_n, GIT_CONFIG_VALUE_n, GIT_TEMPLATE_DIR, GIT_ASKPASS, SSH_ASKPASS, GIT_PROXY_COMMAND, GIT_EXEC_PATH, GIT_ALLOW_PROTOCOL, LESSOPEN, LESSCLOSE"
+  PROGWHY = "a git setting that makes git run a program, or read another config file, outside every guard, through a git command the permission rules allow (core.pager, pager.*, core.editor, sequence.editor, core.fsmonitor, core.sshCommand, core.askPass, core.gitProxy, diff.external, diff.*.textconv, diff.*.command, filter.*.clean, filter.*.smudge, filter.*.process, merge.*.driver, credential.helper, gpg.program, include.path, includeIf.*.path, init.templateDir, uploadpack.packObjectsHook, interactive.diffFilter, protocol.allow, protocol.NAME.allow, and the others named in the header)."
   PROGPASS = "What passes: git config --get, --get-all, --get-regexp, --list, get and list, git with --no-pager, and every key that runs no program; the operator sets these keys"
   split("then do else if elif while until !", a, " ")
   for (k in a) KEYW[a[k]] = 1
@@ -2401,7 +2518,8 @@ CWDGIT=0
 in_git "$CWD" && CWDGIT=1
 # Work is bounded so that no command text can run the guard past its time limit (a call whose hook times out is not
 # stopped unless the entry says onFailure block). A command over 32768 bytes is not scanned; it takes the fail-closed
-# path, which refuses it when it could name .git, hooksPath or a protected target, and lets plain text through.
+# path, which refuses it when it could name .git, hooksPath or a protected target, or could carry a route of rule 4
+# (raw_gitprog), and lets plain text through.
 if [ "${#CMD}" -gt 32768 ]; then
   failsafe "the command is over 32768 bytes, which is more than the guard will read" "$CMD" dec
 fi
