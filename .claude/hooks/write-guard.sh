@@ -168,7 +168,17 @@
 #     - a git command that writes a path it is given (init, clone, checkout-index, archive, format-patch, bundle,
 #       worktree, submodule, apply, am), or git config that is not a read (a read flag before its first operand, as
 #       above), names a .git component in any argument.
-#     - find has any of the actions above, as a word, whatever the path or the other words. Wrapped spellings are
+#     - find has any of the actions above, as a word, whatever the path or the other words: the command word is find,
+#       directly or through a path that ends /find (/usr/bin/find, ./find). A find action word that is only an argument of
+#       another command (grep -n -- -ok file, grep 'find . -ok' notes.md, rg -- -exec x, echo -delete) is not a find
+#       command: it passes, and it no longer makes the guard read the command in full (changed in step 3 of mission
+#       2026-12-17-git-config-exec-routes-2: before, such text alone made a command with a heredoc, a comment or a
+#       substitution (grep -n -- -ok $(pwd)/f) refuse for its syntax). The guard still reads the command in full, and
+#       refuses a runner in it, when a find action word is in the text and a command word is find, a runner (see below), or
+#       an expansion or a glob (which may spell find: $f . -delete, f=find; $f . -delete), also after a wrapper. On the
+#       fail-closed path (awk missing or failing, jq missing, a command over 32768 bytes) this is NOT narrowed: the raw
+#       text test cannot read which word is the command word, so any find action word still refuses there (raw_risky;
+#       grep -n -- -ok file is refused when awk cannot run), which is the safe side. Wrapped spellings are
 #       seen: every word after env, command, xargs, nohup, nice, time, exec, builtin, setsid, stdbuf, ionice,
 #       timeout, sudo, doas and busybox is judged as a command word, so env find . -delete, command find . -exec x
 #       and xargs find -fprint f are refused, and command cd .git, builtin cd link and time cd .git/hooks are read as
@@ -180,8 +190,10 @@
 #     - git has --output, --output=..., or an abbreviation of it that git accepts (--out, --outp, --outpu), in any
 #       git command and any global option, so git -C d log --output=x, env git diff --output x, command git show
 #       --output=x and xargs git log --output=x are refused. git log, git diff and git show without --output pass.
-#     - a command that holds .git, hooksPath, a find action or --output, and also a runner (see below).
-#   What passes with no refusal, on purpose: find without those actions, git log and git diff without --output,
+#     - a command that holds .git, hooksPath, a find action that can reach find (the find bullet above) or --output,
+#       and also a runner (see below).
+#   What passes with no refusal, on purpose: find without those actions, grep and rg with a find action word as the
+#   pattern (grep -n -- -ok file, rg -- -exec x), echo -delete, git log and git diff without --output,
 #   cat .git/HEAD, ls .git/hooks, git config --get of any key other than hooksPath, grep -r x .git, sort .git/x,
 #   and a commit message or a gh pr body that mentions .git/hooks as quoted text, or a key or variable of rule 4 as
 #   quoted text (git commit -m 'mentions core.pager and EDITOR=vim'). Rule 4 reads: git config --get, --list and the
@@ -196,7 +208,8 @@
 #      reads text as the shell does before it forms words: a backslash-newline pair is deleted, $ before a quote
 #      is dropped, quotes and backslashes are removed, case is folded. A command triggers when it has: a .git path
 #      component (also one attached to a short option, -o.git/x); hookspath or core.hooks; core. followed by an
-#      expansion; a git config or -c key that starts with an expansion; a find action as a word; --output or an
+#      expansion; a git config or -c key that starts with an expansion; a find action as a word that can reach find (a command word that is find, a runner, or an
+#      expansion or a glob, also after a wrapper; see the find bullet above); --output or an
 #      abbreviation of it (--out, --outp, --outpu) as a word or before an = (other words that start --out, such as
 #      --outDir and --outfile, are not git options and do not trigger); a request for a git directory (--git-dir, --git-path, --git-common-dir, --absolute-git-dir, $GIT_DIR,
 #      $GIT_COMMON_DIR, as in cp x $(git rev-parse --git-path hooks)/y); ANSI-C quoting with a backslash; a brace
@@ -235,7 +248,8 @@
 # osascript, ssh, docker, make, npm, npx, yarn, pnpm, trap, at, tmux, screen, systemd-run, unshare, nsenter,
 # taskset, vim, vi, nvim, less, man, fish, rbash, csh, tcsh, expect, bwrap, nix-shell, su, runuser, chroot, flock,
 # watch, strace, script, parallel and coproc) is refused when the same command holds .git, hooksPath, a find
-# action or --output, since what it runs cannot be read. sed and awk are on the list because sed -i, sed w and
+# action that can reach find (a runner is such a command word, so grep -n -- -ok f | sed -n 1p is refused, and grep -n
+# -- -ok f alone is not) or --output, since what it runs cannot be read. sed and awk are on the list because sed -i, sed w and
 # awk's > write files; so sed -n 1p .git/HEAD is refused (cat, head or grep reads the same file). xargs is a
 # wrapper, not a runner, but a write-capable command reached through xargs in a command that names .git is refused,
 # because the paths it will write arrive on stdin and cannot be read.
@@ -250,7 +264,8 @@
 #   - the raw text holds a .git component (also one attached to a short option), hookspath or core.hooks in any
 #     letter case, the name of a git config file outside a repository (.gitconfig, git/config or /gitconfig, also
 #     with the JSON escape \/ for the slash, so a Write to ~/.gitconfig or ~/.config/git/config is refused), a find
-#     action as a word, a word starting --out, or a JSON unicode escape of a printable ASCII character (backslash u
+#     action as a word (any find action word, in any position: the narrowing of the find bullet above needs the scanner
+#     to say which word is the command word, so it is not done here), a word starting --out, or a JSON unicode escape of a printable ASCII character (backslash u
 #     00, then 2 to 7, then a hex digit); or
 #   - it is a Bash command (without jq: any input that names Bash) and could name .git by any spelling the scanner
 #     reads: it holds a quote, a backslash, $, a backtick, a glob character (* ? [), a brace, or a > (a redirect), or
@@ -292,7 +307,10 @@
 # an 8-hop symlink chain and a cd into that chain followed by 31 relative targets.
 #
 # Awk. The scanner uses only POSIX awk and runs with LC_ALL=C. The suite runs a block of cases (the refusals and
-# passes for each rule, and the timed worst-case inputs) under gawk 5.2.1, mawk and busybox awk, and under the
+# passes for each rule, among them the cdable_vars cases of step 2.11 (option clusters with digits, set -A and +A, chdir
+# read as cd), the KSH_ARRAYS cases for set -A and the find-narrowing cases, and the timed worst-case inputs; step 3 of
+# mission 2026-12-17-git-config-exec-routes-2 moved the step 2.11 cases into that block, where review 2.12 found them
+# missing) under gawk 5.2.1, mawk and busybox awk, and under the
 # one-true-awk (BWK awk, original-awk 2023-11-27, named by WG_ORIGINAL_AWK) when it is installed: the block says
 # "skip" for an awk that is not there, and original-awk was not installed when rule 4 was added (2026-12-17) or when its
 # review was answered, so that block has not run under it for rule 4. The suite runs the WHOLE suite when an awk is put
@@ -498,8 +516,20 @@
 #         array name (set -A options NAME on, set +A options ..., set -Aoptions ..., and a cluster such as -sA). The
 #         set loop stops at the first operand, the first word that does not start with - or +. The word after a bare -A
 #         or +A is such a word, so the loop used to stop at options and never see the assignment (review 2.10 C-2). It
-#         is now read as the array name: options there, or an expansion or a glob (set -A "$n" ...), is refused. The
-#         words after the array name are its values; they are not read as options, and reading stops there.
+#         is now read as the array name: options there, or an expansion or a glob (set -A "$n" ...), is refused. Reading
+#         does NOT stop at the array name (step 3 of mission 2026-12-17-git-config-exec-routes-2, answering review 2.12,
+#         on the operator's decision of 2026-12-17 13:43 UTC to fail closed): under zsh KSH_ARRAYS, set -A NAME does not
+#         end option parsing, so setopt ksh_arrays; set -A a -T; cd hk turns cdablevars on with the -T after the name.
+#         So every later word of the set command is read, whether or not ksh_arrays is visible in the command: a word
+#         that starts with - or + is read as an option cluster by the rules above (a T anywhere in it, digits included;
+#         -A again names a second array; -o takes the next word as an option name), and a plain word, -- or - among the
+#         values does not stop the reading (set -A a x y -T; cd hk is refused, and so is set +A a -T, set -Aa -T and
+#         set -A a -1T). This over-refuses on purpose: an array value that starts with - or + and holds a T is refused
+#         next to a cd (set -A a -T x, set -A a -Test), which is right under KSH_ARRAYS and a false refusal in zsh
+#         without it, where -T is only a value. What passes: set -A a x y and set -A a -x y next to a cd (no word after
+#         the name starts with - or + and holds a T). Not read: an expansion as a value (set -A a "$@"), which may hold
+#         -T under KSH_ARRAYS; it passes, as it did, because refusing it would refuse every set -A that fills an array
+#         from the arguments. A gap, named here and pinned by a test.
 #         options=( ... ) and options+=( ... ) next to a cd are refused before this rule is reached, and not by it:
 #         the guard reads a ( right after a word character as a glob group that may hold any text (glob_names_git), so
 #         the text after the = could match .git; that sets the trigger "it has a glob that could match .git", and in a
@@ -508,7 +538,8 @@
 #     cdable_vars next to a cd, bash set -T (functrace) next to a cd, set "$@" next to a cd, setopt -m with any
 #     pattern next to a cd, an assignment to a variable named options next to a cd (options[x]=1, options=x, set -A
 #     options x in bash or ksh), a set or setopt cluster that holds a T anywhere (set -ATargets x names an array
-#     Targets in zsh and is refused), and any text that mentions cdablevars (grep cdable_vars f; cd x). Not seen: the option turned on by code the guard does not read
+#     Targets in zsh and is refused), an array value that starts with - or + and holds a T (set -A a -Test x, see the
+#     set -A item above), and any text that mentions cdablevars (grep cdable_vars f; cd x). Not seen: the option turned on by code the guard does not read
 #     (source, a startup file, eval with quoted code spelling the name with an expansion inside it, emulate), which is
 #     the runner and program-from-disk limitation above, and a cd that code of that kind runs.
 #   - Globs and expansions in write targets are judged only in a command that names .git. cp x */pre-commit in a
@@ -1284,8 +1315,40 @@ function glob_names_git(txt,   s, n, i, ch, d, w, nt) {
   return 0
 }
 
+# findreach(tl): the lower-case command text tl (quotes and backslashes already removed, see lowq) holds a find action as a
+# word. True when that action can reach find, so the command must be read in full: in some simple command, the command
+# word is find (find, or a path ending /find), is a runner (the RUN list: sh, awk, sed, eval and the rest), or is an
+# expansion or a glob (it may spell find), and the same for every word after a wrapper (the WRAP list: env, command,
+# xargs, sudo and the rest), since the guard reads each of those as a command word. VAR=value prefixes and reserved words
+# before the command word are skipped. A find action that is only an argument of some other command (grep -n -- -ok f,
+# rg -- -exec, echo -delete) cannot reach find, and does not trigger. The text is cut at ; | & ( ) < > a backtick and a
+# newline, so a command inside a substitution or a group is read as a simple command of its own.
+# Params: tl, the text. Returns 1 or 0. Side effects: none.
+function findreach(tl,   s, ns, seg, i, nw, w, k, u, first, wrap) {
+  s = tl
+  gsub(/[;|&()<>`\n]/, "\n", s)
+  ns = split(s, seg, "\n")
+  for (i = 1; i <= ns; i++) {
+    nw = split(seg[i], w, /[ \t]+/)
+    first = 1; wrap = 0
+    for (k = 1; k <= nw; k++) {
+      u = w[k]
+      if (u == "") continue
+      if (first && !wrap && (u ~ /^[a-z_][a-z0-9_]*[+]?=/ || (u in KEYW) || (u in SKIPW) || u == "{" || u == "}")) continue
+      if (base(u) == "find" || (u in RUN)) return 1
+      if (u ~ /[$*?\[{]/) return 1
+      first = 0
+      if (u in WRAP) wrap = 1
+      else if (!wrap) break
+    }
+  }
+  return 0
+}
+
 # find_trigger(txt): the reason the command text txt must be read in full, or "" when it holds nothing the guard looks
-# for. A find action or --output counts only as a word (find -name x-exec does not trigger).
+# for. A find action or --output counts only as a word (find -name x-exec does not trigger). A find action counts only
+# where it can reach find (findreach); the raw checks of the fail-closed path do not read that far and still refuse any
+# find action as a word (see raw_risky).
 function find_trigger(txt,   s, tl) {
   s = joinc(txt)
   tl = lowq(txt)
@@ -1294,7 +1357,7 @@ function find_trigger(txt,   s, tl) {
   if (tl ~ /hookspath|core\.hooks/) return "it names core.hooksPath"
   if (tl ~ /core\.[^ \t]*[$`*?\[{]/) return "it builds a core.* config key from an expansion"
   if (tl ~ /(^|[ \t;|&(])(config|-c)[ \t]+(-[^ \t]+[ \t]+)*[$`]/) return "a git config key comes from an expansion"
-  if (tl ~ /(^|[ \t;|&(])-(exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)($|[ \t;|&)])/) return "it has a find action"
+  if (tl ~ /(^|[ \t;|&(])-(exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)($|[ \t;|&)])/ && findreach(tl)) return "it has a find action"
   # --output and its abbreviations down to --out, as a word or before an =. Other words that start --out (--outDir,
   # --outfile) are not git options and do not trigger, so npx tsc --outDir dist is not refused as a runner.
   if (tl ~ /(^|[ \t;|&(])--out(p|pu|put)?($|[= \t;|&)])/) return "it has --output"
@@ -1860,7 +1923,7 @@ function rawredirs(   s, m) {
 
 # scan(c): reads the command text c: words, single and double quotes, and nothing else (see the header), then judges
 # every simple command. State is global: wrote, cdgit, runner_seen, dyn_cmd, the target and cd lists, unread.
-function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, nw, j, cc, cend, name, name0, kw, rd, sub_cfg, sub_c, gsub_w, e, last, lastraw, nn, v, i3, u2, dbl, aop, nsub, subparts, nop, oarg, dy, aarg, an, c0) {
+function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, nw, j, cc, cend, name, name0, kw, rd, sub_cfg, sub_c, gsub_w, e, last, lastraw, nn, v, i3, u2, dbl, aop, nsub, subparts, nop, oarg, dy, aarg, an, c0, inarr) {
   gsub(/[\001-\006]/, "?", c)
   n = length(c)
   sk = ""; st = 0; qt = ""
@@ -2098,7 +2161,7 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
       # anywhere after the leading - or + counts, fail closed (an o or A before it, which takes the rest of the word as a
       # name, is not read apart; set -ATx is refused too).
       if (name == "shopt" || name == "setopt" || name == "unsetopt" || name == "set") {
-        oarg = 0; aarg = ""
+        oarg = 0; aarg = ""; inarr = 0
         for (k = cc + 1; k <= nw; k++) {
           u = unq(w[k])
           dy = (dynword(w[k]) || globword(w[k]))
@@ -2113,20 +2176,28 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
           # zsh set -A NAME (or +A NAME) assigns the words after NAME to the array NAME. NAME is the rest of the cluster
           # after the A (set -Aoptions) or, when nothing follows the A, the next word (set -A options). With NAME options
           # the words turn options on by name (set -A options cdablevars on), so options or an expansion there counts,
-          # fail closed. The words after NAME are the values of the array, not options, and reading stops there.
+          # fail closed. Reading does not stop at NAME: under zsh KSH_ARRAYS, set -A NAME does not end option parsing, so
+          # set -A a -T turns cdablevars on, whether or not ksh_arrays is visible in the command (review 2.12; the operator
+          # decided to fail closed). inarr is 1 once NAME has been read: every later word that starts with - or + is read as
+          # an option cluster as before, a plain word, -- or - among the values is skipped and the reading goes on, and an
+          # expansion among the values is not read (set -A a "$@" passes: a named gap).
           if (aarg != "") {
+            if (u ~ /^[-+].*T/) cdvopt("set " aarg " " u)
             if (dy || u ~ /^options($|\[)/) cdvopt("an assignment to the zsh options array (set " aarg " " u ")")
-            break
+            aarg = ""; inarr = 1
+            continue
           }
+          if (inarr && dy) continue
           if (dy) { cdvopt("set " u); continue }
-          if (u == "--" || u == "-" || u !~ /^[-+]/) break
+          if (u == "--" || u == "-" || u !~ /^[-+]/) { if (inarr) continue; break }
           if (u ~ /^[-+].*T/) cdvopt("set " u)
           if (u ~ /^[-+][^Ao]*A/) {
             an = u
             sub(/^[-+][^Ao]*A/, "", an)
             if (an == "") { aarg = u; continue }
             if (an ~ /^options($|\[)/) cdvopt("an assignment to the zsh options array (set " u ")")
-            break
+            inarr = 1
+            continue
           }
           if (u ~ /^[-+].*o$/) oarg = 1
         }
@@ -2357,10 +2428,7 @@ BEGIN {
   # itself bounded if it is run on its own.
   if (length(CMDTXT) > 32768) found("the command is over 32768 bytes, which is more than the guard will read; put the text in a file")
   nglob = 0; nsr = 0; wtot = 0
-  trig = find_trigger(CMDTXT)
   CWDGIT = (ENVIRON["CWDGIT"] == "1")
-  # A call made from inside a .git directory is read in full, as if it had named .git.
-  if (trig == "" && CWDGIT) trig = "its working directory is inside a .git directory"
   tl0 = lowq(CMDTXT)
   hp = (tl0 ~ /hookspath|core\.hooks/)
 
@@ -2415,6 +2483,12 @@ BEGIN {
   unread = 0; runner_seen = 0; cdgit = 0; dyn_cmd = 0
   hnamed = 0; tseen = 0; cdseen = 0; nsetter = 0; nname = 0; tres = 0; cdenv = 0; cdrel = 0
   swhy = ""; nwhy = ""; rwhy = ""; cvwhy = ""; crwhy = ""; cdvwhy = ""
+
+  # The trigger is worked out here and not at the top of BEGIN: a find action counts only where it can reach find
+  # (findreach), which reads the RUN, WRAP, KEYW and SKIPW lists set above.
+  trig = find_trigger(CMDTXT)
+  # A call made from inside a .git directory is read in full, as if it had named .git.
+  if (trig == "" && CWDGIT) trig = "its working directory is inside a .git directory"
 
   scan(CMDTXT)
   for (qi = 1; qi <= nex; qi++) scan(EXQ[qi])

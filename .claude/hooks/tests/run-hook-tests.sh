@@ -5216,6 +5216,118 @@ expect ALLOW "C-3 chdir sub && export X=1 && make passes" "$WGUARD" "$(wg_bash '
 expect ALLOW "C-3 chdir ~/x && export X=1 passes"        "$WGUARD" "$(wg_bash 'chdir ~/x && export X=1' "$TLC3")"
 expect ALLOW "C-3 echo chdir passes"                     "$WGUARD" "$(wg_bash 'echo chdir' "$TLC3")"
 
+echo "== write-guard.sh: set -A keeps reading option words after the array name, for zsh KSH_ARRAYS (mission 2026-12-17-git-config-exec-routes-2, step 3, review 2.12)"
+# Under KSH_ARRAYS, set -A NAME does not end option parsing, so setopt ksh_arrays; set -A a -T; cd hk turns cdablevars on
+# with the -T after the name. The guard reads on after the name whether or not ksh_arrays is visible (the operator decided
+# to fail closed, 2026-12-17 13:43 UTC). Three mutants, one per place the reading used to stop: after a bare -A or +A
+# name, after an attached name (-Aa), and at a plain word among the values. None of the commands holds options or
+# cdablevars, so only this rule can refuse them.
+wg_mutant ksharrname -e 's/^            aarg = ""; inarr = 1$/            break/'
+WGKN="$WGM"
+wg_mutant ksharratt -e 's/^            inarr = 1$/            break/'
+WGKA="$WGM"
+wg_mutant ksharrval -e 's/{ if (inarr) continue; break }/{ break }/'
+WGKV="$WGM"
+for cdv in 'setopt ksh_arrays; set -A a -T; cd hk' 'set -A a -T; cd hk' 'set +A a -T; cd hk' 'set -A a -1T; cd hk' \
+           'set -A a -sT; cd hk' 'set -A a +T; cd hk' 'set -A a -T; chdir hk' 'set -e -A a -T; cd hk'; do
+  wg_flip "KSH_ARRAYS option word right after a bare -A name: $cdv" "$WGKN" "$TLC3" "$cdv"
+done
+for cdv in 'set -Aa -T; cd hk' 'set +Aa -T; cd hk' 'set -sAa -T; cd hk' 'set -Aa x -T; cd hk' 'set -Aa -2T; cd hk'; do
+  wg_flip "KSH_ARRAYS option word after an attached -Aa name: $cdv" "$WGKA" "$TLC3" "$cdv"
+done
+for cdv in 'set -A a x -T; cd hk' 'set -A a x y z -T; cd hk' 'set +A a x y -0T; cd hk' 'set -Aa x y -T; cd hk' \
+           'set -A a x -- y -T; cd hk' 'set -A a x - y -T; cd hk'; do
+  wg_flip "KSH_ARRAYS option word after values: $cdv" "$WGKV" "$TLC3" "$cdv"
+done
+# A second -A after the name names a second array, read like the first (set -A a x -A options ...), and a later -o
+# takes the next word as an option name: both are refused by the existing rules once the reading goes on.
+expect DENY  "KSH_ARRAYS a second -A names the options array" "$WGUARD" "$(wg_bash 'set -A a x -A options y on; cd hk' "$TLC3")"
+expect DENY  "KSH_ARRAYS a later -o takes an expansion as the option name" "$WGUARD" "$(wg_bash 'set -A a x -o "$o"; cd hk' "$TLC3")"
+expect_reason "KSH_ARRAYS refusal names the option word" "$WGUARD" "$(wg_bash 'setopt ksh_arrays; set -A a x -T; cd hk' "$TLC3")" "set -T (it may turn on cdable_vars)"
+# What passes: no word after the name starts with - or + and holds a T; an expansion among the values is not read (the gap
+# named in the header, pinned so a change shows); no cd.
+expect ALLOW "KSH_ARRAYS set -A a x y next to a cd passes"                 "$WGUARD" "$(wg_bash 'set -A a x y; cd hk' "$TLC3")"
+expect ALLOW "KSH_ARRAYS set -A a -x y (an option letter, no T) passes"    "$WGUARD" "$(wg_bash 'set -A a -x y; cd hk' "$TLC3")"
+expect ALLOW "KSH_ARRAYS set -Aa x y next to a cd passes"                  "$WGUARD" "$(wg_bash 'set -Aa x y; cd hk' "$TLC3")"
+expect ALLOW "KSH_ARRAYS set -A a x -- y next to a cd passes"              "$WGUARD" "$(wg_bash 'set -A a x -- y; cd hk' "$TLC3")"
+expect ALLOW "KSH_ARRAYS set -A a x \"\$v\" y (an expansion value is not read: a named gap)" "$WGUARD" "$(wg_bash 'set -A a x "$v" y; cd hk' "$TLC3")"
+expect ALLOW "KSH_ARRAYS set -A a -T with no cd passes"                    "$WGUARD" "$(wg_bash 'setopt ksh_arrays; set -A a -T' "$TLC3")"
+expect ALLOW "KSH_ARRAYS set -- -T (no -A: the loop still stops at --) next to a cd passes" "$WGUARD" "$(wg_bash 'set -- -T; cd hk' "$TLC3")"
+# Over-refusal, named in the header: in zsh without KSH_ARRAYS, -T after the name is only a value, and is refused all the same.
+expect_reason "over-refusal pinned: set -A a -T x next to a cd (-T is a value without KSH_ARRAYS)" "$WGUARD" "$(wg_bash 'set -A a -T x; cd hk' "$TLC3")" "set -T (it may turn on cdable_vars)"
+expect_reason "over-refusal pinned: set -A a -Test x next to a cd" "$WGUARD" "$(wg_bash 'set -A a -Test x; cd hk' "$TLC3")" "set -Test (it may turn on cdable_vars)"
+
+echo "== write-guard.sh: a find action word is read only where it can reach find (mission 2026-12-17-git-config-exec-routes-2, step 3)"
+# Before, any find action word in the text made the command trigger a full read, so grep -n -- -ok $(pwd)/f was refused for
+# its substitution. Now the action counts only when a command word is find (directly, through a path, or after a wrapper),
+# a runner, or an expansion or a glob. Three mutants: the whole narrowing deleted (the old reading), the runner arm, and
+# the expansion arm.
+wg_mutant findreachall -e 's/ && findreach(tl)) return "it has a find action"/) return "it has a find action"/'
+WGFR="$WGM"
+wg_mutant findreachrun -e 's/if (base(u) == "find" || (u in RUN)) return 1/if (base(u) == "find") return 1/'
+WGFRR="$WGM"
+wg_mutant findreachdyn -e 's/^      if (u ~ \/\[\$\*?\\\[{\]\/) return 1$/      if (0) return 1/'
+WGFRD="$WGM"
+# False refusals that are gone: the find action word is only an argument of a command that cannot reach find, in a command
+# the guard would refuse for its syntax if it read it in full.
+for fc in 'grep -n -- -ok $(pwd)/file' 'grep -n -- -ok "$(pwd)/file"' 'grep -n -- -ok file # note' 'grep -n -- -ok `pwd`/file' \
+          "grep 'find . -ok' notes.md \$(date)" 'rg -- -exec $(pwd)/x' 'echo -delete $(date)' 'echo -delete # note' \
+          'cat <<EOF | grep -- -fprint0'; do
+  expect DENY  "findreach mutant (the old reading) refuses: $fc" "$WGFR" "$(wg_bash "$fc" "$WGP")"
+  expect ALLOW "a find action word in the arguments of a command that cannot reach find passes: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+done
+wg_list ALLOW "$WGP" <<'WGA60'
+grep -n -- -ok file
+grep -n -- -ok file1 file2
+grep 'find . -ok' notes.md
+grep -rn -- -delete .
+grep -rn -- -exec src
+rg -- -exec
+rg -n -- -fprint0 src
+echo -delete
+echo find -delete
+git log --grep=-ok
+git commit -m 'document find -delete and -exec'
+cat notes.md | grep -- -ok
+ls | grep -- -okdir
+FOO=1 grep -- -ok f
+if grep -q -- -ok f; then echo yes; fi
+WGA60
+# What is still refused: find itself, directly, through a path, after each wrapper, and in a command with a runner.
+wg_list DENY "$WGP" <<'WGD60'
+find . -ok ls {} +
+/usr/bin/find . -delete
+./find . -exec ls +
+env find . -delete
+command find . -okdir ls +
+xargs find -fprint f
+sudo find . -fprintf f %p
+echo x | xargs find . -delete
+grep -n -- -ok f | sed -n 1p
+sh -c 'find . -delete'
+bash -c "find . -exec ls +"
+echo find . -delete | sh
+eval 'find . -delete'
+awk 'BEGIN { system("find . -delete") }'
+grep -- -ok f; make clean
+$f . -delete
+f=find; $f . -delete
+"$f" . -delete
+env $f . -delete
+$(echo find) src -delete
+fin? . -delete
+WGD60
+# The runner arm: a runner next to a find action word is refused; without the arm, only a command word that is find counts,
+# so the runner is not refused. The expansion arm: an expansion or a glob as the command word may spell find.
+for fc in 'sh -c "find . -delete"' 'echo find -delete | sh' 'grep -- -ok f | sed -n 1p' 'grep -- -ok f; make clean' \
+          'bash -c "find . -exec ls +"'; do
+  wg_flip "findreach runner arm: $fc" "$WGFRR" "$WGP" "$fc"
+done
+for fc in '$f . -delete' 'f=find; $f . -delete' '"$f" . -delete' 'fin? . -delete'; do
+  wg_flip "findreach expansion arm: $fc" "$WGFRD" "$WGP" "$fc"
+done
+expect_reason "a runner next to a find action word names the runner rule" "$WGUARD" "$(wg_bash 'grep -n -- -ok f | sed -n 1p' "$WGP")" "because it has a find action"
+
 echo "== write-guard.sh: header claims checked by probe (step 2.9, review 2.8 W-1 and C-3)"
 # Accepted by the operator (2026-12-15, CDPATH; 2026-12-16, C-3). Pinned as ALLOW so the header and the code agree; a
 # change that closes either route makes these fail, and the header is updated with it.
@@ -5880,6 +5992,10 @@ expect DENY  "failing awk: cp into .git/hooks"          "$WGUARD" "$(wg_bash 'cp
 expect DENY  "failing awk: find -delete"                "$WGUARD" "$(wg_bash 'find . -delete' "$WGP")"
 expect ALLOW "failing awk: ls src passes with a note"   "$WGUARD" "$(wg_bash 'ls src' "$WGP")"
 expect ALLOW "failing awk: git status passes with a note" "$WGUARD" "$(wg_bash 'git status' "$WGP")"
+# The fail-closed path is not narrowed (raw_risky, mission 2026-12-17-git-config-exec-routes-2, step 3): with awk failing, any
+# find action word still refuses, whichever word is the command word. Pinned so the header and the code agree.
+expect DENY  "failing awk: grep -n -- -ok file is still refused (the raw text test is not narrowed)" "$WGUARD" "$(wg_bash 'grep -n -- -ok file' "$WGP")"
+expect DENY  "failing awk: echo -delete is still refused (not narrowed)" "$WGUARD" "$(wg_bash 'echo -delete' "$WGP")"
 # Review 2.1 C-2: when awk fails, rule 4 is read by the word test (raw_gitprog), as for a command over 32768 bytes.
 expect DENY  "failing awk: git -c core.pager=less log (rule 4)"        "$WGUARD" "$(wg_bash 'git -c core.pager=less log' "$WGP")"
 expect DENY  "failing awk: git -ccore.fsmonitor=x status (rule 4)"     "$WGUARD" "$(wg_bash 'git -ccore.fsmonitor=x status' "$WGP")"
@@ -6132,6 +6248,38 @@ wg_awk_run() {
   expect DENY  "[$wal] git config --show-origin core.pager (single-key read)" "$WGUARD" "$(wg_bash 'git config --show-origin core.pager' "$WGP")"
   expect DENY  "[$wal] git config --type bool core.pager (single-key read)"   "$WGUARD" "$(wg_bash 'git config --type bool core.pager' "$WGP")"
   expect DENY  "[$wal] git config \"\$scope\" --get core.pager"                 "$WGUARD" "$(wg_bash 'git config "$scope" --get core.pager' "$WGP")"
+  # The cases of step 2.11 (review 2.10: option clusters with digits, set -A and +A, chdir read as cd), which review 2.12 found
+  # in the default awk only, and the KSH_ARRAYS and find-narrowing cases of mission 2026-12-17-git-config-exec-routes-2 step 3.
+  # They run in TLC3 (its h and sub/h are symlinks into .git/hooks), as in the default-awk block. The mutation controls stay
+  # in the default-awk block; here the refusals and the passes are checked under each awk.
+  for cdv in 'setopt -0T; cd hk' 'set -1T; cd hk' 'unsetopt +2T; cd hk' "setopt -0m 'cd*'; cd hk" 'setopt -%T; cd hk' 'setopt -0T; chdir hk' \
+             'set -A options "$k" on; cd hk' 'set +A options "$k" on; cd hk' 'set -Aoptions autocd on; cd hk' 'set -sAoptions autocd on; cd hk' \
+             "set -A 'options' \"\$k\" on; cd hk" 'set -A opt\ions "$k" on; cd hk' 'set -e -A options "$k" on; cd hk' 'set -A options autocd on; chdir hk' \
+             'set -A "$n" "$k" on; cd hk' 'set -ATargets x; cd hk' \
+             'chdir .git/hooks && cp x pre-commit' 'command chdir .git/hooks && cp x pre-commit' 'builtin chdir .git/hooks && cp x pre-commit' \
+             'eval chdir ~bob && cp x y' 'v=PWD; read "$v" < f; chdir sub' 'source ./env.sh; chdir ~/x' 'source ./env.sh; chdir -' \
+             'HOME=/p/.git/hooks; chdir; cp x pre-commit' 'chdir ~bob && cp x y' 'setopt cdablevars; chdir hk' \
+             'setopt ksh_arrays; set -A a -T; cd hk' 'set -A a -T; cd hk' 'set +A a -T; cd hk' 'set -A a -1T; cd hk' 'set -A a -sT; cd hk' \
+             'set -Aa -T; cd hk' 'set -sAa -T; cd hk' 'set -Aa x -T; cd hk' 'set -A a x y z -T; cd hk' 'set +A a x y -0T; cd hk' \
+             'set -A a x -- y -T; cd hk' 'set -A a x -A options y on; cd hk' 'set -A a x -o "$o"; cd hk'; do
+    expect DENY  "[$wal] cdable_vars: $cdv" "$WGUARD" "$(wg_bash "$cdv" "$TLC3")"
+  done
+  for cdv in 'setopt -0T' 'set -A options "$k" on' 'set -A arr a b; cd hk' 'set -A arr "$@"; cd hk' 'set -euo pipefail; cd x' \
+             'chdir /tmp && ls' 'chdir sub && export X=1 && make' 'chdir ~/x && export X=1' 'echo chdir' \
+             'set -A a x y; cd hk' 'set -A a -x y; cd hk' 'set -Aa x y; cd hk' 'set -A a x -- y; cd hk' 'set -A a x "$v" y; cd hk' \
+             'setopt ksh_arrays; set -A a -T' 'set -- -T; cd hk' 'setopt autocd; cd x' 'set -e; cd x'; do
+    expect ALLOW "[$wal] cdable_vars passes: $cdv" "$WGUARD" "$(wg_bash "$cdv" "$TLC3")"
+  done
+  # A find action word counts only where it can reach find.
+  for fc in 'grep -n -- -ok file' 'grep -n -- -ok $(pwd)/file' 'grep -n -- -ok file # note' "grep 'find . -ok' notes.md" 'rg -- -exec x' \
+            'echo -delete' 'echo -delete $(date)' 'cat <<EOF | grep -- -fprint0'; do
+    expect ALLOW "[$wal] find action word in the arguments of a command that cannot reach find: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  done
+  for fc in 'find . -ok ls {} +' '/usr/bin/find . -delete' 'env find . -delete' 'command find . -okdir ls +' 'xargs find -fprint f' 'sudo find . -fprintf f %p' \
+            'grep -n -- -ok f | sed -n 1p' "sh -c 'find . -delete'" 'echo find . -delete | sh' 'eval "find . -delete"' '$f . -delete' 'f=find; $f . -delete' \
+            'env $f . -delete' 'fin? . -delete'; do
+    expect DENY  "[$wal] find action that can reach find: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  done
   wg_timed_cases "$wal"
   RUN_PATH=""
 }
