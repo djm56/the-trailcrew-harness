@@ -68,8 +68,10 @@
 #       or a git command that writes a named path. A relative target in a .git directory names no .git, so the
 #       directory is judged instead. A cd behind a wrapper is read as a cd: command cd, builtin cd and time cd move
 #       the shell, and a cd after any other wrapper word in the list below is read the same way (it runs an external
-#       cd that moves nothing, so this over-refuses), as is a cd among the plain words of eval (eval cd link). A cd
-#       inside a runner's quoted code (sh -c '...', eval '...') is not read; see Known limitations. The Bash tool keeps its working directory between calls, so a cd .git/hooks in
+#       cd that moves nothing, so this over-refuses), as is a cd among the plain words of eval (eval cd link). zsh
+#       chdir is the same builtin as cd and is read as a cd everywhere in this file that a cd is read (chdir
+#       .git/hooks, command chdir link, the tilde, HOME/PWD and cdable_vars rules); "cd" in the text below covers
+#       chdir. A cd inside a runner's quoted code (sh -c '...', eval '...') is not read; see Known limitations. The Bash tool keeps its working directory between calls, so a cd .git/hooks in
 #       one call makes the next call's cp x pre-commit the thing refused.
 #     - a write-capable command's target resolves, through an existing symlink, into a .git directory (the
 #       physical check above, run on every target and redirect target the scanner collects, whether or not the
@@ -268,7 +270,7 @@
 #     needs test -ef, which dash, bash, busybox sh, ksh and zsh have; a shell without it makes the check pass.
 #   - cd. A relative target after a cd is judged against each cd directory, read against .cwd and against the cd
 #     before it, and a cd behind a wrapper (command cd, builtin cd, time cd) or spelled with a backslash (\cd,
-#     \builtin cd) is read as a cd. Not followed: a cd
+#     \builtin cd) is read as a cd, and so is zsh chdir in each of those spellings. Not followed: a cd
 #     whose target is an expansion or a glob (refused in a command that names .git), cd - and popd, a CDPATH entry,
 #     a bare cd (to $HOME), and a cd inside a runner's inline code (above). A cd to ~user, ~- or a directory-stack
 #     form is not followed either, and a command that writes after one is refused (see the tilde rule below). A
@@ -338,12 +340,20 @@
 #          quoted "HOME=x"), the bare name as a whole word (for HOME in, read HOME, printf -v HOME, unset HOME, getopts x
 #          HOME, mapfile HOME), or -vHOME.
 #       2. With R or E: refused when the command holds a setter of any kind (a, b or c). With L: refused when it holds a
-#          name setter (a), zmodload included. The other code setters and arithmetic do not count for L. The reason for
-#          the code setters holds for source, ., trap, eval with quoted code and a command word that is an expansion or
-#          a glob: each runs code the guard does not read, and that code can cd into .git by itself, which the guard does
-#          not see whatever the cd that follows (see Runner code given inline, A program run from disk, and Text
-#          scanning). It does not hold for zmodload, whose risk is the builtins it adds, run as plain words after it;
-#          that is why zmodload is a name setter. Arithmetic in the command text assigns integers only (review W-1,
+#          name setter (a), zmodload included. The other code setters and arithmetic do not count for L. The reason the
+#          other code setters do not count for L is that each runs code the guard does not read, and that code can cd
+#          into .git by itself, which the guard does not see whatever the cd that follows (see Runner code given inline,
+#          A program run from disk, and Text scanning): source and . run a file; trap sets code that runs later; eval
+#          with quoted code runs that code; a command word that is an expansion or a glob may be any builtin; bash
+#          enable -f loads a builtin from a shared library, whose loading runs its code; bash compgen -C runs a command
+#          and compgen -F runs a shell function. enable without -f and compgen without -C or -F run no code and are
+#          counted all the same (an over-refusal for R and E). enable -f also adds a builtin, as zmodload does, and that
+#          builtin may set a variable named by an operand (the bash 5.3 documentation gives compgen -V NAME, which sets
+#          one too; 5.2 was the bash installed when this was written, and has no -V); neither is counted
+#          for L, because L is a zsh route (bash builds a relative cd from the working directory, not from PWD, see L
+#          above) and zsh has neither enable -f nor compgen (a compgen defined by zsh bashcompinit is a shell function,
+#          read like any other command word). The reason does not hold for zmodload, whose risk is the builtins it adds
+#          to zsh, run as plain words after it; that is why zmodload is a name setter. Arithmetic in the command text assigns integers only (review W-1,
 #          recorded). Code and arithmetic setters still count for R and E, where spelling the path out costs little.
 #       3. With a ~ anywhere in the text: refused when the command holds syntax the guard does not read in full (a
 #          command substitution, a group, a here-document) and its text holds HOME or PWD anywhere (as a substring:
@@ -388,21 +398,33 @@
 #         does not follow. cdable_vars is refused, under its own rule (next item).
 #   - cdable_vars. With bash shopt -s cdable_vars or zsh setopt cdablevars on, a cd to a word that is not a directory
 #     goes to the directory held in the variable of that name (hk=/p/.git/hooks; shopt -s cdable_vars; cd hk; cp x
-#     pre-commit), which the guard does not read. A command that holds a cd or pushd (read as a command, or the word cd
-#     or pushd anywhere in its text) is refused, fail closed, when:
+#     pre-commit), which the guard does not read. A command that holds a cd, chdir or pushd (read as a command, or the
+#     word cd, chdir or pushd anywhere in its text) is refused, fail closed, when:
 #       - its text names the option as zsh reads option names: any case, underscores ignored, with or without a no
 #         prefix, quotes and backslashes removed (cdable_vars, CDABLEVARS, CD_ABLE_VARS, NO_CDABLE_VARS, "cdable"_vars),
 #         through shopt -s, setopt, unsetopt, set -o or anything else, including to turn it off; or
 #       - an expansion or a glob stands where the option name would be: a word after shopt, setopt or unsetopt, the
 #         word after set -o or +o, or any set word before its first operand or -- (set $f); or
-#       - it uses the zsh single letter for the option (-T or +T to set, setopt or unsetopt), uses zsh setopt or
-#         unsetopt -m (option names read as patterns, setopt -m 'cd*'), or assigns to the zsh options array
-#         (options[NAME]=on, options=x). options=( ... ) and options+=( ... ) next to a cd are refused before this rule
-#         is reached, by the rule on a ( the guard does not read; that refusal names the ( and not cdable_vars.
+#       - it uses the zsh single letter for the option: a word to set, setopt or unsetopt that starts with - or + and
+#         holds a T anywhere after it (-T, +T, and clusters such as -0T, -1T or +2T: the zsh single-letter options
+#         include the digits -0 to -9, and zsh warns about a letter it does not know and reads the cluster on); or
+#       - it uses zsh setopt or unsetopt -m, read the same way (-m, -0m: option names read as patterns, setopt -m
+#         'cd*'); or
+#       - it assigns to the zsh options array: options[NAME]=on, options=x, or zsh set -A or +A with options as the
+#         array name (set -A options NAME on, set +A options ..., set -Aoptions ..., and a cluster such as -sA). The
+#         set loop stops at the first operand, the first word that does not start with - or +. The word after a bare -A
+#         or +A is such a word, so the loop used to stop at options and never see the assignment (review 2.10 C-2). It
+#         is now read as the array name: options there, or an expansion or a glob (set -A "$n" ...), is refused. The
+#         words after the array name are its values; they are not read as options, and reading stops there.
+#         options=( ... ) and options+=( ... ) next to a cd are refused before this rule is reached, and not by it:
+#         the guard reads a ( right after a word character as a glob group that may hold any text (glob_names_git), so
+#         the text after the = could match .git; that sets the trigger "it has a glob that could match .git", and in a
+#         command read in full the ( is syntax the guard does not read. That refusal names the ( and not cdable_vars.
 #     The refusal names what it found. It over-refuses, fail closed, and each of these is pinned by a test: shopt -u
 #     cdable_vars next to a cd, bash set -T (functrace) next to a cd, set "$@" next to a cd, setopt -m with any
-#     pattern next to a cd, an assignment to a variable named options next to a cd (options[x]=1, options=x), and
-#     any text that mentions cdablevars (grep cdable_vars f; cd x). Not seen: the option turned on by code the guard does not read
+#     pattern next to a cd, an assignment to a variable named options next to a cd (options[x]=1, options=x, set -A
+#     options x in bash or ksh), a set or setopt cluster that holds a T anywhere (set -ATargets x names an array
+#     Targets in zsh and is refused), and any text that mentions cdablevars (grep cdable_vars f; cd x). Not seen: the option turned on by code the guard does not read
 #     (source, a startup file, eval with quoted code spelling the name with an expansion inside it, emulate), which is
 #     the runner and program-from-disk limitation above, and a cd that code of that kind runs.
 #   - Globs and expansions in write targets are judged only in a command that names .git. cp x */pre-commit in a
@@ -1423,7 +1445,7 @@ function rawredirs(   s, m) {
 
 # scan(c): reads the command text c: words, single and double quotes, and nothing else (see the header), then judges
 # every simple command. State is global: wrote, cdgit, runner_seen, dyn_cmd, the target and cd lists, unread.
-function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, nw, j, cc, cend, name, name0, kw, rd, sub_cfg, sub_c, gsub_w, e, last, lastraw, nn, v, i3, u2, dbl, aop, nsub, subparts, nop, oarg, dy) {
+function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, nw, j, cc, cend, name, name0, kw, rd, sub_cfg, sub_c, gsub_w, e, last, lastraw, nn, v, i3, u2, dbl, aop, nsub, subparts, nop, oarg, dy, aarg, an) {
   gsub(/[\001-\006]/, "?", c)
   n = length(c)
   sk = ""; st = 0; qt = ""
@@ -1550,8 +1572,11 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
       if (tildeword(w[i3])) tseen = 1
       if (w[i3] != "" && homename(unq(w[i3]))) hnamed = 1
       # The zsh options array: options[NAME]=on, or options=( ... ), turns an option on by its name (cdable_vars rule).
-      # Any assignment to options counts (options=x too), fail closed. options=( ... ) is refused first by the rule on a
-      # ( the guard does not read.
+      # Any assignment to options counts (options=x too), fail closed. options=( ... ) and options+=( ... ) are refused
+      # before this rule is reached: glob_names_git reads a ( right after a word character as a glob group that may hold
+      # any text, so the text after the = could match .git; that sets the trigger (it has a glob that could match .git),
+      # and in a command read in full the ( is syntax the guard does not read, which refuse() refuses. zsh set -A options
+      # is read in the set loop in scan.
       if (unq(w[i3]) ~ /^options(\[|\+?=)/) cdvopt("an assignment to the zsh options array (" unq(w[i3]) ")")
       if (w[i3] == "[[") { dbl = 1; continue }
       if (unq(w[i3]) ~ /^-(eq|ne|lt|le|gt|ge)$/ || index(w[i3], "[") > 0) aop = 1
@@ -1610,8 +1635,9 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
       # directory of the shell exactly as cd does. After the other wrappers (env, exec, nohup, sudo and the like) an
       # external cd runs and changes nothing; it is read the same way, which over-refuses and never under-refuses.
       # eval with plain words (eval cd link) runs them in this shell, so a cd among them is read too; a quoted eval
-      # string is one word and is not read (a known limitation).
-      if ((cc == j || cend > j) && (name == "cd" || name == "pushd")) {
+      # string is one word and is not read (a known limitation). zsh chdir is the same builtin as cd, so it is read as a
+      # cd here, and through cdseen, cdgit, cdrel, cdenv, tres and the CD list in every rule that reads a cd.
+      if ((cc == j || cend > j) && (name == "cd" || name == "chdir" || name == "pushd")) {
         cdseen = 1
         nop = 0
         for (k = cc + 1; k <= nw; k++) {
@@ -1647,25 +1673,44 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
       # cdable_vars (see the cdable_vars rule at the end of BEGIN). The option name spelled out is found in the text there;
       # here the forms are read whose option the text does not show: a word after shopt, setopt or unsetopt that is an
       # expansion or a glob, the zsh single-letter form of cdablevars (-T or +T to setopt, unsetopt or set), zsh setopt or
-      # unsetopt -m (names read as patterns), and for set an
+      # unsetopt -m (names read as patterns), zsh set -A or +A naming the options array, and for set an
       # expansion or a glob in the option words (the word after -o or +o, or any word before the first operand or --).
+      # A zsh option cluster may hold any character before the letter: the single-letter options include the digits -0
+      # to -9 (setopt -0T, set -1T), and a letter zsh does not know is warned about and the cluster read on. So T or m
+      # anywhere after the leading - or + counts, fail closed (an o or A before it, which takes the rest of the word as a
+      # name, is not read apart; set -ATx is refused too).
       if (name == "shopt" || name == "setopt" || name == "unsetopt" || name == "set") {
-        oarg = 0
+        oarg = 0; aarg = ""
         for (k = cc + 1; k <= nw; k++) {
           u = unq(w[k])
           dy = (dynword(w[k]) || globword(w[k]))
           if (name != "set") {
             if (dy) cdvopt(name " " u)
-            else if (name != "shopt" && u ~ /^[-+][A-Za-z]*T/) cdvopt(name " " u)
+            else if (name != "shopt" && u ~ /^[-+].*T/) cdvopt(name " " u)
             # zsh setopt -m and unsetopt -m read each name as a pattern (setopt -m QUOTED-cd*), so the name is not in the text.
-            else if (name != "shopt" && u ~ /^[-+][A-Za-z]*m/) cdvopt(name " " u " (option names read as patterns)")
+            else if (name != "shopt" && u ~ /^[-+].*m/) cdvopt(name " " u " (option names read as patterns)")
             continue
           }
           if (oarg) { oarg = 0; if (dy) cdvopt("set -o " u); continue }
+          # zsh set -A NAME (or +A NAME) assigns the words after NAME to the array NAME. NAME is the rest of the cluster
+          # after the A (set -Aoptions) or, when nothing follows the A, the next word (set -A options). With NAME options
+          # the words turn options on by name (set -A options cdablevars on), so options or an expansion there counts,
+          # fail closed. The words after NAME are the values of the array, not options, and reading stops there.
+          if (aarg != "") {
+            if (dy || u ~ /^options($|\[)/) cdvopt("an assignment to the zsh options array (set " aarg " " u ")")
+            break
+          }
           if (dy) { cdvopt("set " u); continue }
           if (u == "--" || u == "-" || u !~ /^[-+]/) break
-          if (u ~ /^[-+][A-Za-z]*T/) cdvopt("set " u)
-          if (u ~ /^[-+][A-Za-z]*o$/) oarg = 1
+          if (u ~ /^[-+].*T/) cdvopt("set " u)
+          if (u ~ /^[-+][^Ao]*A/) {
+            an = u
+            sub(/^[-+][^Ao]*A/, "", an)
+            if (an == "") { aarg = u; continue }
+            if (an ~ /^options($|\[)/) cdvopt("an assignment to the zsh options array (set " u ")")
+            break
+          }
+          if (u ~ /^[-+].*o$/) oarg = 1
         }
       }
 
@@ -1982,15 +2027,16 @@ BEGIN {
 
   # cdable_vars. With bash shopt -s cdable_vars or zsh setopt cdablevars on, a cd to a word that is not a directory goes
   # to the directory held in the variable of that name (hk=/p/.git/hooks; shopt -s cdable_vars; cd hk), which the guard
-  # does not read. A command that holds a cd or pushd (read as a command, or the word cd or pushd anywhere in its text) is
+  # does not read. A command that holds a cd, chdir or pushd (read as a command, or the word cd, chdir or pushd anywhere in
+  # its text; zsh chdir is cd) is
   # refused when its text names the option, as zsh reads names: any case, underscores ignored, with or without a no
   # prefix (cdable_vars, CDABLEVARS, CD_ABLE_VARS, nocdablevars), whatever turns it on or off; or when scan found a
   # route whose option name it cannot read (cdvopt). Fails closed: naming the option to turn it off is refused too.
   tcv = tl0
   gsub(/_/, "", tcv)
   if (index(tcv, "cdablevars") > 0) cdvwhy = "the shell option cdable_vars (cdablevars in zsh) in its text"
-  if (cdvwhy != "" && (cdseen || tl0 ~ /(^|[^a-z0-9_])(cd|pushd)([^a-z0-9_]|$)/))
-    found("the command holds " cdvwhy ", and also a cd or pushd: with bash cdable_vars or zsh cdablevars on, a cd to a word that is not a directory goes to the directory held in the variable of that name, which the guard does not read. Leave the option alone in a command that changes directory, and give the cd its directory spelled out in full")
+  if (cdvwhy != "" && (cdseen || tl0 ~ /(^|[^a-z0-9_])(cd|chdir|pushd)([^a-z0-9_]|$)/))
+    found("the command holds " cdvwhy ", and also a cd, chdir or pushd: with bash cdable_vars or zsh cdablevars on, a cd to a word that is not a directory goes to the directory held in the variable of that name, which the guard does not read. Leave the option alone in a command that changes directory, and give the cd its directory spelled out in full")
 
   inside = (CWDGIT || cdgit)
   if (inside && wrote)

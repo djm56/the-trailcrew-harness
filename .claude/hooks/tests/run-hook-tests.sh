@@ -4671,7 +4671,7 @@ wg_mutant cdvtext -e 's/if (index(tcv, "cdablevars") > 0) cdvwhy/if (0) cdvwhy/'
 WGCT="$WGM"
 wg_mutant cdvopt -e 's/if (cdvwhy == "") cdvwhy = what/if (0) cdvwhy = what/'
 WGCO="$WGM"
-wg_mutant cdvm -e 's#u ~ /^\[-+]\[A-Za-z]\*m/) cdvopt#0) cdvopt#'
+wg_mutant cdvm -e 's#u ~ /^\[-+]\.\*m/) cdvopt#0) cdvopt#'
 WGCM="$WGM"
 wg_mutant cdvcdtext -e 's/if (cdvwhy != "" \&\& (cdseen || tl0/if (cdvwhy != "" \&\& (cdseen || 0 \&\& tl0/'
 WGCX="$WGM"
@@ -4695,7 +4695,7 @@ done
 wg_flip "zsh setopt -m reads names as patterns" "$WGCM" "$TLC3" "setopt -m 'cd*'; cd hk"
 wg_flip "a cd found only in the text (eval with quoted code)" "$WGCX" "$TLC3" 'shopt -s cdable_vars; eval "cd hk"'
 # Each refusal names its trigger.
-expect_reason "cdable_vars refusal names the option in the text" "$WGUARD" "$(wg_bash 'shopt -s cdable_vars; cd hk' "$TLC3")" "the shell option cdable_vars (cdablevars in zsh) in its text, and also a cd or pushd"
+expect_reason "cdable_vars refusal names the option in the text" "$WGUARD" "$(wg_bash 'shopt -s cdable_vars; cd hk' "$TLC3")" "the shell option cdable_vars (cdablevars in zsh) in its text, and also a cd, chdir or pushd"
 expect_reason "cdable_vars refusal names shopt \$o"   "$WGUARD" "$(wg_bash 'shopt -s "$o"; cd hk' "$TLC3")" "shopt \$o (it may turn on cdable_vars)"
 expect_reason "cdable_vars refusal names setopt -T"   "$WGUARD" "$(wg_bash 'setopt -T; cd hk' "$TLC3")" "setopt -T (it may turn on cdable_vars)"
 expect_reason "cdable_vars refusal names setopt -m"   "$WGUARD" "$(wg_bash "setopt -m 'cd*'; cd hk" "$TLC3")" "setopt -m (option names read as patterns)"
@@ -4718,6 +4718,65 @@ expect ALLOW "shopt -s nullglob next to a cd passes"    "$WGUARD" "$(wg_bash 'sh
 expect ALLOW "set -e next to a cd passes"               "$WGUARD" "$(wg_bash 'set -e; cd x' "$TLC3")"
 expect ALLOW "set -o pipefail next to a cd passes"      "$WGUARD" "$(wg_bash 'set -o pipefail; cd x' "$TLC3")"
 expect ALLOW "options=x with no cd passes"              "$WGUARD" "$(wg_bash 'options=x; ls' "$TLC3")"
+
+echo "== write-guard.sh: zsh option clusters with digits, set -A options, and chdir read as cd (step 2.11, review 2.10)"
+# C-1. The zsh single-letter options include -0 to -9, so a cluster may hold a digit (or any letter zsh warns about and
+# reads on) before T or m. The mutant puts back the letters-only tests: [A-Za-z]* before the T or m.
+wg_mutant cdvclus -e 's#u ~ /^\[-+]\.\*\([Tm]\)/#u ~ /^[-+][A-Za-z]*\1/#g'
+WGCL="$WGM"
+for cdv in 'setopt -0T; cd hk' 'set -1T; cd hk' 'unsetopt +2T; cd hk' "setopt -0m 'cd*'; cd hk" 'setopt -%T; cd hk' \
+           'setopt -0T; chdir hk'; do
+  wg_flip "C-1 option cluster with a character before the letter: $cdv" "$WGCL" "$TLC3" "$cdv"
+done
+expect_reason "C-1 refusal names setopt -0T" "$WGUARD" "$(wg_bash 'setopt -0T; cd hk' "$TLC3")" "setopt -0T (it may turn on cdable_vars)"
+expect_reason "C-1 refusal names setopt -0m" "$WGUARD" "$(wg_bash "setopt -0m 'cd*'; cd hk" "$TLC3")" "setopt -0m (option names read as patterns)"
+expect ALLOW "C-1 setopt -0T with no cd passes" "$WGUARD" "$(wg_bash 'setopt -0T' "$TLC3")"
+# C-2. zsh set -A NAME or +A NAME assigns to the array NAME; with options there it turns options on by name. The
+# mutant deletes the -A reading, so the set loop stops at the operand options again.
+wg_mutant cdvseta -e 's#if (u ~ /^\[-+]\[^Ao]\*A/) {#if (0) {#'
+WGSA="$WGM"
+# The attached clusters (-Aoptions, -sAoptions) and the chdir case carry a literal option name, not "$k" or
+# cdablevars: with the rule deleted, an expansion after an attached cluster is still refused as set $k, and the
+# name cdablevars is still refused by the text rule, so neither would show what the mutant removes.
+for cdv in 'set -A options "$k" on; cd hk' 'set +A options "$k" on; cd hk' 'set -Aoptions autocd on; cd hk' \
+           'set -sAoptions autocd on; cd hk' "set -A 'options' \"\$k\" on; cd hk" 'set -A opt\ions "$k" on; cd hk' \
+           'set -e -A options "$k" on; cd hk' 'set -A options autocd on; chdir hk'; do
+  wg_flip "C-2 set -A naming the options array: $cdv" "$WGSA" "$TLC3" "$cdv"
+done
+# An expansion as the array name is refused by the same rule; with the rule deleted it is still refused as an
+# expansion in the option words of set, so it is pinned by its reason, not flipped. The same holds for an attached
+# cluster followed by an expansion.
+expect_reason "C-2 set -A with an expansion as the name" "$WGUARD" "$(wg_bash 'set -A "$n" "$k" on; cd hk' "$TLC3")" "an assignment to the zsh options array (set -A \$n)"
+expect_reason "C-2 set -Aoptions \"\$k\" is refused as the options array" "$WGUARD" "$(wg_bash 'set -Aoptions "$k" on; cd hk' "$TLC3")" "an assignment to the zsh options array (set -Aoptions)"
+expect_reason "C-2 set -sAoptions \"\$k\" is refused as the options array" "$WGUARD" "$(wg_bash 'set -sAoptions "$k" on; cd hk' "$TLC3")" "an assignment to the zsh options array (set -sAoptions)"
+expect_reason "C-2 refusal names set -A options" "$WGUARD" "$(wg_bash 'set -A options "$k" on; cd hk' "$TLC3")" "an assignment to the zsh options array (set -A options)"
+expect ALLOW "C-2 set -A on another array next to a cd passes" "$WGUARD" "$(wg_bash 'set -A arr a b; cd hk' "$TLC3")"
+expect ALLOW "C-2 set -A arr \"\$@\" next to a cd passes (values are not options)" "$WGUARD" "$(wg_bash 'set -A arr "$@"; cd hk' "$TLC3")"
+expect ALLOW "C-2 set -A options with no cd passes" "$WGUARD" "$(wg_bash 'set -A options "$k" on' "$TLC3")"
+expect ALLOW "C-2 set -euo pipefail next to a cd still passes" "$WGUARD" "$(wg_bash 'set -euo pipefail; cd x' "$TLC3")"
+# Over-refusal, named in the header: a cluster with T after A names an array in zsh, and is refused all the same.
+expect_reason "over-refusal pinned: set -ATargets x next to a cd" "$WGUARD" "$(wg_bash 'set -ATargets x; cd hk' "$TLC3")" "set -ATargets (it may turn on cdable_vars)"
+# C-3. zsh chdir is the same builtin as cd. Two mutants: chdir no longer read as a command word, and chdir no longer
+# found in the text by the cdable_vars rule.
+wg_mutant chdirname -e 's/name == "cd" || name == "chdir" || name == "pushd"/name == "cd" || name == "pushd"/'
+WGCH="$WGM"
+wg_mutant chdirtext -e 's/(cd|chdir|pushd)(/(cd|pushd)(/'
+WGCHT="$WGM"
+for cdv in 'chdir .git/hooks && cp x pre-commit' 'command chdir .git/hooks && cp x pre-commit' \
+           'builtin chdir .git/hooks && cp x pre-commit' 'eval chdir ~bob && cp x y' \
+           'v=PWD; read "$v" < f; chdir sub' 'source ./env.sh; chdir ~/x' 'source ./env.sh; chdir -' \
+           'HOME=/p/.git/hooks; chdir; cp x pre-commit' 'chdir ~bob && cp x y'; do
+  wg_flip "C-3 chdir read as cd: $cdv" "$WGCH" "$TLC3" "$cdv"
+done
+# eval chdir into a .git path is still refused with chdir unread, by the runner rule, since the command names a .git
+# path; it is pinned by the cd-into-.git reason instead of flipped.
+expect_reason "C-3 eval chdir .git/hooks is refused as a cd into .git" "$WGUARD" "$(wg_bash 'eval chdir .git/hooks && cp x pre-commit' "$TLC3")" "or it changes into, a .git directory"
+wg_flip "C-3 chdir found in the text by the cdable_vars rule" "$WGCHT" "$TLC3" 'setopt cdablevars; eval "chdir hk"'
+expect DENY  "C-3 setopt cdablevars; chdir hk is refused" "$WGUARD" "$(wg_bash 'setopt cdablevars; chdir hk' "$TLC3")"
+expect ALLOW "C-3 chdir /tmp && ls passes"               "$WGUARD" "$(wg_bash 'chdir /tmp && ls' "$TLC3")"
+expect ALLOW "C-3 chdir sub && export X=1 && make passes" "$WGUARD" "$(wg_bash 'chdir sub && export X=1 && make' "$TLC3")"
+expect ALLOW "C-3 chdir ~/x && export X=1 passes"        "$WGUARD" "$(wg_bash 'chdir ~/x && export X=1' "$TLC3")"
+expect ALLOW "C-3 echo chdir passes"                     "$WGUARD" "$(wg_bash 'echo chdir' "$TLC3")"
 
 echo "== write-guard.sh: header claims checked by probe (step 2.9, review 2.8 W-1 and C-3)"
 # Accepted by the operator (2026-12-15, CDPATH; 2026-12-16, C-3). Pinned as ALLOW so the header and the code agree; a
