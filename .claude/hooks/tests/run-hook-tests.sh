@@ -3704,6 +3704,267 @@ expect_reason "the hooksPath refusal names core.hooksPath"              "$WGUARD
 expect_reason "the symlink refusal names the symlink"                   "$WGUARD" "$(wg_bash 'echo x > link/pre-commit' "$WGP")" "symlink"
 expect_reason "the syntax refusal says what passes (a file)"           "$WGUARD" "$(wg_bash 'cat <<EOF > .git/hooks/y' "$WGP")" "git commit -F <file>"
 expect_reason "the cwd refusal names the .git working directory"        "$WGUARD" "$(wg_bash 'echo x > pre-commit' "$WGP/.git/hooks")" ".git directory"
+# Rule 4 refusal text: the key or variable, the route, and what passes.
+expect_prefix "a program-running key refusal starts with write-guard: " "$WGUARD" "$(wg_bash 'git -c core.pager=less log' "$WGP")" "write-guard: "
+expect_prefix "a program-running variable refusal starts with write-guard: " "$WGUARD" "$(wg_bash 'EDITOR=vim git commit' "$WGP")" "write-guard: "
+expect_reason "the git -c refusal names the key"                        "$WGUARD" "$(wg_bash 'git -c core.pager=less log' "$WGP")" "sets core.pager"
+expect_reason "the git -c refusal names the route"                      "$WGUARD" "$(wg_bash 'git -c core.pager=less log' "$WGP")" "git -c sets"
+expect_reason "the git -c refusal says what passes"                     "$WGUARD" "$(wg_bash 'git -c core.pager=less log' "$WGP")" "What passes: git config --get"
+expect_reason "the --config-env refusal names the route"                "$WGUARD" "$(wg_bash 'git --config-env=core.pager=V log' "$WGP")" "git --config-env sets core.pager"
+expect_reason "the clone --config refusal names the route"              "$WGUARD" "$(wg_bash 'git clone --config core.sshCommand=x u' "$WGP")" "git clone --config sets core.sshCommand"
+expect_reason "the git config refusal names the key"                    "$WGUARD" "$(wg_bash 'git config --global diff.external x' "$WGP")" "git config names diff.external"
+expect_reason "the git config --edit refusal names the route"           "$WGUARD" "$(wg_bash 'git config --edit' "$WGP")" "git config --edit, -e and edit open an editor"
+expect_reason "the rename-section refusal names the route"              "$WGUARD" "$(wg_bash 'git config --rename-section a b' "$WGP")" "git config rename-section moves the keys"
+expect_reason "the expansion-key refusal names the problem"             "$WGUARD" "$(wg_bash 'git -c "core.$k=x" log' "$WGP")" "built from an expansion"
+expect_reason "the template refusal names the option"                   "$WGUARD" "$(wg_bash 'git init --template=/tmp/t' "$WGP")" "--template=/tmp/t copies hooks and config from a template directory"
+expect_reason "the template refusal says what passes"                   "$WGUARD" "$(wg_bash 'git clone --template /tmp/t u' "$WGP")" "What passes: git init and git clone without --template"
+expect_reason "the variable refusal names the variable"                 "$WGUARD" "$(wg_bash 'EDITOR=vim git commit' "$WGP")" "assigning EDITOR"
+expect_reason "the variable refusal names the route (prefix)"           "$WGUARD" "$(wg_bash 'EDITOR=vim git commit' "$WGP")" "a VAR=value prefix or assignment"
+expect_reason "the variable refusal names the route (env)"              "$WGUARD" "$(wg_bash 'env GIT_SSH_COMMAND=x git fetch' "$WGP")" "assigning GIT_SSH_COMMAND (an operand of env)"
+expect_reason "the variable refusal names the route (export)"           "$WGUARD" "$(wg_bash 'export GIT_EXTERNAL_DIFF=x' "$WGP")" "assigning GIT_EXTERNAL_DIFF (an operand of export)"
+expect_reason "the variable refusal says what passes"                   "$WGUARD" "$(wg_bash 'EDITOR=vim git commit' "$WGP")" "What passes: GIT_PAGER and PAGER set to nothing or to cat, unset NAME, env -u NAME"
+
+# Rule 4 (2026-12-17): program-running git configuration, refused by key name and variable name.
+echo "== write-guard.sh: Bash, git config keys that make git run a program, by git -c, --config-env and git clone --config (rule 4)"
+wg_list DENY "$WGP" <<'WGD40'
+git -c core.pager=less log
+git -c core.pager=cat log
+git -c CORE.PAGER=less log
+git -c Core.Pager=less log
+git -ccore.pager=less log
+git -qc core.pager=less log
+git -c core.pager log
+git -c " core.pager =less" log
+git --config-env=core.pager=V log
+git --config-env core.pager=V log
+git -c core.fsmonitor=/tmp/x status
+git -c core.sshCommand=x fetch
+git -c core.editor=x commit
+git -c core.askPass=x push
+git -c core.gitProxy=x fetch
+git -c core.alternateRefsCommand=x fetch
+git -c diff.external=x diff
+git -c diff.foo.textconv=x diff
+git -c diff.foo.command=x diff
+git -c filter.f.clean=x add .
+git -c filter.f.smudge=x checkout .
+git -c filter.f.process=x checkout .
+git -c merge.m.driver=x checkout main
+git -c include.path=/tmp/x log
+git -c includeIf.gitdir:/a/.path=/tmp/x log
+git -c init.templateDir=/tmp/t status
+git -c credential.helper=x push
+git -c credential.https://h.helper=x push
+git -c gpg.program=x commit
+git -c gpg.x.program=x commit
+git -c uploadpack.packObjectsHook=x fetch
+git -c interactive.diffFilter=x add -p
+git -c sequence.editor=x status
+git -c pager.log=x log
+git -c imap.tunnel=x status
+git -c web.browser=x status
+git -c help.browser=x status
+git -c instaweb.httpd=x status
+git -c difftool.d.cmd=x status
+git -c mergetool.m.path=x status
+git -c guitool.g.cmd=x status
+git -c trailer.t.command=x status
+git -c browser.b.cmd=x status
+git -c man.m.path=x status
+git -c submodule.s.update=!x status
+git -c remote.o.uploadpack=x fetch
+git -c remote.o.vcs=x fetch
+git -c tar.t.command=x archive HEAD
+git -c sendemail.smtpServer=x status
+git -c sendemail.me.toCmd=x status
+git -c "core.$k=x" log
+git -c "$k=x" log
+git clone -c core.pager=x https://example.invalid/r.git
+git clone --config core.pager=x https://example.invalid/r.git
+git clone --config=core.pager=x https://example.invalid/r.git
+git clone --conf core.pager=x https://example.invalid/r.git
+env git -c core.pager=x log
+xargs git -c core.pager=x log
+WGD40
+echo "== write-guard.sh: Bash, git config in every set form and scope names a program-running key (rule 4)"
+wg_list DENY "$WGP" <<'WGD41'
+git config core.pager less
+git config --global core.pager less
+git config --system core.editor vim
+git config --local core.fsmonitor x
+git config --worktree core.sshCommand x
+git config --file /tmp/c core.pager x
+git config -f /tmp/c core.pager x
+git config --add core.pager x
+git config --replace-all core.pager x
+git config set core.pager x
+git config core.pager
+git config CORE.PAGER x
+git config --global --add include.path /tmp/x
+git config diff.foo.textconv x
+git config --global filter.f.clean x
+git config pager.log x
+git config includeIf.gitdir:/a/.path /tmp/x
+git config init.templateDir /tmp/t
+git config credential.helper x
+git config uploadpack.packObjectsHook x
+git config --file /tmp/c get core.pager
+git config user.name pager.x
+git config --edit
+git config -e
+git config --global --edit
+git config --system -e
+git config edit
+git config user.name edit
+git config --rename-section user core
+git config --rename-section user pager
+git config rename-section a b
+git -C d config core.pager x
+env git config core.pager x
+git config core.$k x
+git config "$k" x
+git config user.name "$k" x
+WGD41
+wg_list ALLOW "$WGP" <<'WGA40'
+git config --get core.pager
+git config --get-all core.pager
+git config --get-regexp pager
+git config --get-urlmatch credential.helper https://h
+git config --list
+git config -l
+git config get core.pager
+git config list
+git config --global --get core.editor
+git config --global --list
+git config --system --get core.fsmonitor
+git config --file /tmp/c --get core.pager
+git config --unset core.pager
+git config --unset-all core.pager
+git config --remove-section pager
+git config unset core.pager
+git config remove-section pager
+git config --global --unset include.path
+git config user.name x
+git config user.name "$N"
+git config safe.directory /tmp/x
+git config core.abbrev 8
+git -c user.name=x log
+git -c core.abbrev=8 log
+git -c color.ui=always log
+git -c core.pagerx=1 log
+git -c xcore.pager=1 log
+git --no-pager log
+git --no-pager -c core.abbrev=8 diff
+git -C d log
+git init
+git init newdir
+git clone https://example.invalid/r.git
+git clone https://example.invalid/r.git newdir
+git commit -m 'mentions core.pager and EDITOR=vim'
+git commit -m "git -c core.pager=less log"
+git commit -m 'git config core.editor vim'
+git commit -m 'git init --template=/tmp/t'
+gh pr create --title t --body 'GIT_EXTERNAL_DIFF=x and git -c core.fsmonitor=x'
+echo core.pager
+echo git -c core.pager=x
+grep -r core.pager docs
+WGA40
+echo "== write-guard.sh: Bash, variables that make git run a program or read a config file (rule 4)"
+wg_list DENY "$WGP" <<'WGD42'
+EDITOR=vim git commit
+GIT_EXTERNAL_DIFF=x git diff
+GIT_SSH_COMMAND=x git fetch
+GIT_SSH=x git fetch
+GIT_PAGER=less git log
+PAGER=less git log
+GIT_PAGER+=x git log
+PAGER+=cat git log
+GIT_EDITOR=x git commit
+VISUAL=x git commit
+GIT_SEQUENCE_EDITOR=x git status
+GIT_CONFIG_GLOBAL=/tmp/c git log
+GIT_CONFIG_SYSTEM=/tmp/c git log
+GIT_CONFIG=/tmp/c git log
+GIT_CONFIG_PARAMETERS=x git log
+GIT_CONFIG_COUNT=1 git log
+GIT_CONFIG_KEY_0=core.pager git log
+GIT_CONFIG_VALUE_0=x git log
+GIT_TEMPLATE_DIR=/tmp/t git init
+GIT_ASKPASS=x git push
+SSH_ASKPASS=x git push
+GIT_PROXY_COMMAND=x git fetch
+GIT_EXEC_PATH=/tmp/x git log
+EDITOR=vim
+EDITOR="vim" git commit
+EDITOR='vim' git commit
+a=1 EDITOR=vim git commit
+GIT_PAGER=cat EDITOR=vim git commit
+env EDITOR=vim git commit
+env -i EDITOR=vim git commit
+env -u X EDITOR=vim git commit
+env -S 'EDITOR=vim git commit'
+env GIT_PAGER=less git log
+env -C d EDITOR=vim git commit
+export EDITOR=vim
+export A=1 EDITOR=vim
+export GIT_PAGER=less
+export -n EDITOR=vim
+declare -x EDITOR=vim
+declare -rx GIT_SSH_COMMAND=x
+typeset -x EDITOR=vim
+readonly EDITOR=vim
+local EDITOR=vim
+command export EDITOR=vim
+WGD42
+wg_list ALLOW "$WGP" <<'WGA41'
+GIT_PAGER=cat git log
+GIT_PAGER= git log
+GIT_PAGER='' git log
+GIT_PAGER="" git log
+PAGER=cat git log
+PAGER= git log
+PAGER="cat" git log
+PAGER='cat' git log
+env GIT_PAGER=cat git log
+env PAGER= git log
+export PAGER=cat
+export GIT_PAGER=
+export GIT_PAGER=cat PAGER=cat
+declare -x PAGER=cat
+unset EDITOR
+unset EDITOR GIT_PAGER
+unset -v GIT_SSH_COMMAND
+env -u EDITOR git log
+env -u GIT_EXTERNAL_DIFF git diff
+env -u EDITOR -u VISUAL git log
+EDITORX=1 git log
+MYEDITOR=vim git commit
+XPAGER=less git log
+LESS=-R git log
+GIT_AUTHOR_NAME=x git commit
+export LESS=-R
+git commit -m 'EDITOR=vim and GIT_PAGER=less'
+git commit -m "export EDITOR=vim"
+echo EDITOR=vim
+echo GIT_EXTERNAL_DIFF=x
+grep -r EDITOR= docs
+WGA41
+echo "== write-guard.sh: Bash, git init and git clone with --template (rule 4)"
+wg_list DENY "$WGP" <<'WGD43'
+git init --template=/tmp/t
+git init --template /tmp/t
+git init --tem=/tmp/t
+git init --templ /tmp/t
+git init --t=/tmp/t
+git init newdir --template=/tmp/t
+git clone --template=/tmp/t https://example.invalid/r.git
+git clone --template /tmp/t https://example.invalid/r.git
+git clone https://example.invalid/r.git --template=/tmp/t
+git clone --tem=/tmp/t https://example.invalid/r.git
+git -C d init --template=/tmp/t
+git --no-pager clone --template=/tmp/t https://example.invalid/r.git
+env git init --template=/tmp/t
+WGD43
 
 # Fix round 2 (review of the second commit): abbreviations, env -S escapes, glob groups, programs and config files an
 # allowed command can be handed, git config files outside a repository, git paths, ${#x}, and worst-case time.
@@ -4998,10 +5259,129 @@ wg_flip "git -c alias.l=... with --output"    "$WGM" "$WGP" "git -c alias.l='log
 wg_flip "git -calias.x=..."                   "$WGM" "$WGP" 'git -calias.x=status x'
 wg_flip "git config alias.x"                  "$WGM" "$WGP" "git config alias.x '!sh x'"
 wg_flip "git --config-env=alias.l=V"          "$WGM" "$WGP" 'git --config-env=alias.l=V l'
-wg_mutant gitconfigvar -e 's#if (tl0 ~ /git_config/ && (hp || tl0 ~ /alias\\./))#if (0)#'
+# The second -e also deletes the variable-name rule (rule 4, envbad), which refuses the same GIT_CONFIG_ assignments by name.
+wg_mutant gitconfigvar -e 's#if (tl0 ~ /git_config/ && (hp || tl0 ~ /alias\\./))#if (0)#' -e 's#^function envbad(nm) { return ((nm in BADENV) || nm ~ /^GIT_CONFIG_(KEY|VALUE)_/) }#function envbad(nm) { return 0 }#'
 wg_flip "GIT_CONFIG_PARAMETERS naming hookspath" "$WGM" "$WGP" "GIT_CONFIG_PARAMETERS=\"'core.hookspath'='x'\" git status"
 wg_flip "GIT_CONFIG_KEY_0=core.hooksPath"     "$WGM" "$WGP" 'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=x git status'
 wg_flip "GIT_CONFIG_PARAMETERS naming an alias" "$WGM" "$WGP" "env GIT_CONFIG_PARAMETERS=\"'alias.l'='log'\" git l"
+# Rule 4 (program-running git configuration): one mutant per route and per key family, each deleting that one refusal in a
+# copy of the guard, and the same call then passes. The sed addresses name a text that is unique to the line.
+wg_mutant p4cfgall -e 's/^function cfgprog(k) {/& return 0/'
+wg_flip "rule 4: every key family deleted, git -c core.pager"       "$WGM" "$WGP" 'git -c core.pager=less log'
+wg_mutant p4core -e '/core\[\.\](fsmonitor/ s/return 1/return 0/'
+wg_flip "rule 4 key core.pager"                "$WGM" "$WGP" 'git -c core.pager=less log'
+wg_flip "rule 4 key core.fsmonitor"            "$WGM" "$WGP" 'git -c core.fsmonitor=x status'
+wg_flip "rule 4 key core.sshCommand"           "$WGM" "$WGP" 'git -c core.sshCommand=x fetch'
+wg_flip "rule 4 key core.editor"               "$WGM" "$WGP" 'git config core.editor vim'
+wg_flip "rule 4 key core.askPass"              "$WGM" "$WGP" 'git -c core.askPass=x push'
+wg_flip "rule 4 key core.gitProxy"             "$WGM" "$WGP" 'git -c core.gitProxy=x fetch'
+wg_flip "rule 4 key core.alternateRefsCommand" "$WGM" "$WGP" 'git -c core.alternateRefsCommand=x fetch'
+wg_mutant p4diffext -e '/diff\[\.\]external/ s/return 1/return 0/'
+wg_flip "rule 4 key diff.external"             "$WGM" "$WGP" 'git -c diff.external=x diff'
+wg_flip "rule 4 key sequence.editor"           "$WGM" "$WGP" 'git -c sequence.editor=x status'
+wg_flip "rule 4 key interactive.diffFilter"    "$WGM" "$WGP" 'git -c interactive.diffFilter=x add -p'
+wg_flip "rule 4 key init.templateDir"          "$WGM" "$WGP" 'git -c init.templateDir=/tmp/t status'
+wg_flip "rule 4 key include.path"              "$WGM" "$WGP" 'git -c include.path=/tmp/x log'
+wg_mutant p4credgpg -e '/uploadpack\[\.\]packobjectshook/ s/return 1/return 0/'
+wg_flip "rule 4 key credential.helper"         "$WGM" "$WGP" 'git -c credential.helper=x push'
+wg_flip "rule 4 key gpg.program"               "$WGM" "$WGP" 'git -c gpg.program=x commit'
+wg_flip "rule 4 key uploadpack.packObjectsHook" "$WGM" "$WGP" 'git -c uploadpack.packObjectsHook=x fetch'
+wg_mutant p4imap -e '/imap\[\.\]tunnel/ s/return 1/return 0/'
+wg_flip "rule 4 key imap.tunnel"               "$WGM" "$WGP" 'git -c imap.tunnel=x status'
+wg_flip "rule 4 key web.browser"               "$WGM" "$WGP" 'git -c web.browser=x status'
+wg_flip "rule 4 key help.browser"              "$WGM" "$WGP" 'git -c help.browser=x status'
+wg_flip "rule 4 key instaweb.httpd"            "$WGM" "$WGP" 'git -c instaweb.httpd=x status'
+wg_mutant p4pager -e '/pager\[/ s/return 1/return 0/'
+wg_flip "rule 4 key pager.NAME"                "$WGM" "$WGP" 'git -c pager.log=x log'
+wg_mutant p4includeif -e '/includeif\[/ s/return 1/return 0/'
+wg_flip "rule 4 key includeIf.COND.path"       "$WGM" "$WGP" 'git -c includeIf.gitdir:/a/.path=/tmp/x log'
+wg_mutant p4textconv -e '/textconv|command/ s/return 1/return 0/'
+wg_flip "rule 4 key diff.NAME.textconv"        "$WGM" "$WGP" 'git -c diff.foo.textconv=x diff'
+wg_flip "rule 4 key diff.NAME.command"         "$WGM" "$WGP" 'git -c diff.foo.command=x diff'
+wg_mutant p4filter -e '/clean|smudge|process/ s/return 1/return 0/'
+wg_flip "rule 4 key filter.NAME.clean"         "$WGM" "$WGP" 'git -c filter.f.clean=x add .'
+wg_flip "rule 4 key filter.NAME.smudge"        "$WGM" "$WGP" 'git -c filter.f.smudge=x checkout .'
+wg_flip "rule 4 key filter.NAME.process"       "$WGM" "$WGP" 'git -c filter.f.process=x checkout .'
+wg_mutant p4merge -e '/merge\[/ s/return 1/return 0/'
+wg_flip "rule 4 key merge.NAME.driver"         "$WGM" "$WGP" 'git -c merge.m.driver=x checkout main'
+wg_mutant p4credname -e '\#helper\$/) return#s/return 1/return 0/'
+wg_flip "rule 4 key credential.NAME.helper"    "$WGM" "$WGP" 'git -c credential.https://h.helper=x push'
+wg_mutant p4gpgname -e '\#defaultkeycommand)\$/) return#s/return 1/return 0/'
+wg_flip "rule 4 key gpg.NAME.program"          "$WGM" "$WGP" 'git -c gpg.x.program=x commit'
+wg_mutant p4tool -e '/(difftool|mergetool)/ s/return 1/return 0/'
+wg_flip "rule 4 key difftool.NAME.cmd"         "$WGM" "$WGP" 'git -c difftool.d.cmd=x status'
+wg_flip "rule 4 key mergetool.NAME.path"       "$WGM" "$WGP" 'git -c mergetool.m.path=x status'
+wg_mutant p4guitool -e '/(guitool|trailer)/ s/return 1/return 0/'
+wg_flip "rule 4 key guitool.NAME.cmd"          "$WGM" "$WGP" 'git -c guitool.g.cmd=x status'
+wg_flip "rule 4 key trailer.NAME.command"      "$WGM" "$WGP" 'git -c trailer.t.command=x status'
+wg_mutant p4browser -e '/(browser|man)\[/ s/return 1/return 0/'
+wg_flip "rule 4 key browser.NAME.cmd"          "$WGM" "$WGP" 'git -c browser.b.cmd=x status'
+wg_flip "rule 4 key man.NAME.path"             "$WGM" "$WGP" 'git -c man.m.path=x status'
+wg_mutant p4submodule -e '/submodule\[/ s/return 1/return 0/'
+wg_flip "rule 4 key submodule.NAME.update"     "$WGM" "$WGP" 'git -c submodule.s.update=!x status'
+wg_mutant p4remote -e '/remote\[/ s/return 1/return 0/'
+wg_flip "rule 4 key remote.NAME.uploadpack"    "$WGM" "$WGP" 'git -c remote.o.uploadpack=x fetch'
+wg_flip "rule 4 key remote.NAME.vcs"           "$WGM" "$WGP" 'git -c remote.o.vcs=x fetch'
+wg_mutant p4tar -e '/tar\[/ s/return 1/return 0/'
+wg_flip "rule 4 key tar.NAME.command"          "$WGM" "$WGP" 'git -c tar.t.command=x archive HEAD'
+wg_mutant p4sendemail -e '/sendemail/ s/return 1/return 0/'
+wg_flip "rule 4 key sendemail.smtpServer"      "$WGM" "$WGP" 'git -c sendemail.smtpServer=x status'
+wg_flip "rule 4 key sendemail.NAME.toCmd"      "$WGM" "$WGP" 'git -c sendemail.me.toCmd=x status'
+# The routes that carry a key.
+wg_mutant p4cnext -e '/"git -c", (k + 1 != skipw)/ s/cfgarg(unq(w\[k + 1\])/cfgarg("x"/'
+wg_flip "rule 4 route: git -c NAME=VALUE (the next word)" "$WGM" "$WGP" 'git -c core.pager=less log'
+wg_mutant p4cattached -e '/"git -c", (k != skipw)/ s/cfgarg(CA_VAL/cfgarg("x"/'
+wg_flip "rule 4 route: git -cNAME=VALUE (attached)"       "$WGM" "$WGP" 'git -ccore.pager=less log'
+wg_mutant p4cenveq -e '/cfgarg(substr(u, 14)/ s/cfgarg(substr(u, 14)/cfgarg("x"/'
+wg_flip "rule 4 route: git --config-env=NAME=VAR"         "$WGM" "$WGP" 'git --config-env=core.pager=V log'
+wg_mutant p4cenvsp -e '/"git --config-env", (k + 1 != skipw)/ s/cfgarg(unq(w\[k + 1\])/cfgarg("x"/'
+wg_flip "rule 4 route: git --config-env NAME=VAR"         "$WGM" "$WGP" 'git --config-env core.pager=V log'
+wg_mutant p4clone -e '/"git clone --config", 1)/ s/cfgarg(.*, "git clone --config"/cfgarg("x", "git clone --config"/'
+wg_flip "rule 4 route: git clone --config NAME=VALUE"     "$WGM" "$WGP" 'git clone --config core.pager=x https://example.invalid/r.git'
+wg_flip "rule 4 route: git clone --config=NAME=VALUE"     "$WGM" "$WGP" 'git clone --config=core.pager=x https://example.invalid/r.git'
+wg_mutant p4cexp -e '/if (chk && k/ s/(chk &&/(0 \&\&/'
+wg_flip "rule 4: a -c key built from an expansion"        "$WGM" "$WGP" 'git clone --config "core.$k=x" https://example.invalid/r.git'
+wg_mutant p4cfgset -e '/if (cfgprog(l)) found/ s/cfgprog(l)/0/'
+wg_flip "rule 4 route: git config KEY VALUE"              "$WGM" "$WGP" 'git config core.pager less'
+wg_flip "rule 4 route: git config --global KEY VALUE"     "$WGM" "$WGP" 'git config --global core.pager less'
+wg_flip "rule 4 route: git config --file F KEY VALUE"     "$WGM" "$WGP" 'git config --file /tmp/c core.pager x'
+wg_flip "rule 4 route: git config --add KEY VALUE"        "$WGM" "$WGP" 'git config --add include.path /tmp/x'
+wg_flip "rule 4 route: git config set KEY VALUE"          "$WGM" "$WGP" 'git config set core.pager x'
+wg_flip "rule 4 route: git config KEY (no value)"         "$WGM" "$WGP" 'git config core.pager'
+wg_mutant p4cfgexp -e '/if (k != fnd && k < last/ s/k < last/0/'
+wg_flip "rule 4: git config with an expansion before the last operand" "$WGM" "$WGP" 'git config user.name "$k" x'
+wg_mutant p4edit -e '/if (l == "edit"/ s/.*/    if (0)/'
+wg_flip "rule 4 route: git config --edit"                 "$WGM" "$WGP" 'git config --edit'
+wg_flip "rule 4 route: git config -e"                     "$WGM" "$WGP" 'git config -e'
+wg_flip "rule 4 route: git config edit"                   "$WGM" "$WGP" 'git config edit'
+wg_mutant p4rename -e '/if (l == "rename-section"/ s/.*/    if (0)/'
+wg_flip "rule 4 route: git config --rename-section"       "$WGM" "$WGP" 'git config --rename-section user core'
+wg_flip "rule 4 route: git config rename-section"         "$WGM" "$WGP" 'git config rename-section a b'
+wg_mutant p4tmpl -e '/longopt(u, "template")/ s/longopt(u, "template")/0/'
+wg_flip "rule 4 route: git init --template="              "$WGM" "$WGP" 'git init --template=/tmp/t'
+wg_flip "rule 4 route: git init --template DIR"           "$WGM" "$WGP" 'git init --template /tmp/t'
+wg_flip "rule 4 route: git clone --template="             "$WGM" "$WGP" 'git clone --template=/tmp/t https://example.invalid/r.git'
+wg_flip "rule 4 route: git init --tem= (abbreviation)"    "$WGM" "$WGP" 'git init --tem=/tmp/t'
+# The variables. One mutant makes every name acceptable (envbad), one drops the VAR=value prefix read, one drops the read of
+# the operands of env and of export, declare, typeset, readonly and local.
+wg_mutant p4envbad -e 's/function envbad(nm) { return (/function envbad(nm) { return 0 \&\& (/'
+for wgv in GIT_EXTERNAL_DIFF GIT_SSH_COMMAND GIT_SSH GIT_PAGER PAGER GIT_EDITOR EDITOR VISUAL GIT_SEQUENCE_EDITOR GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GIT_TEMPLATE_DIR GIT_ASKPASS SSH_ASKPASS GIT_PROXY_COMMAND GIT_EXEC_PATH; do
+  wg_flip "rule 4 variable $wgv"                          "$WGM" "$WGP" "$wgv=less git status"
+done
+wg_mutant p4envpre -e 's/envassign(w\[j\],/envassign("X=1",/'
+wg_flip "rule 4 route: a VAR=value prefix"                "$WGM" "$WGP" 'EDITOR=vim git commit'
+wg_flip "rule 4 route: a VAR=value standing alone"        "$WGM" "$WGP" 'EDITOR=vim'
+wg_flip "rule 4 route: a second prefix"                   "$WGM" "$WGP" 'a=1 GIT_SSH_COMMAND=x git fetch'
+wg_mutant p4envops -e '/if (name == "env" || name == "export"/ s/.*/    x = 0/'
+wg_flip "rule 4 route: env VAR=value"                     "$WGM" "$WGP" 'env EDITOR=vim git commit'
+wg_flip "rule 4 route: env -i VAR=value"                  "$WGM" "$WGP" 'env -i EDITOR=vim git commit'
+wg_flip "rule 4 route: export VAR=value"                  "$WGM" "$WGP" 'export EDITOR=vim'
+wg_flip "rule 4 route: declare -x VAR=value"              "$WGM" "$WGP" 'declare -x EDITOR=vim'
+wg_flip "rule 4 route: typeset -x VAR=value"              "$WGM" "$WGP" 'typeset -x EDITOR=vim'
+wg_flip "rule 4 route: readonly VAR=value"                "$WGM" "$WGP" 'readonly EDITOR=vim'
+wg_flip "rule 4 route: local VAR=value"                   "$WGM" "$WGP" 'local EDITOR=vim'
+wg_mutant p4pageok -e '/if (!pl && (nm == "PAGER"/ s/!pl &&/1 \&\&/'
+wg_flip "rule 4: PAGER+=cat is an append, not cat"        "$WGM" "$WGP" 'PAGER+=cat git log'
 # Syntax the scanner does not read, in a command that names no .git (W1). The mutant restores the old early exit.
 wg_mutant untrig -e 's#if (trig == "") { unread = 1; return }#if (trig == "") { print "OK"; exit }#'
 wg_flip "heredoc, redirect through a symlink" "$WGM" "$WGP" "cat > link/pre-commit <<'EOF'"
@@ -5375,6 +5755,40 @@ wg_awk_run() {
   expect DENY  "[$wal] relative cd next to read -a with an expansion" "$WGUARD" "$(wg_bash 'cd src && read -a "$v"' "$WGP")"
   expect DENY  "[$wal] source next to a ~ target"               "$WGUARD" "$(wg_bash 'source ./env.sh; cp x ~/f' "$WGP")"
   expect DENY  "[$wal] \${x:1} next to a ~ target"              "$WGUARD" "$(wg_bash 'echo "${x:1}"; cp x ~/f' "$WGP")"
+  # Rule 4 (program-running git configuration), under each awk.
+  expect DENY  "[$wal] git -c core.pager=less"                  "$WGUARD" "$(wg_bash 'git -c core.pager=less log' "$WGP")"
+  expect DENY  "[$wal] git -c core.pager=cat (the value is not read)" "$WGUARD" "$(wg_bash 'git -c core.pager=cat log' "$WGP")"
+  expect DENY  "[$wal] git -c CORE.SSHCOMMAND (any letter case)" "$WGUARD" "$(wg_bash 'git -c CORE.SSHCOMMAND=x fetch' "$WGP")"
+  expect DENY  "[$wal] git -ccore.fsmonitor attached"           "$WGUARD" "$(wg_bash 'git -ccore.fsmonitor=x status' "$WGP")"
+  expect DENY  "[$wal] git --config-env=core.pager=V"           "$WGUARD" "$(wg_bash 'git --config-env=core.pager=V log' "$WGP")"
+  expect DENY  "[$wal] git clone --config core.pager=x"         "$WGUARD" "$(wg_bash 'git clone --config core.pager=x https://example.invalid/r.git' "$WGP")"
+  expect DENY  "[$wal] git config --global core.editor"         "$WGUARD" "$(wg_bash 'git config --global core.editor vim' "$WGP")"
+  expect DENY  "[$wal] git config --add include.path"           "$WGUARD" "$(wg_bash 'git config --add include.path /tmp/x' "$WGP")"
+  expect DENY  "[$wal] git config diff.foo.textconv"            "$WGUARD" "$(wg_bash 'git config diff.foo.textconv x' "$WGP")"
+  expect DENY  "[$wal] git config --edit"                       "$WGUARD" "$(wg_bash 'git config --global --edit' "$WGP")"
+  expect DENY  "[$wal] git config --rename-section"             "$WGUARD" "$(wg_bash 'git config --rename-section user core' "$WGP")"
+  expect DENY  "[$wal] git init --template="                    "$WGUARD" "$(wg_bash 'git init --template=/tmp/t' "$WGP")"
+  expect DENY  "[$wal] git clone --tem="                        "$WGUARD" "$(wg_bash 'git clone --tem=/tmp/t https://example.invalid/r.git' "$WGP")"
+  expect DENY  "[$wal] EDITOR=vim prefix"                       "$WGUARD" "$(wg_bash 'EDITOR=vim git commit' "$WGP")"
+  expect DENY  "[$wal] env GIT_SSH_COMMAND="                    "$WGUARD" "$(wg_bash 'env GIT_SSH_COMMAND=x git fetch' "$WGP")"
+  expect DENY  "[$wal] env -S with EDITOR="                     "$WGUARD" "$(wg_bash "env -S 'EDITOR=vim git commit'" "$WGP")"
+  expect DENY  "[$wal] export GIT_EXTERNAL_DIFF="               "$WGUARD" "$(wg_bash 'export GIT_EXTERNAL_DIFF=x' "$WGP")"
+  expect DENY  "[$wal] declare -x PAGER=less"                   "$WGUARD" "$(wg_bash 'declare -x PAGER=less' "$WGP")"
+  expect DENY  "[$wal] PAGER+=cat (an append)"                  "$WGUARD" "$(wg_bash 'PAGER+=cat git log' "$WGP")"
+  expect ALLOW "[$wal] git config --get core.pager"             "$WGUARD" "$(wg_bash 'git config --get core.pager' "$WGP")"
+  expect ALLOW "[$wal] git config --list"                       "$WGUARD" "$(wg_bash 'git config --list' "$WGP")"
+  expect ALLOW "[$wal] git config get core.pager"               "$WGUARD" "$(wg_bash 'git config get core.pager' "$WGP")"
+  expect ALLOW "[$wal] git config --unset core.pager"           "$WGUARD" "$(wg_bash 'git config --unset core.pager' "$WGP")"
+  expect ALLOW "[$wal] git config user.name x"                  "$WGUARD" "$(wg_bash 'git config user.name x' "$WGP")"
+  expect ALLOW "[$wal] git -c core.abbrev=8 log"                "$WGUARD" "$(wg_bash 'git -c core.abbrev=8 log' "$WGP")"
+  expect ALLOW "[$wal] git --no-pager log"                      "$WGUARD" "$(wg_bash 'git --no-pager log' "$WGP")"
+  expect ALLOW "[$wal] git init"                                "$WGUARD" "$(wg_bash 'git init newdir' "$WGP")"
+  expect ALLOW "[$wal] GIT_PAGER=cat"                           "$WGUARD" "$(wg_bash 'GIT_PAGER=cat git log' "$WGP")"
+  expect ALLOW "[$wal] PAGER="                                  "$WGUARD" "$(wg_bash 'PAGER= git log' "$WGP")"
+  expect ALLOW "[$wal] PAGER=cat"                               "$WGUARD" "$(wg_bash 'PAGER=cat git log' "$WGP")"
+  expect ALLOW "[$wal] unset EDITOR"                            "$WGUARD" "$(wg_bash 'unset EDITOR' "$WGP")"
+  expect ALLOW "[$wal] env -u EDITOR"                           "$WGUARD" "$(wg_bash 'env -u EDITOR git log' "$WGP")"
+  expect ALLOW "[$wal] a commit message quoting a key"          "$WGUARD" "$(wg_bash "git commit -m 'git -c core.pager=less and EDITOR=vim'" "$WGP")"
   wg_timed_cases "$wal"
   RUN_PATH=""
 }
@@ -5390,12 +5804,15 @@ expect_raw DENY  "invalid JSON that names core.hooksPath" "$WGUARD" '{"tool_name
 echo "== write-guard.sh: settings.json registers the hook and holds the deny rules"
 SETTINGS="$HOOKS/../settings.json"
 expect_wg_setting() {
-  if jq -e "$2" "$SETTINGS" >/dev/null 2>&1; then
+  wgsl="$1"
+  shift
+  # "$@" is the jq filter, preceded by any --arg NAME VALUE pairs it uses.
+  if jq -e "$@" "$SETTINGS" >/dev/null 2>&1; then
     PASS=$((PASS + 1))
-    printf 'ok    settings: %s\n' "$1"
+    printf 'ok    settings: %s\n' "$wgsl"
   else
     FAIL=$((FAIL + 1))
-    printf 'FAIL  settings: %s\n' "$1"
+    printf 'FAIL  settings: %s\n' "$wgsl"
   fi
 }
 expect_wg_setting "write-guard.sh is registered under PreToolUse" \
@@ -5468,6 +5885,72 @@ expect_wg_setting "the write-guard hook entry keeps its 10 second timeout" \
 # curl is allowed only as curl -q ..., the form the guard accepts (-q first keeps ~/.curlrc from being read).
 expect_wg_setting "the curl allow rules start with -q" \
   '[.permissions.allow[] | select(startswith("Bash(curl"))] == ["Bash(curl -q -sI:*)", "Bash(curl -q -I:*)"]'
+# Rule 4 deny rules (2026-12-17): each starts with the command or the variable, so quoted text does not match.
+WGRULES4='Bash(git config core.pager*)
+Bash(git -c core.pager*)
+Bash(git config core.editor*)
+Bash(git -c core.editor*)
+Bash(git config core.fsmonitor*)
+Bash(git -c core.fsmonitor*)
+Bash(git config core.sshCommand*)
+Bash(git -c core.sshCommand*)
+Bash(git config core.askPass*)
+Bash(git -c core.askPass*)
+Bash(git config core.gitProxy*)
+Bash(git -c core.gitProxy*)
+Bash(git config diff.external*)
+Bash(git -c diff.external*)
+Bash(git config sequence.editor*)
+Bash(git -c sequence.editor*)
+Bash(git config interactive.diffFilter*)
+Bash(git -c interactive.diffFilter*)
+Bash(git config init.templateDir*)
+Bash(git -c init.templateDir*)
+Bash(git config include.path*)
+Bash(git -c include.path*)
+Bash(git config credential.helper*)
+Bash(git -c credential.helper*)
+Bash(git config gpg.program*)
+Bash(git -c gpg.program*)
+Bash(git config uploadpack.packObjectsHook*)
+Bash(git -c uploadpack.packObjectsHook*)
+Bash(git config pager.*)
+Bash(git -c pager.*)
+Bash(git config includeIf.*.path*)
+Bash(git -c includeIf.*.path*)
+Bash(git config diff.*.textconv*)
+Bash(git -c diff.*.textconv*)
+Bash(git config diff.*.command*)
+Bash(git -c diff.*.command*)
+Bash(git config filter.*.clean*)
+Bash(git -c filter.*.clean*)
+Bash(git config filter.*.smudge*)
+Bash(git -c filter.*.smudge*)
+Bash(git config filter.*.process*)
+Bash(git -c filter.*.process*)
+Bash(git config merge.*.driver*)
+Bash(git -c merge.*.driver*)
+Bash(git init --template*)
+Bash(git clone --template*)'
+while IFS= read -r wgr; do
+  expect_wg_setting "deny rule present: $wgr" --arg r "$wgr" '[.permissions.deny[] | select(. == $r)] | length == 1'
+done <<WGRULES4_EOF
+$WGRULES4
+WGRULES4_EOF
+# The variables: NAME=*, export NAME=* and env NAME=* for every variable except GIT_PAGER and PAGER, and by prefix for the
+# GIT_CONFIG_KEY_ and GIT_CONFIG_VALUE_ names.
+for wgv in GIT_EXTERNAL_DIFF GIT_SSH_COMMAND GIT_SSH GIT_EDITOR EDITOR VISUAL GIT_SEQUENCE_EDITOR GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_TEMPLATE_DIR GIT_ASKPASS SSH_ASKPASS GIT_PROXY_COMMAND GIT_EXEC_PATH; do
+  expect_wg_setting "deny rules present for $wgv (prefix, export, env)" --arg v "$wgv" \
+    '[.permissions.deny[] | select(. == "Bash(" + $v + "=*)" or . == "Bash(export " + $v + "=*)" or . == "Bash(env " + $v + "=*)")] | length == 3'
+done
+for wgv in GIT_CONFIG_KEY_ GIT_CONFIG_VALUE_; do
+  expect_wg_setting "deny rules present for ${wgv}n (prefix, export, env)" --arg v "$wgv" \
+    '[.permissions.deny[] | select(. == "Bash(" + $v + "*)" or . == "Bash(export " + $v + "*)" or . == "Bash(env " + $v + "*)")] | length == 3'
+done
+expect_wg_setting "no deny rule for GIT_PAGER or PAGER (a rule cannot pass PAGER=cat and refuse PAGER=less)" \
+  '[.permissions.deny[] | select(test("^Bash\\((export |env )?(GIT_)?PAGER"))] | length == 0'
+expect_wg_setting "no allow rule names a program-running key, variable or --template" \
+  '[.permissions.allow[] | select(test("core\\.(pager|editor|fsmonitor|sshCommand)|EDITOR=|GIT_SSH|GIT_EXTERNAL_DIFF|--template"))] | length == 0'
 
 # wg_deny_hit <command>: succeeds when some Bash deny rule in settings.json matches the command. A rule is read the
 # way Claude Code reads it: Bash(prefix:*) matches the prefix as a command or word-bounded prefix, and any other rule
@@ -5500,7 +5983,13 @@ for wgc in 'find . -delete' 'find src -name x -exec ls +' 'find . -fprint out.tx
            'git log --output=x' 'git diff -p --output x' 'git show --output=x' \
            'git config core.hooksPath x' 'git config --global core.hookspath x' 'git -c core.hooksPath=x commit' \
            'cp x .git/hooks/pre-push' 'cp x a/.git/hooks/y' 'mv x .git/hooks/y' 'ln -s x .git/hooks/y' 'install -m 755 x .git/hooks/y' \
-           'chmod +x .git/hooks/pre-commit' 'touch .git/hooks/y' 'tee .git/hooks/y' 'mkdir -p .git/hooks'; do
+           'chmod +x .git/hooks/pre-commit' 'touch .git/hooks/y' 'tee .git/hooks/y' 'mkdir -p .git/hooks' \
+           'git config core.pager less' 'git -c core.pager=less log' 'git -c core.sshCommand=x fetch' 'git config core.fsmonitor x' \
+           'git config includeIf.gitdir:/a/.path /tmp/x' 'git config pager.log x' 'git -c diff.foo.textconv=x diff' \
+           'git config filter.f.clean x' 'git -c merge.m.driver=x checkout main' 'git -c include.path=/tmp/x log' \
+           'EDITOR=vim git commit' 'export EDITOR=vim' 'env GIT_SSH_COMMAND=x git fetch' 'GIT_EXTERNAL_DIFF=x git diff' \
+           'GIT_CONFIG_KEY_0=core.pager git log' 'env GIT_CONFIG_VALUE_0=x git log' 'VISUAL=x git commit' \
+           'git init --template=/tmp/t' 'git clone --template=/tmp/t https://example.invalid/r.git'; do
   if wg_deny_hit "$wgc"; then
     PASS=$((PASS + 1)); printf 'ok    deny rules match: %s\n' "$wgc"
   else
@@ -5552,6 +6041,26 @@ tee out.txt
 cat .git/HEAD
 ls .git/hooks
 echo x > .github/a
+git config --list
+git config --get core.pager
+git config --get-all core.pager
+git config get core.pager
+git config user.name x
+git -c user.name=x log --oneline
+git -c core.abbrev=8 log
+git --no-pager log
+git init newdir
+git clone https://example.invalid/r.git
+GIT_PAGER=cat git log
+PAGER=cat git log
+PAGER= git log
+env GIT_PAGER=cat git log
+unset EDITOR
+env -u EDITOR git log
+EDITORX=1 git log
+git commit -m 'mentions core.pager and EDITOR=vim'
+git commit -m 'git -c core.pager=less log'
+git commit -m 'git init --template=/tmp/t'
 WGROUTINE
 rm -rf "$WGROOT" "$WGNOJQ" "$WGNOAWK" "$WGFAILAWK"
 # --- end write-guard.sh ---

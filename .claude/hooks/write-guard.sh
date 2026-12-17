@@ -5,7 +5,7 @@
 # Refuses the ways an agent can plant code that git or the shell then runs outside every other guard. The
 # pre-allowed git commands run repository hooks (git commit runs pre-commit, git switch and git checkout run
 # post-checkout, git merge and git pull run post-merge, git push runs pre-push), so a hook planted in a repository
-# runs with no prompt. Three holes are closed here, all as refusals:
+# runs with no prompt. Four holes are closed here, all as refusals:
 #   1. A write into a git directory or a git config file: any Edit, Write, MultiEdit or NotebookEdit on a path with a
 #      .git component (.git/hooks/*, .git/config, anything inside it), or on a git config file outside a repository (a
 #      last component of .gitconfig, a path ending in git/config such as ~/.config/git/config and
@@ -14,10 +14,18 @@
 #      git config file.
 #   2. Setting core.hooksPath in a command: any git config or git -c that names hooksPath, in any letter case, and
 #      any command that holds hooksPath and writes a file (a redirect or a write-capable command). Other routes to the
-#      same setting are listed under Known limitations; this guard does not close them.
+#      same setting are named under Known limitations.
 #   3. Two actions that write or run things through a command the permission rules allow: find with -exec,
 #      -execdir, -ok, -okdir, -delete, -fprint, -fprint0, -fprintf or -fls, and git with --output (git log, git diff
 #      and git show write the diff to a file).
+#   4. Program-running git configuration, refused by key name and variable name (added 2026-12-17, on the operator's
+#      decision of that date). git runs a program for core.pager, core.fsmonitor, core.sshCommand, diff.external, a
+#      textconv or filter driver and many other settings, and reads another config file for include.path, so a setting
+#      made on the command line, in git config or in the environment makes a pre-allowed git command (git log, git diff,
+#      git add, git commit, git status, git checkout, git push) run a program outside every other guard. The guard
+#      refuses setting those keys through git -c, --config-env, git config and git clone --config, assigning those
+#      variables, and git init and git clone with --template. The lists, the forms that pass and the routes it does not
+#      close are below (rule 4 under What it refuses, and Known limitations).
 #
 # PreToolUse, registered in .claude/settings.json on Edit|Write|MultiEdit|NotebookEdit|Bash, as its own entry. It
 # applies to every caller, the orchestrator and every specialist alike. It does not read agent_type or agent_id:
@@ -100,6 +108,41 @@
 #       or git config (without a read flag) with a key that starts alias. An alias can run a program or add
 #       --output to a command the permission rules allow. A command that holds alias. and a GIT_CONFIG_ variable
 #       name is refused too.
+#     - a git command sets a program-running config key (rule 4). The key is read in any letter case in its section and
+#       variable name (a subsection is any text) from git -c NAME=VALUE (also -cNAME=VALUE, and -c inside a cluster such
+#       as -qc), --config-env=NAME=VAR and --config-env NAME=VAR, git clone --config NAME=VALUE and --config=NAME=VALUE
+#       (and the abbreviations of --config down to --c), and from the words of git config in any form that is not a read,
+#       whatever the scope (--global, --system, --local, --worktree, --file F, -f F) and whatever the form (a plain
+#       git config KEY VALUE, --add, --replace-all, set). The keys: core.pager, core.editor, core.fsmonitor,
+#       core.sshCommand, core.askPass, core.gitProxy, core.alternateRefsCommand, pager.NAME, diff.external,
+#       diff.NAME.textconv, diff.NAME.command, sequence.editor, interactive.diffFilter, filter.NAME.clean, .smudge and
+#       .process, merge.NAME.driver, include.path, includeIf.CONDITION.path, init.templateDir, credential.helper,
+#       credential.NAME.helper, gpg.program, gpg.NAME.program, gpg.NAME.defaultKeyCommand, uploadpack.packObjectsHook,
+#       imap.tunnel, web.browser, help.browser, instaweb.httpd, difftool.NAME.cmd and .path, mergetool.NAME.cmd and
+#       .path, guitool.NAME.cmd, trailer.NAME.cmd and .command, browser.NAME.cmd and .path, man.NAME.cmd and .path,
+#       submodule.NAME.update, remote.NAME.uploadpack, .receivepack and .vcs, tar.NAME.command, and sendemail.smtpServer,
+#       .toCmd and .ccCmd (with or without an identity before them). The value is not read: git -c core.pager=cat is
+#       refused as git -c core.pager=less is (git --no-pager passes). A key given to -c, --config-env or --config that holds
+#       an expansion or a glob (git -c "core.$k=x") is refused, since it could be one of these; so is an expansion or
+#       glob in a git config word that is neither the first operand (the hooksPath rule judges that one) nor the last (a
+#       value may hold an expansion: git config user.name "$N" passes). git config --edit, -e and the edit subcommand are
+#       refused (an editor can write any key), and so is git config --rename-section and rename-section (it turns a key
+#       that runs nothing into one that does). These pass: git config --get, --get-all, --get-regexp, --get-urlmatch,
+#       --list, -l, get and list (get and list as the first word after config and the scope flags), the removals --unset,
+#       --unset-all, --remove-section, unset and remove-section, git -c with any other key, and git config with a key that
+#       runs nothing (user.name, safe.directory; alias.* has its own rule above). git config with no read flag and a single
+#       key (git config core.pager) is refused as well: it is a read to git, and to the guard a set form with no value.
+#     - a command assigns one of GIT_EXTERNAL_DIFF, GIT_SSH_COMMAND, GIT_SSH, GIT_PAGER, PAGER, GIT_EDITOR, EDITOR, VISUAL,
+#       GIT_SEQUENCE_EDITOR, GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM, GIT_CONFIG, GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT,
+#       GIT_CONFIG_KEY_n, GIT_CONFIG_VALUE_n, GIT_TEMPLATE_DIR, GIT_ASKPASS, SSH_ASKPASS, GIT_PROXY_COMMAND or
+#       GIT_EXEC_PATH (names are case sensitive, as in the shell): as a VAR=value or VAR+=value prefix of any command or
+#       standing alone, as a word after env (also in an env -S string, which is decoded and read as a command of its own),
+#       and as an operand of export, declare, typeset, readonly or local. GIT_PAGER and PAGER set to nothing or to exactly
+#       cat pass (GIT_PAGER=, GIT_PAGER='', PAGER=cat, PAGER="cat"); PAGER+=cat does not. unset NAME and env -u NAME pass,
+#       since they assign nothing. Other variables, and a name that merely starts with one (EDITORX=1), pass.
+#     - git init or git clone is given --template, --template=DIR or an abbreviation git accepts (three characters or
+#       more, --tem, --t): hooks and config are copied from the template into the new repository. git init and git clone
+#       without it pass.
 #     - a git command that writes a path it is given (init, clone, checkout-index, archive, format-patch, bundle,
 #       worktree, submodule, apply, am), or git config without a read flag (--get*, --list, -l, --show-origin),
 #       names a .git component in any argument.
@@ -118,7 +161,10 @@
 #     - a command that holds .git, hooksPath, a find action or --output, and also a runner (see below).
 #   What passes with no refusal, on purpose: find without those actions, git log and git diff without --output,
 #   cat .git/HEAD, ls .git/hooks, git config --get of any key other than hooksPath, grep -r x .git, sort .git/x,
-#   and a commit message or a gh pr body that mentions .git/hooks as quoted text.
+#   and a commit message or a gh pr body that mentions .git/hooks as quoted text, or a key or variable of rule 4 as
+#   quoted text (git commit -m 'mentions core.pager and EDITOR=vim'). Rule 4 reads: git config --get, --list and the
+#   other reads of any key, git --no-pager, git -c with a key that runs nothing, GIT_PAGER=cat, PAGER= and PAGER=cat,
+#   unset EDITOR, env -u EDITOR, and git init and git clone without --template.
 #
 # Design: a small syntax, read exactly. This copies gh-guard.sh's approach, not its code (gh-guard.sh holds its
 # scanner inside the file, so there is nothing to load). A reader of shell that is not the shell can be made to
@@ -228,7 +274,9 @@
 #     -c '...', and the like) is not read when the command names none of the triggers: a write through a symlink or
 #     hard link inside it (sh -c 'cp x link/pre-commit'), and a cd inside it (sh -c 'cd link; cp x pre-commit',
 #     eval 'cd link'; cp x pre-commit), are not seen. eval with plain words (eval cd link) is read for its cd. With a
-#     trigger in the command the runner is refused. Accepted by the operator (2026-12-15). The control for this gap
+#     trigger in the command the runner is refused. Rule 4 is in the same position: a program-running key or variable
+#     is not a trigger, so sh -c 'git config core.pager x' and sh -c 'EDITOR=vim git commit' are not seen (the
+#     runner is not refused either, as it is for hooksPath). Accepted by the operator (2026-12-15). The control for this gap
 #     is the permission prompt: no runner or wrapper is pre-allowed (the allow list in .claude/settings.json names
 #     none of them on 2026-12-15), so the operator sees each such command before it runs. A settings allow rule for any runner or wrapper (sh, bash, eval, python, env, xargs, timeout and the
 #     others in the Runners and wrapper lists) would let such a command run unseen, and so reopens this gap; such a
@@ -243,9 +291,10 @@
 #     none; file -C -m X writes X.mgc (a file that git does not run); find, sort, uniq and tree are covered
 #     above. The options that make an allowed command run a program or read a config file are refused by word (rg
 #     --pre, --pre-glob, --hostname-bin and RIPGREP_CONFIG_PATH; sort --compress-program; curl -K, --config and a
-#     missing -q; git --receive-pack, --upload-pack and --exec). Not closed: git program settings reached through -c
-#     or the environment (core.pager, core.editor, core.sshCommand, diff.external, GIT_EXTERNAL_DIFF, GIT_SSH_COMMAND,
-#     GIT_EDITOR, GIT_PAGER); the shell's own config for the allowed commands is not read.
+#     missing -q; git --receive-pack, --upload-pack and --exec). The git program settings reached through -c, git
+#     config or the environment (core.pager, core.editor, core.sshCommand, diff.external, GIT_EXTERNAL_DIFF,
+#     GIT_SSH_COMMAND, GIT_EDITOR, GIT_PAGER and the others) are refused by rule 4, with the limits named in the
+#     Program-running git configuration bullet below; the shell's own config for the allowed commands is not read.
 #   - Abbreviations. A long option the guard reads is read for every abbreviation of three characters or more (--o for
 #     --output, --t for --target-directory). An abbreviation that is ambiguous for the command is read as well, which
 #     over-refuses and never under-refuses.
@@ -434,17 +483,46 @@
 #     write that is not a redirect (cp x link/pre-commit after such a heredoc) is missed. A ~ target that only the
 #     second pass finds is not recorded as a resolved ~ word (R) for the HOME, PWD and OLDPWD rules, so a name setter
 #     next to it is not refused there (accepted by the operator, 2026-12-16, review 2.8 C-3; see above).
-#   - Hook configuration reached by another route is not closed: include.path and includeIf in git config (the
-#     included file can set hooksPath), GIT_CONFIG_GLOBAL and GIT_CONFIG_SYSTEM pointing at a file the agent wrote, a
-#     git init --template or init.templateDir (reinitialising a repository copies hooks from the template), and
-#     core.fsmonitor, core.sshCommand, diff.external, textconv and filter drivers (out of scope for this mission).
-#     A GIT_CONFIG_PARAMETERS, GIT_CONFIG_KEY_n or GIT_CONFIG_COUNT setting that names hookspath or alias. is
-#     judged; one that names neither is not.
+#   - Program-running git configuration (rule 4). Include.path, includeIf, init.templateDir, git init --template,
+#     GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM, core.fsmonitor, core.sshCommand, diff.external, textconv and filter drivers
+#     are refused by key name and variable name, so a refusal here names the setting. What the guard does not close,
+#     described by what it does:
+#       * A config file written outside .git. A Write, Edit, cp, tee or redirect to a file whose path has no .git
+#         component and does not end in .gitconfig or git/config (/tmp/x.cfg, or repo.git/config, where repo.git is
+#         not a .git component) passes. git reads such a file when an include.path that already exists names it
+#         (a file named by an include.path that the operator set), and when git is pointed at its directory
+#         (git --git-dir=/tmp/x.git, git -C /tmp/x.git, GIT_DIR=/tmp/x.git: rule 4 refuses none of these). The include.path
+#         file is accepted by the operator (2026-12-17 13:43 UTC). The bare-repository variant is the item Bare
+#         repositories below, which the operator accepted before; it is named again here because this route reaches it.
+#       * A key the list does not name. The refusal is by key name, so a program-running key that git adds in a later
+#         version, or one that is not on the list in What it refuses, passes. A key set by another program that writes
+#         git config (git lfs install, git remote, git submodule, git worktree) is not read.
+#       * A variable name built from an expansion: export "$v=x", declare "$v=x" and env "$v=x" git log pass when $v
+#         holds EDITOR (the setter rule that refuses a name in a variable is for HOME, PWD and OLDPWD only), and so does an
+#         assignment made by read, printf -v, mapfile, getopts or eval with quoted code. A VAR=value after sudo, time
+#         or a wrapper other than env is not read as an assignment, and neither is an assignment in code a runner is
+#         handed (sh -c 'EDITOR=vim git commit'; see Runner code given inline). Values are not read for any variable
+#         but GIT_PAGER and PAGER.
+#       * A subcommand built from an expansion (git $c ...) is read as git config for the key words and as git init
+#         or git clone for --template (it over-refuses). A git that the guard does not see as the command word (an
+#         expansion or a glob as the command word, outside a command that names .git) is not read.
+#       * jq or awk missing. The checks of rule 4 run in the scanner, so with no awk the refusals do not run, and the
+#         fail-closed text test names .git, hooksPath, find actions and --output only: git -c core.pager=x log passes with
+#         a note then, as other Bash commands do.
 #   - Out of scope for this mission, by the operator's decision (2026-12-14): a hook that already exists in a
 #     repository (husky, pre-commit) is not refused and not examined (this guard stops new ones being planted by an
-#     agent; it does not stop git running one that is there); specialists may still Edit and Write under
-#     .claude/hooks/, .claude/settings*.json and .claude/agents/; and other git config that runs programs
-#     (diff.external, textconv, core.fsmonitor, core.sshCommand, filter drivers) is recorded for a follow-up.
+#     agent; it does not stop git running one that is there); and specialists may still Edit and Write under
+#     .claude/hooks/, .claude/settings*.json and .claude/agents/.
+#   - Over-refusals of rule 4, kept on purpose and each pinned by a test: a program-running key is refused whatever its
+#     value (git -c core.pager=cat log); git config with one key and no read flag (git config core.pager) is refused,
+#     since to the guard it is a set form with no value (git config --get core.pager reads); get and list pass only as
+#     the first word after config and the scope flags, so git config --file F get core.pager is refused (git config
+#     --file F --get core.pager passes); every word of a non-read git config is tested as a key, so a value shaped like
+#     one (git config user.name pager.x) is refused, and so is a value that is exactly edit; -c or --config followed by
+#     a word with an expansion in its key part is refused wherever it stands in a git command (git show -c "$x" was
+#     already refused by the hooksPath rule); a git word after a wrapper (xargs echo git -c core.pager=x) is read as a
+#     git command; a PAGER+=cat append is refused. Everything the list names is refused by its name in any letter
+#     case; pager.NAME is any one-word name.
 #   - Wrapped commands and a "." word. Every word after env, command, xargs and the other wrappers is judged as a
 #     command word, so a "." there (env find . -delete) reads as the source command and is refused as a runner. It
 #     over-refuses; it never under-refuses.
@@ -464,7 +542,24 @@
 #     cannot tell source from target). The one file-tool rule is Edit(**/.git/**): Claude Code applies an Edit rule
 #     to every file-editing tool, so a separate Write rule never matches and is not kept. NotebookEdit and
 #     MultiEdit rely on the Edit rule and on this hook.
-#   - Bare repositories. A path such as repo.git/hooks has no component equal to .git and passes.
+#     Deny rules for rule 4 (added 2026-12-17): git config KEY* and git -c KEY* for core.pager, core.editor,
+#     core.fsmonitor, core.sshCommand, core.askPass, core.gitProxy, diff.external, sequence.editor,
+#     interactive.diffFilter, init.templateDir, include.path, credential.helper, gpg.program, uploadpack.packObjectsHook,
+#     pager.*, includeIf.*.path, diff.*.textconv, diff.*.command, filter.*.clean, filter.*.smudge, filter.*.process and
+#     merge.*.driver; NAME=*, export NAME=* and env NAME=* for every variable of rule 4 except GIT_PAGER and PAGER
+#     (GIT_CONFIG_KEY_* and GIT_CONFIG_VALUE_* by prefix); and git init --template* and git clone --template*. Each
+#     starts with the command or the variable, so a commit message or a gh body that quotes the text does not match.
+#     No deny rule exists for: GIT_PAGER and PAGER (a rule cannot refuse PAGER=less and pass PAGER=cat); git config
+#     with a scope option, --file or --add before the key (git config * core.pager* would also refuse git config --get
+#     core.pager, a read that passes); any other letter case than the one written (core.sshCommand, not
+#     core.sshcommand); --config-env, git clone -c and --config, git config --edit and rename-section; the keys of
+#     the list that are not named above (credential.NAME.helper, gpg.NAME.program, the *.cmd and *.path keys,
+#     submodule.NAME.update, remote.NAME.*, tar.NAME.command, imap, web, help, instaweb, sendemail and core.alternateRefsCommand);
+#     a variable after a wrapper other than env, or after another assignment (A=1 EDITOR=vim git commit); a variable
+#     named by an expansion. Claude Code reads these patterns as it reads the others; whether it applies them to a
+#     leading NAME=value is not something the suite proves, since the suite models the matcher.
+#   - Bare repositories. A path such as repo.git/hooks has no component equal to .git and passes. The same holds for
+#     repo.git/config, which git reads when pointed at repo.git (see Program-running git configuration above).
 #   - shopt -s dotglob, and a glob that starts with * or ? but reaches .git through dotglob, are not read.
 #   - .cwd. Claude Code documents .cwd as following the shell's working directory. That is the documented
 #     behaviour, not something tested against a live session. If it ever differed from the directory the command
@@ -1427,6 +1522,184 @@ function enqueue(t,   d, tt) {
   EXQ[nex] = d
 }
 
+# cfgprog(k): the git config key k (blanks trimmed, lower case) names a setting that makes git run a program or read
+# another config file. Section and variable names are not case sensitive in git, so the caller lowers k; a subsection is
+# any text, so it is matched with .+ (which also covers a dot inside it). core.hooksPath and alias.* are refused by their
+# own rules and are not listed here. One family per line, so that each has its own mutation control in the suite.
+function cfgprog(k) {
+  if (k ~ /^core[.](fsmonitor|sshcommand|pager|editor|askpass|gitproxy|alternaterefscommand)$/) return 1
+  if (k ~ /^(diff[.]external|sequence[.]editor|interactive[.]difffilter|init[.]templatedir|include[.]path)$/) return 1
+  if (k ~ /^(credential[.]helper|gpg[.]program|uploadpack[.]packobjectshook)$/) return 1
+  if (k ~ /^(imap[.]tunnel|web[.]browser|help[.]browser|instaweb[.]httpd)$/) return 1
+  if (k ~ /^pager[.][a-z0-9-]+$/) return 1
+  if (k ~ /^includeif[.].+[.]path$/) return 1
+  if (k ~ /^diff[.].+[.](textconv|command)$/) return 1
+  if (k ~ /^filter[.].+[.](clean|smudge|process)$/) return 1
+  if (k ~ /^merge[.].+[.]driver$/) return 1
+  if (k ~ /^credential[.].+[.]helper$/) return 1
+  if (k ~ /^gpg[.].+[.](program|defaultkeycommand)$/) return 1
+  if (k ~ /^(difftool|mergetool)[.].+[.](cmd|path)$/) return 1
+  if (k ~ /^(guitool|trailer)[.].+[.](cmd|command)$/) return 1
+  if (k ~ /^(browser|man)[.].+[.](cmd|path)$/) return 1
+  if (k ~ /^submodule[.].+[.]update$/) return 1
+  if (k ~ /^remote[.].+[.](uploadpack|receivepack|vcs)$/) return 1
+  if (k ~ /^tar[.].+[.]command$/) return 1
+  if (k ~ /^sendemail[.](.+[.])?(smtpserver|tocmd|cccmd)$/) return 1
+  return 0
+}
+
+# cfgkey(k, how, chk): the text k is the name of a git config key that the command sets; how names the route (git -c,
+# git --config-env, git clone --config, git config). Refused when the key names a program-running setting. With chk set, a
+# key that holds an expansion or a glob is refused too, since it could be one; the caller clears chk for a word that the
+# hooksPath rule (the key built from an expansion, in scan) has already judged, so that rule keeps its own message.
+function cfgkey(k, how, chk,   kl) {
+  sub(/^[ \t]+/, "", k)
+  sub(/[ \t]+$/, "", k)
+  if (chk && k ~ /[$`*?\[{]/)
+    found(how " has a config key built from an expansion or glob (" k "), which could be a program-running setting such as core.pager or core.sshCommand; write the key out. " PROGPASS)
+  kl = tolower(k)
+  if (cfgprog(kl)) found(how " sets " k ", " PROGWHY " " PROGPASS)
+}
+
+# cfgarg(a, how, chk): the text a is NAME=VALUE (git -c, clone --config) or NAME=ENVVAR (--config-env); the key is the text
+# before the first =, or all of a when it holds none (git reads -c NAME as NAME=true).
+function cfgarg(a, how, chk,   e) {
+  e = index(a, "=")
+  cfgkey((e > 0) ? substr(a, 1, e - 1) : a, how, chk)
+}
+
+# envbad(nm): the variable name nm is one the guard refuses to see assigned (BADENV, and GIT_CONFIG_KEY_n and
+# GIT_CONFIG_VALUE_n). Names are case sensitive, as the shell reads them.
+function envbad(nm) { return ((nm in BADENV) || nm ~ /^GIT_CONFIG_(KEY|VALUE)_/) }
+
+# envassign(raw, how): the skeleton word raw is an assignment (NAME=value or NAME+=value), as a prefix of a command, as
+# a word after env, or as an operand of export, declare, typeset, readonly or local. Refused when NAME is one of the
+# variables that make git run a program or read another config file. PAGER and GIT_PAGER set to nothing, or to exactly
+# cat, run no program and pass (an append, PAGER+=cat, is not that and is refused). how names the route.
+function envassign(raw, how,   u, e, nm, val, pl) {
+  u = unq(raw)
+  e = index(u, "=")
+  if (e < 2) return
+  nm = substr(u, 1, e - 1)
+  pl = 0
+  if (substr(nm, length(nm)) == "+") { pl = 1; nm = substr(nm, 1, length(nm) - 1) }
+  if (!envbad(nm)) return
+  val = substr(u, e + 1)
+  if (!pl && (nm == "PAGER" || nm == "GIT_PAGER") && (val == "" || val == "cat")) return
+  found("assigning " nm " (" how "), a variable that makes git run a program or read another config file outside every guard (" ENVLIST "). What passes: GIT_PAGER and PAGER set to nothing or to cat, unset NAME, env -u NAME, and other variables; the operator sets these variables")
+}
+
+# envops(name, w, cc, nw): the operands of env, or of export, declare, typeset, readonly or local, are read for an
+# assignment (envassign). For env they stop at the first word that is not an option or an assignment (the command), and
+# the options that take the next word as their argument (-u NAME, -C DIR, -S STRING and the long forms) skip it, so env
+# -u EDITOR git log passes. For the other builtins every word that is not an option is an operand. A name built from an
+# expansion (export "$v=x") is not read; see the header.
+function envops(name, w, cc, nw,   k, u) {
+  for (k = cc + 1; k <= nw; k++) {
+    u = unq(w[k])
+    if (u ~ /^-/) {
+      if (name == "env" && (u ~ /^-[A-Za-z]*[uCS]$/ || u == "--unset" || u == "--chdir" || u == "--split-string")) k++
+      continue
+    }
+    if (name == "env" && index(u, "=") == 0) break
+    envassign(w[k], "an operand of " name)
+  }
+}
+
+# gitprog(w, cc, nw, skipw): one git command, the command word at w[cc] and the last word at w[nw]. Refuses the routes
+# that make git run a program or read another config file (see the header, rule 4):
+#   - a config key named by git -c NAME=VALUE (also -cNAME=VALUE, in a cluster as -qc, and the word after), by
+#     --config-env=NAME=VAR, or by git clone --config NAME=VALUE, when cfgprog knows the key; every such word is read,
+#     wherever it stands among the words;
+#   - git config in any form that is not a read (--get, --get-all, --get-regexp, --list, -l, get, list, and the removals
+#     --unset, --unset-all, --remove-section, unset and remove-section pass) with a word that names such a key, in any
+#     scope and with --add, --replace-all, --file or set; git config --edit, -e and edit; git config --rename-section, which
+#     can turn a key that runs nothing into one that does;
+#   - git init and git clone with --template, or an abbreviation of it that git accepts (three characters or more).
+# skipw is the index of the word the hooksPath rule has already judged for an expansion in its key (0 for none).
+# Side effect: found() ends the scan on a refusal.
+function gitprog(w, cc, nw, skipw,   k, u, l, e, sc, scw, scdyn, c1, fnd, last, rdd) {
+  for (k = cc + 1; k <= nw; k++) {
+    u = unq(w[k])
+    if (u ~ /^--config-env=/) { cfgarg(substr(u, 14), "git --config-env", (k != skipw)); continue }
+    if (u == "--config-env") { if (k < nw) cfgarg(unq(w[k + 1]), "git --config-env", (k + 1 != skipw)); continue }
+    if (longopt(u, "config") && length(u) >= 3) {
+      e = index(u, "=")
+      if (e > 0) cfgarg(substr(u, e + 1), "git clone --config", 1)
+      else if (k < nw) cfgarg(unq(w[k + 1]), "git clone --config", 1)
+      continue
+    }
+    cluster(u, "c", "")
+    if (CA_FOUND) {
+      if (CA_NEXT) { if (k < nw) cfgarg(unq(w[k + 1]), "git -c", (k + 1 != skipw)) }
+      else cfgarg(CA_VAL, "git -c", (k != skipw))
+    }
+  }
+  # The subcommand is the first word that is not a global option or the argument of one.
+  sc = 0
+  for (k = cc + 1; k <= nw; k++) {
+    u = unq(w[k])
+    if (u == "") continue
+    if (u ~ /^-/) {
+      if (u == "-C" || u == "-c" || u == "--git-dir" || u == "--work-tree" || u == "--namespace" || u == "--super-prefix" || u == "--config-env" || u == "--attr-source") k++
+      continue
+    }
+    sc = k
+    break
+  }
+  if (sc == 0) return
+  scw = unq(w[sc])
+  scdyn = (dynword(w[sc]) || globword(w[sc]))
+  # git init and git clone copy hooks and config from a template directory into the new repository.
+  if (scw == "init" || scw == "clone" || scdyn) {
+    for (k = sc + 1; k <= nw; k++) {
+      u = unq(w[k])
+      if (u == "--") break
+      if (longopt(u, "template") && length(u) >= 3)
+        found("git " (scdyn ? "with a subcommand built from an expansion" : scw) " " u " copies hooks and config from a template directory into the new repository, and git then runs them. What passes: git init and git clone without --template; the operator sets a template directory")
+    }
+  }
+  # git config: the first word config (or the subcommand, when an expansion could be it) starts its arguments.
+  c1 = 0
+  for (k = cc + 1; k <= nw; k++) if (unq(w[k]) == "config") { c1 = k; break }
+  if (c1 == 0 && scdyn) c1 = sc
+  if (c1 == 0) return
+  rdd = 0
+  for (k = c1 + 1; k <= nw; k++) {
+    u = unq(w[k])
+    if (u == "--") break
+    if (u ~ /^--(get|get-all|get-regexp|get-urlmatch|get-color|get-colorbool|list|unset|unset-all|remove-section)$/ || u == "-l") rdd = 1
+  }
+  for (k = c1 + 1; k <= nw; k++) {
+    u = unq(w[k])
+    if (u ~ /^--(global|system|local|worktree)$/) continue
+    if (u == "get" || u == "list" || u == "unset" || u == "remove-section") rdd = 1
+    break
+  }
+  if (rdd) return
+  # A key is the first operand and a value the second, so an expansion is read as a possible key unless it is the first
+  # operand (judged by the hooksPath rule in scan) or the last one.
+  fnd = 0; last = 0
+  for (k = c1 + 1; k <= nw; k++) {
+    if (unq(w[k]) !~ /^-/) { if (!fnd) fnd = k; last = k }
+  }
+  for (k = c1 + 1; k <= nw; k++) {
+    u = unq(w[k])
+    l = tolower(u)
+    cluster(u, "e", "f")
+    if (l == "edit" || CA_FOUND || (longopt(l, "edit") && length(l) >= 3))
+      found("git config --edit, -e and edit open an editor that can write any key, the program-running ones included. What passes: git config --get, --get-all, --get-regexp, --list, get and list, and git config with a key that runs no program; the operator edits git config")
+    if (l == "rename-section" || (longopt(l, "rename-section") && length(l) >= 4))
+      found("git config rename-section moves the keys of one section into another, so it can turn keys that run nothing into program-running ones (core.pager, filter.NAME.clean and the like). What passes: git config --get, --list, get and list, and git config with a key that runs no program; the operator renames sections")
+    if (u ~ /^-/) continue
+    sub(/^[ \t]+/, "", l)
+    sub(/[ \t]+$/, "", l)
+    if (cfgprog(l)) found("git config names " u " (a set form: any scope, --add, --replace-all, --file or set), " PROGWHY " " PROGPASS)
+    if (k != fnd && k < last && (dynword(w[k]) || globword(w[k])))
+      found("git config has an expansion or glob before its last operand (" u "), which could be a key or file that sets a program-running setting; write the key out. " PROGPASS)
+  }
+}
+
 # rawredirs(): a second pass for a command that holds syntax the scanner does not read, in a command that names no .git.
 # It ignores quoting altogether and records the word after every > as a write target, so a quote opened inside a
 # here-document cannot hide a redirect from the symlink check.
@@ -1586,7 +1859,7 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
     while (j <= nw && w[j] == "") j++
     if (j > nw) continue
     while (j <= nw) {
-      if (w[j] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) { j++; continue }
+      if (w[j] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) { envassign(w[j], "a VAR=value prefix or assignment"); j++; continue }
       if (w[j] == "function") { j += 2; continue }
       if (w[j] in KEYW) { j++; continue }
       break
@@ -1732,6 +2005,10 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
         }
       }
 
+      # Variables that make git run a program or read another config file, assigned as an operand of env, or of export,
+      # declare, typeset, readonly or local (a VAR=value prefix is read where the prefixes are skipped, above).
+      if (name == "env" || name == "export" || name == "declare" || name == "typeset" || name == "readonly" || name == "local") envops(name, w, cc, nw)
+
       if (name == "find") {
         for (k = cc + 1; k <= nw; k++)
           if (unq(w[k]) ~ /^-(exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)$/)
@@ -1851,6 +2128,8 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
             else if (u !~ /^-/) addpath(u)
           }
         }
+        # Program-running config keys (git -c, --config-env, git config, git clone --config) and --template (rule 4).
+        gitprog(w, cc, nw, (sub_c ? kw : 0))
       }
 
       if (name in WRITE) {
@@ -1972,6 +2251,14 @@ BEGIN {
   LITOPT["read"] = "rse"; LITOPT["export"] = ""; LITOPT["unset"] = "fv"
   LITOPT["local"] = "aAgrx"; LITOPT["declare"] = "aAgrx"; LITOPT["typeset"] = "aAgrx"; LITOPT["readonly"] = "aAgrx"
   LITARG = "adinNptu"
+  # BADENV: the variables that make git run a program or read another config file (rule 4). GIT_CONFIG_KEY_n and
+  # GIT_CONFIG_VALUE_n are matched by prefix in envbad. ENVLIST is the same list, for the refusal text; PROGWHY and
+  # PROGPASS are the text of a refused config key.
+  split("GIT_EXTERNAL_DIFF GIT_SSH_COMMAND GIT_SSH GIT_PAGER PAGER GIT_EDITOR EDITOR VISUAL GIT_SEQUENCE_EDITOR GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_TEMPLATE_DIR GIT_ASKPASS SSH_ASKPASS GIT_PROXY_COMMAND GIT_EXEC_PATH", a, " ")
+  for (k in a) BADENV[a[k]] = 1
+  ENVLIST = "GIT_EXTERNAL_DIFF, GIT_SSH_COMMAND, GIT_SSH, GIT_PAGER, PAGER, GIT_EDITOR, EDITOR, VISUAL, GIT_SEQUENCE_EDITOR, GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM, GIT_CONFIG, GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT, GIT_CONFIG_KEY_n, GIT_CONFIG_VALUE_n, GIT_TEMPLATE_DIR, GIT_ASKPASS, SSH_ASKPASS, GIT_PROXY_COMMAND, GIT_EXEC_PATH"
+  PROGWHY = "a git setting that makes git run a program, or read another config file, outside every guard, through a git command the permission rules allow (core.pager, pager.*, core.editor, sequence.editor, core.fsmonitor, core.sshCommand, core.askPass, core.gitProxy, diff.external, diff.*.textconv, diff.*.command, filter.*.clean, filter.*.smudge, filter.*.process, merge.*.driver, credential.helper, gpg.program, include.path, includeIf.*.path, init.templateDir, uploadpack.packObjectsHook, interactive.diffFilter, and the others named in the header)."
+  PROGPASS = "What passes: git config --get, --get-all, --get-regexp, --list, get and list, git with --no-pager, and every key that runs no program; the operator sets these keys"
   split("then do else if elif while until !", a, " ")
   for (k in a) KEYW[a[k]] = 1
   split("for select case done fi esac [ [[", a, " ")
