@@ -4650,6 +4650,83 @@ wg_mutant cdabs -e 's/else if (u !~ \/^\\\/\/) {/else {/'
 WGCA="$WGM"
 expect DENY  "absolute cd counted as relative: cd /tmp && read \"\$v\" is refused again" "$WGCA" "$(wg_bash 'cd /tmp && read "$v" < f' "$TLC3")"
 
+echo "== write-guard.sh: zmodload counts for the relative-cd rule again (step 2.9, review 2.8 C-1 (ii))"
+# zmodload loads zsh modules whose builtins set a variable named by an operand (pcre_match -v NAME), and those builtins
+# are not in the name-setter list, so zmodload is read as a name setter. The mutant drops that one line.
+wg_mutant zmodname -e 's/if (name == "zmodload") setname(/if (0) setname(/'
+WGZM="$WGM"
+wg_flip "L: zmodload zsh/pcre, pcre_match -v, then a relative cd (the review 2.8 case)" "$WGZM" "$TLC3" 'zmodload zsh/pcre; pcre_match -v "$v" x y; cd hooks; cp x pre-commit'
+wg_flip "L: a relative cd, then zmodload (order is not read)" "$WGZM" "$TLC3" 'cd hooks && zmodload zsh/pcre'
+expect_reason "the zmodload refusal names the cd and zmodload" "$WGUARD" "$(wg_bash 'zmodload zsh/pcre; pcre_match -v "$v" x y; cd hooks; cp x pre-commit' "$TLC3")" "a relative cd (cd hooks), which zsh resolves from PWD, and it also holds the builtin zmodload"
+# Over-refusal, kept and named in the header: any zmodload next to a relative cd, whatever module it loads.
+expect_reason "over-refusal pinned: cd hooks && zmodload zsh/datetime" "$WGUARD" "$(wg_bash 'cd hooks && zmodload zsh/datetime' "$TLC3")" "the builtin zmodload (it loads zsh modules"
+expect ALLOW "zmodload next to an absolute cd passes"         "$WGUARD" "$(wg_bash 'zmodload zsh/datetime; cd /tmp' "$TLC3")"
+expect ALLOW "source next to a relative cd still passes"      "$WGUARD" "$(wg_bash 'cd sub && source .venv/bin/activate && pytest' "$TLC3")"
+
+echo "== write-guard.sh: cdable_vars next to a cd or pushd is refused, fail closed (step 2.9, review 2.8 C-2)"
+# With bash cdable_vars or zsh cdablevars on, cd hk goes to the directory held in \$hk, which the guard does not read.
+# Five mutants: the option named in the text, the routes whose name the text does not show (cdvopt), the zsh -m
+# pattern form on its own, the cd found only in the text, and the whole rule.
+wg_mutant cdvtext -e 's/if (index(tcv, "cdablevars") > 0) cdvwhy/if (0) cdvwhy/'
+WGCT="$WGM"
+wg_mutant cdvopt -e 's/if (cdvwhy == "") cdvwhy = what/if (0) cdvwhy = what/'
+WGCO="$WGM"
+wg_mutant cdvm -e 's#u ~ /^\[-+]\[A-Za-z]\*m/) cdvopt#0) cdvopt#'
+WGCM="$WGM"
+wg_mutant cdvcdtext -e 's/if (cdvwhy != "" \&\& (cdseen || tl0/if (cdvwhy != "" \&\& (cdseen || 0 \&\& tl0/'
+WGCX="$WGM"
+wg_mutant cdvrule -e 's/if (cdvwhy != "" \&\& (cdseen/if (0 \&\& (cdseen/'
+WGCR="$WGM"
+# Every spelling of the name: bash and zsh, any case, underscores ignored, a no prefix, quotes and backslashes removed.
+for cdv in 'hk=/p/.git/hooks; shopt -s cdable_vars; cd hk; cp x pre-commit' 'setopt cdablevars; cd hk' \
+           'setopt CDABLEVARS; cd hk' 'setopt CD_ABLE_VARS; cd hk' 'setopt "cdable"_vars; cd hk' 'setopt cdable\_vars; cd hk' \
+           'unsetopt nocdablevars; cd hk' 'set -o cdablevars; pushd hk' 'cd hk; zsh -c "setopt cdablevars"'; do
+  wg_flip "cdable_vars named: $cdv" "$WGCT" "$TLC3" "$cdv"
+  expect DENY "whole rule present: $cdv" "$WGUARD" "$(wg_bash "$cdv" "$TLC3")"
+  expect ALLOW "whole rule deleted: $cdv" "$WGCR" "$(wg_bash "$cdv" "$TLC3")"
+done
+# The routes whose option name the text does not show: an expansion or glob where the name would be, the zsh -T letter,
+# setopt -m patterns, an assignment to the zsh options array.
+for cdv in 'shopt -s "$o"; cd hk' 'builtin shopt -s "$o"; cd hk' 'setopt $o; cd hk' 'set -o $o; cd hk' 'set $f; cd hk' \
+           'setopt -T; cd hk' 'command setopt -T; cd hk' 'unsetopt +T; cd hk' 'set -T; cd hk' 'set +T; cd hk' \
+           'options[$o]=on; cd hk' 'options=x; cd hk'; do
+  wg_flip "cdable_vars by a route the text does not name: $cdv" "$WGCO" "$TLC3" "$cdv"
+done
+wg_flip "zsh setopt -m reads names as patterns" "$WGCM" "$TLC3" "setopt -m 'cd*'; cd hk"
+wg_flip "a cd found only in the text (eval with quoted code)" "$WGCX" "$TLC3" 'shopt -s cdable_vars; eval "cd hk"'
+# Each refusal names its trigger.
+expect_reason "cdable_vars refusal names the option in the text" "$WGUARD" "$(wg_bash 'shopt -s cdable_vars; cd hk' "$TLC3")" "the shell option cdable_vars (cdablevars in zsh) in its text, and also a cd or pushd"
+expect_reason "cdable_vars refusal names shopt \$o"   "$WGUARD" "$(wg_bash 'shopt -s "$o"; cd hk' "$TLC3")" "shopt \$o (it may turn on cdable_vars)"
+expect_reason "cdable_vars refusal names setopt -T"   "$WGUARD" "$(wg_bash 'setopt -T; cd hk' "$TLC3")" "setopt -T (it may turn on cdable_vars)"
+expect_reason "cdable_vars refusal names setopt -m"   "$WGUARD" "$(wg_bash "setopt -m 'cd*'; cd hk" "$TLC3")" "setopt -m (option names read as patterns)"
+expect_reason "cdable_vars refusal names options[...]" "$WGUARD" "$(wg_bash 'options[$o]=on; cd hk' "$TLC3")" "an assignment to the zsh options array"
+expect_reason "cdable_vars refusal gives the advice"  "$WGUARD" "$(wg_bash 'setopt cdablevars; cd hk' "$TLC3")" "Leave the option alone in a command that changes directory"
+# Over-refusals, kept and named in the header as limitations. Each is pinned with its reason, so a change shows.
+expect_reason "over-refusal pinned: shopt -u cdable_vars next to a cd" "$WGUARD" "$(wg_bash 'shopt -u cdable_vars; cd x' "$TLC3")" "the shell option cdable_vars (cdablevars in zsh) in its text"
+expect_reason "over-refusal pinned: bash set -T next to a cd"         "$WGUARD" "$(wg_bash 'set -T; cd x' "$TLC3")" "set -T (it may turn on cdable_vars)"
+expect_reason "over-refusal pinned: set \"\$@\" next to a cd"         "$WGUARD" "$(wg_bash 'set "$@"; cd x' "$TLC3")" "set \$@ (it may turn on cdable_vars)"
+expect_reason "over-refusal pinned: options[x]=1 next to a cd"        "$WGUARD" "$(wg_bash 'options[x]=1; cd x' "$TLC3")" "an assignment to the zsh options array (options[x]=1)"
+expect_reason "over-refusal pinned: options=x next to a cd"           "$WGUARD" "$(wg_bash 'options=x; cd x' "$TLC3")" "an assignment to the zsh options array (options=x)"
+expect_reason "over-refusal pinned: options=(a b) next to a cd (the ( rule)" "$WGUARD" "$(wg_bash 'options=(a b); cd x' "$TLC3")" "uses syntax the guard does not read (a ( or )"
+expect_reason "over-refusal pinned: text naming cdable_vars next to a cd" "$WGUARD" "$(wg_bash 'grep cdable_vars f; cd x' "$TLC3")" "the shell option cdable_vars (cdablevars in zsh) in its text"
+expect_reason "over-refusal pinned: setopt -m with any pattern next to a cd" "$WGUARD" "$(wg_bash "setopt -m 'auto*'; cd x" "$TLC3")" "setopt -m (option names read as patterns)"
+# What passes: the option with no cd, other options next to a cd, set -- with an expansion.
+expect ALLOW "shopt -s cdable_vars with no cd passes"   "$WGUARD" "$(wg_bash 'shopt -s cdable_vars' "$TLC3")"
+expect ALLOW "set -- \"\$@\" next to a cd passes"        "$WGUARD" "$(wg_bash 'set -- "$@"; cd x' "$TLC3")"
+expect ALLOW "setopt autocd next to a cd passes"        "$WGUARD" "$(wg_bash 'setopt autocd; cd x' "$TLC3")"
+expect ALLOW "shopt -s nullglob next to a cd passes"    "$WGUARD" "$(wg_bash 'shopt -s nullglob; cd x' "$TLC3")"
+expect ALLOW "set -e next to a cd passes"               "$WGUARD" "$(wg_bash 'set -e; cd x' "$TLC3")"
+expect ALLOW "set -o pipefail next to a cd passes"      "$WGUARD" "$(wg_bash 'set -o pipefail; cd x' "$TLC3")"
+expect ALLOW "options=x with no cd passes"              "$WGUARD" "$(wg_bash 'options=x; ls' "$TLC3")"
+
+echo "== write-guard.sh: header claims checked by probe (step 2.9, review 2.8 W-1 and C-3)"
+# Accepted by the operator (2026-12-15, CDPATH; 2026-12-16, C-3). Pinned as ALLOW so the header and the code agree; a
+# change that closes either route makes these fail, and the header is updated with it.
+expect ALLOW "accepted: CDPATH=/p/.git cd hooks is not refused"  "$WGUARD" "$(wg_bash 'CDPATH=/p/.git cd hooks' "$TLC3")"
+expect_reason "a name setter next to a relative cd is refused, CDPATH included" "$WGUARD" "$(wg_bash 'v=CDPATH; read "$v" < f; cd hooks' "$TLC3")" "a relative cd (cd hooks)"
+expect ALLOW "accepted: a ~ redirect found only by the second pass, next to a name setter" "$WGUARD" "$(wg_bash "read \"\$v\" < f; cat <<E${NL}'${NL}E${NL}echo x > ~/pre-commit${NL}# '" "$TLC3")"
+expect DENY  "control: the same redirect read by the main scan is refused" "$WGUARD" "$(wg_bash 'read "$v" < f; echo x > ~/pre-commit' "$TLC3")"
+
 echo "== orchestrator-guard.sh and write-guard.sh on the same curl command (N2): the QA reachability check passes both"
 # wg_cross <orch want> <write want> <command>: the same orchestrator call (no agent_id) through both guards. A Bash call
 # runs only when every hook allows it, so the reachability check needs ALLOW from both.
