@@ -245,7 +245,7 @@ V1 and V2 are name and pronoun greps for the harness maintainers and are not rep
   | Hook | Registered on | A syntax error stops |
   |------|---------------|----------------------|
   | `orchestrator-guard.sh` | `Edit`, `Write`, `MultiEdit`, `NotebookEdit`, `Bash` | every call of those tools |
-  | `qa-guard.sh` | `Write`, `Edit`, `mcp__.*` | every `Write`, `Edit` and MCP call |
+  | `qa-guard.sh` | `Write`, `Edit`, `mcp__.*` | every `Write`, `Edit`, `MultiEdit` and `NotebookEdit` call, and every MCP call (the matcher is not anchored, so `Edit` also matches `MultiEdit` and `NotebookEdit`) |
   | `push-guard.sh` | `Bash` | every `Bash` call |
   | `gh-guard.sh` | `Bash` | every `Bash` call |
   | `write-guard.sh` | `Edit`, `Write`, `MultiEdit`, `NotebookEdit`, `Bash` | every call of those tools; its entry also sets `"onFailure": "block"`, which covers the timeout and crash cases too |

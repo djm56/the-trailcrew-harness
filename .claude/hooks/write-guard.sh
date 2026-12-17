@@ -68,8 +68,10 @@
 #       or a git command that writes a named path. A relative target in a .git directory names no .git, so the
 #       directory is judged instead. A cd behind a wrapper is read as a cd: command cd, builtin cd and time cd move
 #       the shell, and a cd after any other wrapper word in the list below is read the same way (it runs an external
-#       cd that moves nothing, so this over-refuses), as is a cd among the plain words of eval (eval cd link). A cd
-#       inside a runner's quoted code (sh -c '...', eval '...') is not read; see Known limitations. The Bash tool keeps its working directory between calls, so a cd .git/hooks in
+#       cd that moves nothing, so this over-refuses), as is a cd among the plain words of eval (eval cd link). zsh
+#       chdir is the same builtin as cd and is read as a cd everywhere in this file that a cd is read (chdir
+#       .git/hooks, command chdir link, the tilde, HOME/PWD and cdable_vars rules); "cd" in the text below covers
+#       chdir. A cd inside a runner's quoted code (sh -c '...', eval '...') is not read; see Known limitations. The Bash tool keeps its working directory between calls, so a cd .git/hooks in
 #       one call makes the next call's cp x pre-commit the thing refused.
 #     - a write-capable command's target resolves, through an existing symlink, into a .git directory (the
 #       physical check above, run on every target and redirect target the scanner collects, whether or not the
@@ -268,16 +270,170 @@
 #     needs test -ef, which dash, bash, busybox sh, ksh and zsh have; a shell without it makes the check pass.
 #   - cd. A relative target after a cd is judged against each cd directory, read against .cwd and against the cd
 #     before it, and a cd behind a wrapper (command cd, builtin cd, time cd) or spelled with a backslash (\cd,
-#     \builtin cd) is read as a cd. Not followed: a cd
+#     \builtin cd) is read as a cd, and so is zsh chdir in each of those spellings. Not followed: a cd
 #     whose target is an expansion or a glob (refused in a command that names .git), cd - and popd, a CDPATH entry,
-#     a bare cd (to $HOME) and cd ~user/... (a word starting ~ other than ~ and ~/ is read as a relative name), and a
-#     cd inside a runner's inline code (above). A chain of cds that branch through subshells is read as one chain,
-#     which may judge more directories than the shell enters but not fewer.
+#     a bare cd (to $HOME), and a cd inside a runner's inline code (above). A cd to ~user, ~- or a directory-stack
+#     form is not followed either, and a command that writes after one is refused (see the tilde rule below). A
+#     chain of cds that branch through subshells is read as one chain, which may judge more directories than the
+#     shell enters but not fewer.
+#   - The tilde rule, for write and link/move targets, sources and cd targets. The prefix of a word is the text up to
+#     its first unquoted slash, or the whole word. When no character of the prefix is quoted or escaped: ~ and ~/x
+#     are HOME; ~+ and ~+/x are the working directory (read as . and ./x, so a cd before it moves them too); any
+#     other prefix (~user, ~-, ~N, ~+N, ~-N) is a folder the guard cannot know, so a write-capable command or
+#     redirect, or a link/move, with such a target or source is refused (every word of dd, tar, curl, tee and the
+#     other every-word writers is a target, and every word of ln, mv and a cp -l source is a source, so a read operand
+#     such as dd if=~bob/x of=y is refused too), and so is a command that writes after a cd to one. A read by a
+#     command that is not a writer (cat ~user/x) passes. When any character of the prefix is quoted or escaped
+#     (\~/x, ~\/x, ~'/x', ~"/x", '~'/x, "~"/x) the shell does not expand it and writes ./~..., which the guard reads
+#     as that relative path. A quote after the first unquoted slash (~/'x', ~/"x") leaves the prefix unquoted, so it
+#     is still HOME. ~+ is read as the guard sees the working directory, which is the .cwd of the call and the cd
+#     directories before it; it is exact only when the command does not set PWD (see the next two items). A file-tool
+#     path is not shell-expanded: only ~ and ~/ are read there, as HOME.
+#   - A tilde after = or :. The shell expands a tilde after the first = or after a : only in some words (an
+#     assignment-like word such as b=~/x, and not --target-directory=~/x or dd of=~/x, which are passed as text),
+#     and what it does depends on the command and the shell. The guard does not decide. A write target, a link or
+#     move source or a cd or pushd target whose word holds an unquoted ~ right after an = or a : anywhere in it is
+#     refused, for every write-capable command and redirect. A quoted ~ after the = (--opt='~/x') is the literal
+#     text, and passes. A word that merely holds a ~ after an = in a read-only command (echo a=~/x) passes.
+#   - HOME, PWD and OLDPWD. The guard resolves some words through HOME, PWD and OLDPWD as they are in its own
+#     environment, so a command that sets one of them first (HOME=/p/.git/hooks; cp x ~/pre-commit) would be read
+#     wrongly. What the guard resolves that way:
+#       R. a ~ word in a place it resolves: a write or redirect target, a link or move source, a cd or pushd target, or a
+#          path word of a git subcommand that writes (~ and ~/x are HOME, ~+ is PWD). A ~ in a read operand (cat ~/x,
+#          an input redirect < ~/list) is not resolved, and does not count;
+#       E. a cd or pushd that reads a variable or the directory stack: a bare cd or pushd (HOME, or the stack), cd -
+#          (OLDPWD), cd -N or +N, a cd with two directory words (zsh replaces text in PWD), and a cd to an expansion or
+#          a glob;
+#       L. a cd or pushd to a relative literal directory (cd sub, cd ../x). zsh builds it from PWD; bash, dash and
+#          busybox sh build it from the working directory and ignore PWD (checked on 2026-12-15; zsh was not installed
+#          to check, and is read from its source). A cd to an absolute literal directory reads none of the three.
+#     The setters, sorted by what they can do:
+#       a. name setters, which set a variable whose name is text the guard does not read: a command word (also one after
+#          a wrapper such as command or builtin, and after eval) that is read, mapfile, readarray, declare, typeset,
+#          local, export, readonly, unset or getopts, or the zsh vared, zparseopts, zstyle, sysread, zstat or strftime;
+#          printf, wait or print followed by an option other than --, an expansion or a glob (printf -v, wait -p, print
+#          -v); and ${...} that can assign a string or holds a nested expansion (any = ! ( $ or backtick in it, such as
+#          ${x:=v}, ${!v:=v} or a zsh ${(P)v}). Not a name setter: read, export, local, declare, typeset, readonly and
+#          unset when every word after the builtin is plain, that is a name with no quote, expansion or glob in it
+#          (X, X=value, X+=value; the value may hold anything), --, or an option from a short list that sets no other
+#          name (read -r -s -e, read -d -i -n -N -p -t -u with an argument that holds no expansion, read -a NAME;
+#          declare, typeset, local and readonly -a -A -g -r -x; unset -f -v). Such a command sets only the names it
+#          shows, and rule 1 judges those. declare -n, declare -i, zsh read -A and anything not on that list stay name
+#          setters. This is an allowlist of plain forms, not a list of bad spellings. zmodload is a name setter too (see
+#          b).
+#       b. code setters, which run code the guard does not read: source, ., trap, enable, compgen and zmodload; eval
+#          with a quoted or escaped word after it (eval with plain words, such as eval cd src, is read as a command); a
+#          command word that is an expansion or a glob, or an expansion or glob after a wrapper ($c ..., builtin "$c"
+#          ...), which takes in an array element assignment (a[SUBSCRIPT]=x, whose [ makes it a glob command word).
+#          zmodload is read as a name setter as well: the zsh modules it loads add builtins that set a variable named
+#          by an operand (zsh/pcre pcre_match -v NAME, for one), and those builtins run as plain words the guard reads
+#          but does not list. So zmodload counts for L, as it did before step 2.7 (review 2.8 C-1). This over-refuses:
+#          a relative cd next to any zmodload is refused, whatever module it loads (cd hooks && zmodload zsh/datetime).
+#       c. arithmetic, which assigns integers: let, (( )) and a C-style for, $(( )), $[ ], a [[ ]] that holds -eq, -ne,
+#          -lt, -le, -gt or -ge or a word with a [, and ${...} with an offset or subscript (${x:N}, ${a[N]}).
+#       ${...} that only reads (${#x}, ${x%y}, ${x##y}, ${x/a/b}, ${x:-y}, ${x^^}, with no nested expansion) sets
+#       nothing and is not a setter.
+#     The rules:
+#       1. With a tilde word anywhere (a word that starts with an unquoted ~ or has one right after an = or a :) or any
+#          cd or pushd: refused when a word names HOME, PWD or OLDPWD literally as a name it may set: a word that starts
+#          with the name and then = or += or [ (a VAR= prefix or standalone assignment, export HOME=x, let HOME=1, a
+#          quoted "HOME=x"), the bare name as a whole word (for HOME in, read HOME, printf -v HOME, unset HOME, getopts x
+#          HOME, mapfile HOME), or -vHOME.
+#       2. With R or E: refused when the command holds a setter of any kind (a, b or c). With L: refused when it holds a
+#          name setter (a), zmodload included. The other code setters and arithmetic do not count for L. The reason the
+#          other code setters do not count for L is that each runs code the guard does not read, and that code can cd
+#          into .git by itself, which the guard does not see whatever the cd that follows (see Runner code given inline,
+#          A program run from disk, and Text scanning): source and . run a file; trap sets code that runs later; eval
+#          with quoted code runs that code; a command word that is an expansion or a glob may be any builtin; bash
+#          enable -f loads a builtin from a shared library, whose loading runs its code; bash compgen -C runs a command
+#          and compgen -F runs a shell function. enable without -f and compgen without -C or -F run no code and are
+#          counted all the same (an over-refusal for R and E). enable -f also adds a builtin, as zmodload does, and that
+#          builtin may set a variable named by an operand (the bash 5.3 documentation gives compgen -V NAME, which sets
+#          one too; 5.2 was the bash installed when this was written, and has no -V); neither is counted
+#          for L, because L is a zsh route (bash builds a relative cd from the working directory, not from PWD, see L
+#          above) and zsh has neither enable -f nor compgen (a compgen defined by zsh bashcompinit is a shell function,
+#          read like any other command word). The reason does not hold for zmodload, whose risk is the builtins it adds
+#          to zsh, run as plain words after it; that is why zmodload is a name setter. Arithmetic in the command text assigns integers only (review W-1,
+#          recorded). Code and arithmetic setters still count for R and E, where spelling the path out costs little.
+#       3. With a ~ anywhere in the text: refused when the command holds syntax the guard does not read in full (a
+#          command substitution, a group, a here-document) and its text holds HOME or PWD anywhere (as a substring:
+#          OLDPWD and XDG_CONFIG_HOME match too).
+#     A write is not needed to refuse. The order of the words is not read: a setter after the ~ word or cd counts as one
+#     before it (cd ~/x && source env.sh is refused), since a loop or a function can run the ~ word after the setter.
+#     The refusal names the ~ word or the cd and the setter it found, and says what works when variables do not carry
+#     from one Bash call to the next: the path spelled out in full, absolute paths or the command's own directory
+#     option (git -C DIR, make -C DIR, npm --prefix DIR) in place of the cd, or a VAR=value prefix on the command.
+#     What passes: cd sub && source .venv/bin/activate && pytest, cd sub && export X=1 && make, ls | while read -r l;
+#     do ...; done < ~/list, cd repo && [[ $(wc -l < f) -gt 0 ]], cd sub && echo ${#x} $(( n + 1 )), echo ${#x} ~/f,
+#     cd /abs && read "$v", cp x ~/f, cd ~/x && export X=1, cp x ~/backup-$(date +%F), and quoted text that only
+#     mentions HOME. What is still refused, and why: a resolved ~ word or an E cd next to any setter (source ./env.sh;
+#     cp x ~/f, cd ~/x && source env.sh, echo $(( n + 1 )); cp x ~/f, source ./env.sh; cd -), because the guard reads
+#     where it leads from its own HOME, PWD or OLDPWD, which the setter may have changed; and a relative cd next to a
+#     name setter (v=PWD; read "$v" < f; cd sub, cd sub && printf -v "$v" %s x, cd sub && declare -n r=PWD), because
+#     zsh builds that cd from PWD, which the name setter may have set.
+#     Not seen by these rules:
+#       - Accepted by the operator, 2026-12-15 (review 2.6 C-1). An alias (bash with expand_aliases, zsh by default):
+#         alias h=QUOTED-CODE then h runs code the guard does not read as a plain command word, and the guard does not
+#         read an alias defined in the same command either, so h is judged as an unknown command. The zsh precommand
+#         modifiers noglob and nocorrect are not in the wrapper list, so the setter after them is not read as a command
+#         word (v=HOME; noglob printf -v "$v" %s /p/.git/hooks; cp x ~/pre-commit). zsh emulate MODE -c CODE runs CODE,
+#         and the zsh integer and float builtins are not setters here. Each can set HOME to any string next to a ~
+#         target, and is not refused.
+#       - Accepted by the operator, 2026-12-15 (review 2.6 C-2). CDPATH. A relative cd that CDPATH redirects is not
+#         followed. CDPATH set by a literal assignment (CDPATH=$(cat /tmp/p) cd hooks && cp x pre-commit, CDPATH=/p/.git
+#         cd hooks), or by a code or arithmetic setter next to a relative cd (source ./env.sh; cd hooks), is not
+#         refused. A name setter next to a relative cd is refused by rule 2 (L) whatever name it sets, CDPATH included
+#         (v=CDPATH; read "$v" < f; cd hooks is refused).
+#       - Accepted by the operator, 2026-12-16 (review 2.8 C-1 (i) and C-3). The guard resolves ~ and cd from its own
+#         environment, and shell state changed by routes it does not read is not seen. Two such routes: the zsh
+#         builtins that set a variable named by an operand and are not in the name-setter list (zformat -f,
+#         zregexparse, getln, pcre_match -v, zselect -a, zsystem flock -f, zgetattr, zpty -r), which zsh can load
+#         without zmodload; and a ~ redirect target found only by the second pass (rawredirs, after a heredoc or other
+#         syntax the main scan does not read in full), which is not recorded as a resolved ~ word (R), so a name setter
+#         next to it passes. Each can set HOME or PWD next to a ~ word or a relative cd, and is not refused.
+#       - Recorded (review 2.6 W-1), not closed: arithmetic routes the arithmetic list above does not name (a [[ ]]
+#         split across && or a parenthesis, a quoted subscript, test -v, PS4 with set -x). They assign integers only.
+#       - Also not seen: an assignment made in the shell startup files, or by a function or alias defined there, or
+#         through a variable that holds the integer attribute from them; and popd, which moves to a directory the guard
+#         does not follow. cdable_vars is refused, under its own rule (next item).
+#   - cdable_vars. With bash shopt -s cdable_vars or zsh setopt cdablevars on, a cd to a word that is not a directory
+#     goes to the directory held in the variable of that name (hk=/p/.git/hooks; shopt -s cdable_vars; cd hk; cp x
+#     pre-commit), which the guard does not read. A command that holds a cd, chdir or pushd (read as a command, or the
+#     word cd, chdir or pushd anywhere in its text) is refused, fail closed, when:
+#       - its text names the option as zsh reads option names: any case, underscores ignored, with or without a no
+#         prefix, quotes and backslashes removed (cdable_vars, CDABLEVARS, CD_ABLE_VARS, NO_CDABLE_VARS, "cdable"_vars),
+#         through shopt -s, setopt, unsetopt, set -o or anything else, including to turn it off; or
+#       - an expansion or a glob stands where the option name would be: a word after shopt, setopt or unsetopt, the
+#         word after set -o or +o, or any set word before its first operand or -- (set $f); or
+#       - it uses the zsh single letter for the option: a word to set, setopt or unsetopt that starts with - or + and
+#         holds a T anywhere after it (-T, +T, and clusters such as -0T, -1T or +2T: the zsh single-letter options
+#         include the digits -0 to -9, and zsh warns about a letter it does not know and reads the cluster on); or
+#       - it uses zsh setopt or unsetopt -m, read the same way (-m, -0m: option names read as patterns, setopt -m
+#         'cd*'); or
+#       - it assigns to the zsh options array: options[NAME]=on, options=x, or zsh set -A or +A with options as the
+#         array name (set -A options NAME on, set +A options ..., set -Aoptions ..., and a cluster such as -sA). The
+#         set loop stops at the first operand, the first word that does not start with - or +. The word after a bare -A
+#         or +A is such a word, so the loop used to stop at options and never see the assignment (review 2.10 C-2). It
+#         is now read as the array name: options there, or an expansion or a glob (set -A "$n" ...), is refused. The
+#         words after the array name are its values; they are not read as options, and reading stops there.
+#         options=( ... ) and options+=( ... ) next to a cd are refused before this rule is reached, and not by it:
+#         the guard reads a ( right after a word character as a glob group that may hold any text (glob_names_git), so
+#         the text after the = could match .git; that sets the trigger "it has a glob that could match .git", and in a
+#         command read in full the ( is syntax the guard does not read. That refusal names the ( and not cdable_vars.
+#     The refusal names what it found. It over-refuses, fail closed, and each of these is pinned by a test: shopt -u
+#     cdable_vars next to a cd, bash set -T (functrace) next to a cd, set "$@" next to a cd, setopt -m with any
+#     pattern next to a cd, an assignment to a variable named options next to a cd (options[x]=1, options=x, set -A
+#     options x in bash or ksh), a set or setopt cluster that holds a T anywhere (set -ATargets x names an array
+#     Targets in zsh and is refused), and any text that mentions cdablevars (grep cdable_vars f; cd x). Not seen: the option turned on by code the guard does not read
+#     (source, a startup file, eval with quoted code spelling the name with an expansion inside it, emulate), which is
+#     the runner and program-from-disk limitation above, and a cd that code of that kind runs.
 #   - Globs and expansions in write targets are judged only in a command that names .git. cp x */pre-commit in a
 #     repository where a directory is a symlink into .git is not seen.
 #   - A heredoc whose body holds an unbalanced quote, in a command that names no .git, can hide a later redirect from
-#     the main scan. The second pass, which ignores quoting, still reads every > target, so only a write that is not
-#     a redirect (cp x link/pre-commit after such a heredoc) is missed.
+#     the main scan. The second pass, which ignores quoting, still reads every > target for the symlink check, so a
+#     write that is not a redirect (cp x link/pre-commit after such a heredoc) is missed. A ~ target that only the
+#     second pass finds is not recorded as a resolved ~ word (R) for the HOME, PWD and OLDPWD rules, so a name setter
+#     next to it is not refused there (accepted by the operator, 2026-12-16, review 2.8 C-3; see above).
 #   - Hook configuration reached by another route is not closed: include.path and includeIf in git config (the
 #     included file can set hooksPath), GIT_CONFIG_GLOBAL and GIT_CONFIG_SYSTEM pointing at a file the agent wrote, a
 #     git init --template or init.templateDir (reinitialising a repository copies hooks from the template), and
@@ -573,6 +729,7 @@ in_git() {
   ig="$1"
   IG_WHY=""
   case "$ig" in
+    "~") ig="$HOME" ;;
     "~/"*) ig="$HOME/${ig#\~/}" ;;
   esac
   case "$ig" in
@@ -644,8 +801,16 @@ function lowq(s) {
   return tolower(s)
 }
 
-# unq(s): the text the shell would pass for one skeleton word. Quote markers become the quoted text.
-function unq(s,   out, p, q) {
+# unq(s): the text the shell would pass for one skeleton word. Quote markers become the quoted text. The shell reads a
+# leading ~ as a tilde prefix only when no character of the prefix is quoted or escaped; the prefix runs up to the
+# first unquoted slash, or to the end of the word. So \~/x, ~\/x, ~"/x" and "~"/x all write ./~..., not HOME: such a
+# word that then starts with ~ is returned as ./~... so the caller reads a relative path and not HOME. A quote after
+# the first unquoted slash (~/"x") leaves the prefix unquoted, so that word is still HOME.
+function unq(s,   out, p, q, lead, pre, e) {
+  pre = s
+  e = index(pre, "/")
+  if (e > 0) pre = substr(pre, 1, e - 1)
+  lead = (index(pre, "\001") > 0)
   out = ""
   while ((p = index(s, "\001")) > 0) {
     q = index(s, "\002")
@@ -653,7 +818,9 @@ function unq(s,   out, p, q) {
     out = out substr(s, 1, p - 2) QT[substr(s, p + 1, q - p - 1)]
     s = substr(s, q + 1)
   }
-  return out s
+  out = out s
+  if (lead && substr(out, 1, 1) == "~") out = "./" out
+  return out
 }
 
 # qdyn(s): true when a double-quoted part of the word holds an expansion ($).
@@ -961,6 +1128,128 @@ function dollar_len(c, i,   nx, rest, q) {
   return 0
 }
 
+# cplxexp(c, i): the $ at c[i] starts an expansion the guard does not read. Records it for the setter rule (rule 2 at
+# the end of BEGIN) by what it can assign:
+#   - $(( )) and $[ ]: arithmetic, which assigns integers (with v=HOME, $(( $v = 1 )) sets HOME to 1). setany.
+#   - ${...} whose body holds = ! ( $ or a backtick, or has no closing brace: it can assign a string (${x:=v}, ${!v:=v},
+#     a zsh flag such as ${(P)v}) or holds a nested expansion the guard does not read. setname.
+#   - ${...} with an offset or a subscript (${x:N}, ${a[N]}, a zsh modifier ${x:h}): arithmetic. setany.
+#   - ${...} that only reads a value (${#x}, ${x%y}, ${x##y}, ${x/a/b}, ${x:-y}, ${x^^}, ${x,,} with no nested
+#     expansion in it): nothing.
+# A command substitution $( ) runs in a subshell and sets nothing here, so it is not recorded.
+# Params: c, the command text; i, the index of the $. Returns nothing. Side effects: setany or setname.
+function cplxexp(c, i,   nx, q, body, shown) {
+  nx = substr(c, i + 1, 1)
+  if (substr(c, i + 1, 2) == "((") { setany("arithmetic in $(( ))"); return }
+  if (nx == "[") { setany("arithmetic in $[ ]"); return }
+  if (nx != "{") return
+  q = index(substr(c, i + 2, 4096), "}")
+  if (q == 0) { setname("a ${ with no closing brace"); return }
+  body = substr(c, i + 2, q - 1)
+  if (body ~ /^#?([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?$!-])$/) return
+  # A [ or a backslash is tested with index, not inside a bracket expression, where [= and [: have a meaning of their own.
+  if (index(body, "[") == 0 && index(body, "\\") == 0 && body ~ /^([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*])(%%?|##?|\/\/?|\^\^?|,,?|:?[-+?])[^$`(){}=!:]*$/) return
+  # The body is shown in the refusal, on one line and at most 40 characters long.
+  shown = substr(body, 1, 40)
+  gsub(/[\n\t]/, " ", shown)
+  if (body ~ /[=!($`]/) { setname("${" shown "} (it can assign a string, or holds a nested expansion)"); return }
+  setany("arithmetic in ${" shown "} (an offset or a subscript)")
+}
+
+# setany(what): the command holds a setter of any kind (rule 2 at the end of BEGIN): something that can set a variable
+# whose name the guard does not read, whether by name, by running code or by arithmetic. what names it for the refusal;
+# the first one found is kept. Side effects: the globals nsetter and swhy.
+function setany(what) {
+  if (!nsetter) swhy = what
+  nsetter = 1
+}
+
+# setname(what): the command holds a name setter (rule 2): a builtin or an expansion that sets a variable named by text
+# the guard does not read, without running code (read "$v", printf -v "$v", declare -n, ${!v:=x}). A name setter is a
+# setter of any kind too. Side effects: the globals nname and nwhy, and those of setany.
+function setname(what) {
+  setany(what)
+  if (!nname) nwhy = what
+  nname = 1
+}
+
+# tilderes(what): the guard resolves a ~ word (a write or redirect target, a link or move source, a cd target, a path
+# word of a git subcommand that writes) through HOME or PWD in its own environment. what names it for the refusal.
+# Side effects: the globals tres and rwhy.
+function tilderes(what) {
+  if (!tres) rwhy = what
+  tres = 1
+}
+
+# cdvar(what): the command has a cd or pushd that reads a variable or the directory stack (a bare cd, cd -, cd -N or
+# +N, a cd with two directory words, a cd to an expansion or glob). Side effects: the globals cdenv and cvwhy.
+function cdvar(what) {
+  if (!cdenv) cvwhy = what
+  cdenv = 1
+}
+
+# cdvopt(what): the command may turn on bash cdable_vars or zsh cdablevars by a route whose option name the guard
+# cannot read in the text (an expansion or a glob where the name would be, the zsh -T letter, an assignment to the zsh
+# options array). what names it for the refusal; the first one found is kept. Side effect: the global cdvwhy.
+function cdvopt(what) {
+  if (cdvwhy == "") cdvwhy = what " (it may turn on cdable_vars)"
+}
+
+# litset(name, cc, nw): the setter builtin name, the command word at w[cc], sets only the names its words show. True
+# when every later word of the simple command is one of:
+#   - an operand whose name part (the text before the first =, or before += , or the whole word) is a plain identifier
+#     written with no quote, backslash, expansion or glob (X, X=value, X+=value; the value is not read, since it
+#     cannot change which name is set);
+#   - --, after which every word is an operand;
+#   - an option cluster whose letters are all in LITOPT[name]; for read, a letter in LITARG takes an argument (the
+#     rest of the cluster, or the next word), which must hold no expansion or glob, and -a takes a plain identifier.
+# The names such a command sets are exactly the words it shows, and rule 1 judges those for HOME, PWD and OLDPWD.
+# Anything else (an expansion in a name, declare -n, declare -i, an unknown option, zsh read -A) is not plain, and the
+# builtin is a name setter. This is an allowlist: a form not described here is never plain.
+# Params: name, the builtin; w, the words of the simple command (skeleton form); cc, the index of the builtin in w; nw,
+# the number of words. Returns 1 or 0. Side effects: none.
+function litset(name, w, cc, nw,   k, u, raw, ops, p, ch, pend, nm) {
+  if (!(name in LITOPT)) return 0
+  ops = 1; pend = ""
+  for (k = cc + 1; k <= nw; k++) {
+    raw = w[k]
+    if (raw == "") continue
+    # An option, an option argument or a name part with an expansion or a glob is not plain. A value may hold one: it
+    # cannot change which name is set, and an expansion in it that assigns is recorded on its own (cplxexp).
+    nm = raw
+    sub(/\+?=.*/, "", nm)
+    if (dynword(nm) || globword(nm)) return 0
+    u = unq(raw)
+    if (pend != "") {
+      if (pend == "a" && u !~ /^[A-Za-z_][A-Za-z0-9_]*$/) return 0
+      pend = ""
+      continue
+    }
+    if (ops && u == "--") { ops = 0; continue }
+    if (ops && u ~ /^-/) {
+      if (raw != u) return 0
+      for (p = 2; p <= length(u); p++) {
+        ch = substr(u, p, 1)
+        if (index(LITOPT[name], ch) > 0) continue
+        if (name == "read" && index(LITARG, ch) > 0) {
+          if (p < length(u)) {
+            if (ch == "a" && substr(u, p + 1) !~ /^[A-Za-z_][A-Za-z0-9_]*$/) return 0
+            break
+          }
+          pend = ch
+          break
+        }
+        return 0
+      }
+      continue
+    }
+    nm = raw
+    sub(/\+?=.*/, "", nm)
+    if (nm !~ /^[A-Za-z_][A-Za-z0-9_]*$/) return 0
+  }
+  return 1
+}
+
 # brace_len(c, i): the length to take at an expansion the guard does not read, in a tolerant scan: all of ${...} up to its
 # closing brace when there is one, so that the # in ${#x} is not read as the start of a comment, else 1.
 function brace_len(c, i,   q) {
@@ -1013,9 +1302,37 @@ function addpath(u) {
   SEEN[u] = 1; np++; PATHS[np] = u
 }
 
+# tildeword(raw): the skeleton word raw holds an unquoted ~ at its start, or right after an = or a : anywhere in it. A
+# quoted or escaped ~ is inside a quote marker in the skeleton, so it is not seen here.
+function tildeword(raw) { return (raw ~ /(^|[=:])~/) }
+
+# eqtilde(raw, what): refuses the skeleton word raw when it holds an unquoted ~ right after an = or a : (--opt=~/x,
+# dd of=~/x, b=~/x, x:~/y). Bash expands such a tilde in some words and not in others (an assignment-like word, a
+# word after a colon, a --opt=value word that is not an assignment), and which one it is depends on the command and the
+# shell options. The guard does not decide; it refuses every write target, link or move source and cd target that
+# has one. A quoted ~ after the = (--opt=QUOTED ~/x) is a literal and passes.
+function eqtilde(raw, what) {
+  if (raw ~ /[=:]~/)
+    found(what " (" unq(raw) ") with an unquoted ~ right after an = or a : in the word. The shell may expand that tilde to HOME or to another folder, or may leave it as text, depending on the command, and the guard does not decide which; spell the path out in full, or quote the ~ if it is meant literally")
+}
+
+# homename(u): the unquoted text u of one word names HOME, PWD or OLDPWD literally, as something the command may set: a
+# word that starts with the name and then = or += or [ (HOME=x, export HOME=x, PWD[0]=x, a quoted export "HOME=x"),
+# the bare name as the whole word (for HOME in, read HOME, printf -v HOME, unset HOME, getopts x HOME, mapfile HOME;
+# also echo HOME, which over-refuses), or -vHOME. A quoted word is the bare name only when the whole word is the name,
+# so git commit -m QUOTED-HOME-TEXT is not. A name set through a name the guard cannot read (printf -v "$v", declare
+# -n r=HOME, eval QUOTED-CODE) is not judged here: the setter rule at the end of BEGIN refuses every command that can
+# do that, whatever name it sets.
+# Returns: 1 when the word names one of the three, else 0. Side effects: none.
+function homename(u) {
+  return (u ~ /^(HOME|PWD|OLDPWD)(\+?=|\[|$)/ || u ~ /^-v(HOME|PWD|OLDPWD)(\[|$)/)
+}
+
 # wtarget(u, raw): one candidate write target, plain text u and skeleton word raw. Refused when it names a .git
 # component, or when it holds an expansion or glob in a command that names .git (it may expand to a .git path).
 function wtarget(u, raw) {
+  if (tildeword(raw)) tilderes("a write or redirect target (" u ")")
+  eqtilde(raw, "a write-capable command or redirect has a target")
   if (has_gitcomp(u)) found("a write-capable command has a target with a .git component or a git config file name (" u "), which could plant a git hook or set core.hooksPath")
   if (trig != "" && (dynword(raw) || globword(raw)))
     found("a write-capable command has an expansion or glob in a word (" u ") in a command the guard reads in full because " trig ", so the target cannot be read and may be a .git path")
@@ -1045,6 +1362,8 @@ function addsrc(u) {
 # names .git or a git config file, refused when it is an expansion or glob in a command read in full, and sent to the
 # shell for the symlink and hard-link checks.
 function linksrc(cmd, u, raw) {
+  if (tildeword(raw)) tilderes("a " cmd " link or move source (" u ")")
+  eqtilde(raw, cmd " has a link or move source")
   if (has_gitcomp(u)) {
     if (cmd == "mv") found("mv has a source in a .git directory or a git config file (" u "); moving it changes the git directory, or carries a hard link to a file there out to a name the guard does not read. mv outside .git is allowed")
     found(cmd " makes a link to a source in a .git directory or a git config file (" u "), and a write through that link changes the file git reads or runs; a copy without -l, -s, --link or --symbolic-link (cp .git/HEAD x) is allowed")
@@ -1126,7 +1445,7 @@ function rawredirs(   s, m) {
 
 # scan(c): reads the command text c: words, single and double quotes, and nothing else (see the header), then judges
 # every simple command. State is global: wrote, cdgit, runner_seen, dyn_cmd, the target and cd lists, unread.
-function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, nw, j, cc, cend, name, name0, kw, rd, sub_cfg, sub_c, gsub_w, e, last, lastraw, nn, v) {
+function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, nw, j, cc, cend, name, name0, kw, rd, sub_cfg, sub_c, gsub_w, e, last, lastraw, nn, v, i3, u2, dbl, aop, nsub, subparts, nop, oarg, dy, aarg, an) {
   gsub(/[\001-\006]/, "?", c)
   n = length(c)
   sk = ""; st = 0; qt = ""
@@ -1163,7 +1482,7 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
       if (ch == "`") refuse("a backtick")
       if (ch == "$") {
         k = dollar_len(c, i)
-        if (k == 0) { refuse("an expansion other than $name, ${name} or a one-character parameter"); k = brace_len(c, i) }
+        if (k == 0) { cplxexp(c, i); refuse("an expansion other than $name, ${name} or a one-character parameter"); k = brace_len(c, i) }
         qt = qt substr(c, i, k); i += k - 1
         continue
       }
@@ -1194,12 +1513,14 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
         continue
       }
     }
+    # (( starts an arithmetic command or a C-style for, and arithmetic can assign to any name (see cplxexp).
+    if (ch == "(" && nx == "(") setany("arithmetic in (( )) or a C-style for")
     if (ch == "(" || ch == ")") { refuse("a ( or ): a subshell, a function body, arithmetic, a case pattern or a substitution"); sk = sk "\n"; continue }
     if (ch == "{" || ch == "}") { refuse("a { or }: a group, brace expansion or ${...}"); sk = sk "\n"; continue }
     if (ch == "<" && nx == "<") refuse("a here-document or here-string")
     if (ch == "$") {
       k = dollar_len(c, i)
-      if (k == 0) { refuse("an expansion other than $name, ${name} or a one-character parameter"); k = brace_len(c, i) }
+      if (k == 0) { cplxexp(c, i); refuse("an expansion other than $name, ${name} or a one-character parameter"); k = brace_len(c, i) }
       sk = sk substr(c, i, k); i += k - 1
       continue
     }
@@ -1220,6 +1541,7 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
   # Output redirect targets. Refused when one names .git; any other is recorded for the symlink check.
   for (r = 1; r <= nrt; r++) {
     u = unq(RTG[r])
+    if (tildeword(RTG[r])) tseen = 1
     if (devsink(u)) continue
     wrote = 1
     wtarget(u, RTG[r])
@@ -1238,6 +1560,28 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
     nw = split(seg[si], w, /[ \t]+/)
     wtot += nw
     if (wtot > 4000) found("the command has more than 4000 words, which is more than the guard will read; run the work in smaller commands")
+    # Every word is read for a tilde and for a name the command may set (HOME, PWD, OLDPWD), before the assignment and
+    # keyword skipping below, so VAR=x prefixes, export, declare, for, read and printf -v are all seen. See the end of BEGIN.
+    # The same loop looks for an arithmetic route to a name the guard cannot read (see the setter rule at the end of
+    # BEGIN): a [[ ]] test holding an arithmetic operator (-eq -ne -lt -le -gt -ge, whose operands are arithmetic) or a
+    # word with a [ in it (a subscript, as in -v a[SUBSCRIPT]; a glob class there over-refuses). An array element
+    # assignment a[SUBSCRIPT]=x, whose subscript is arithmetic too, needs no test here: the shell reads it only where
+    # a command word stands, and there the [ makes it a glob command word, which the setter rule counts below.
+    dbl = 0; aop = 0
+    for (i3 = 1; i3 <= nw; i3++) {
+      if (tildeword(w[i3])) tseen = 1
+      if (w[i3] != "" && homename(unq(w[i3]))) hnamed = 1
+      # The zsh options array: options[NAME]=on, or options=( ... ), turns an option on by its name (cdable_vars rule).
+      # Any assignment to options counts (options=x too), fail closed. options=( ... ) and options+=( ... ) are refused
+      # before this rule is reached: glob_names_git reads a ( right after a word character as a glob group that may hold
+      # any text, so the text after the = could match .git; that sets the trigger (it has a glob that could match .git),
+      # and in a command read in full the ( is syntax the guard does not read, which refuse() refuses. zsh set -A options
+      # is read in the set loop in scan.
+      if (unq(w[i3]) ~ /^options(\[|\+?=)/) cdvopt("an assignment to the zsh options array (" unq(w[i3]) ")")
+      if (w[i3] == "[[") { dbl = 1; continue }
+      if (unq(w[i3]) ~ /^-(eq|ne|lt|le|gt|ge)$/ || index(w[i3], "[") > 0) aop = 1
+    }
+    if (dbl && aop) setany("arithmetic in [[ ]] (-eq, -lt and the like, or a subscript)")
     j = 1
     while (j <= nw && w[j] == "") j++
     if (j > nw) continue
@@ -1250,7 +1594,8 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
     if (j > nw) continue
     if (w[j] in SKIPW) continue
     # A command word that is an expansion or a glob cannot be read.
-    if (dynword(w[j]) || globword(w[j])) { dyn_cmd = 1; continue }
+    # It may also be a builtin that sets a variable (c=declare; $c ...), so it counts for the setter rule.
+    if (dynword(w[j]) || globword(w[j])) { dyn_cmd = 1; setany("a command word that is an expansion or a glob (" unq(w[j]) "; an array element assignment is one)"); continue }
     name0 = base(unq(w[j]))
     cend = j
     # eval with plain words runs them as a command in this shell (eval cd link, eval cp x y), so they are read as a
@@ -1262,19 +1607,53 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
       cend = nw
     }
     for (cc = j; cc <= cend; cc++) {
-      if (cc > j && (dynword(w[cc]) || globword(w[cc]))) continue
+      # A word after a wrapper is read as a command word, so an expansion there (builtin "$c" ...) may be a setter.
+      if (cc > j && (dynword(w[cc]) || globword(w[cc]))) { setany("an expansion or a glob after " name0 " (" unq(w[cc]) "; it runs as a command)"); continue }
       name = base(unq(w[cc]))
       if (name in RUN) runner_seen = 1
+      # The setters of rule 2 (see the end of BEGIN). A builtin in NSET is a name setter unless litset finds every word
+      # after it plain (read -r line, export X=1, local x). A builtin in CSET runs code the guard does not read. let
+      # assigns through arithmetic. printf, wait and print set a name only through an option (printf -v, wait -p,
+      # print -v), so they count when the word after them is an option other than --, an expansion or a glob.
+      if ((name in NSET) && !litset(name, w, cc, nw)) setname("the builtin " name " with a word that is not a plain name or a plain option")
+      if (name in CSET) setany("the builtin " name " (it runs code the guard does not read)")
+      # zmodload is a code setter, and a name setter as well: the zsh modules it loads add builtins that set a variable
+      # named by an operand (zsh/pcre pcre_match -v NAME, zsh/zselect zselect -a NAME, and others), and those builtins
+      # are not in NSET. So zmodload counts next to a relative cd (rule 2, L), as it did before step 2.7 (review 2.8 C-1).
+      if (name == "zmodload") setname("the builtin zmodload (it loads zsh modules whose builtins set a variable by a name the guard does not read)")
+      if (name == "let") setany("let (arithmetic)")
+      # eval with plain words is read here as a command (eval cd src), so it sets only what those words show; a quoted
+      # or escaped part (eval QUOTED-CODE) is code the guard does not read. An expansion after eval is caught above.
+      if (name == "eval")
+        for (k = cc + 1; k <= nw; k++) if (index(w[k], "\001") > 0) setany("eval with quoted or escaped code")
+      if ((name in OPTSET) && cc < nw) {
+        u2 = unq(w[cc + 1])
+        if (dynword(w[cc + 1]) || globword(w[cc + 1]) || (u2 ~ /^-/ && u2 != "--")) setname(name " with an option or an expansion after it (" name " " u2 ")")
+      }
 
       # cd and pushd as the command word, or anywhere in a wrapped segment. command cd, builtin cd and time cd change the
       # directory of the shell exactly as cd does. After the other wrappers (env, exec, nohup, sudo and the like) an
       # external cd runs and changes nothing; it is read the same way, which over-refuses and never under-refuses.
       # eval with plain words (eval cd link) runs them in this shell, so a cd among them is read too; a quoted eval
-      # string is one word and is not read (a known limitation).
-      if ((cc == j || cend > j) && (name == "cd" || name == "pushd")) {
+      # string is one word and is not read (a known limitation). zsh chdir is the same builtin as cd, so it is read as a
+      # cd here, and through cdseen, cdgit, cdrel, cdenv, tres and the CD list in every rule that reads a cd.
+      if ((cc == j || cend > j) && (name == "cd" || name == "chdir" || name == "pushd")) {
+        cdseen = 1
+        nop = 0
         for (k = cc + 1; k <= nw; k++) {
           u = unq(w[k])
+          # For rule 2, each cd is sorted by what it reads (see the end of BEGIN): cd - reads OLDPWD, and -N and +N name
+          # the directory stack (for bash cd, +N is a directory of that name, and is also judged as one below).
+          if (u == "-" || u ~ /^[-+][0-9]+$/) cdvar(name " " u)
           if (u ~ /^-/) continue
+          nop++
+          if (tildeword(w[k])) tilderes("a " name " target (" u ")")
+          else if (dynword(w[k]) || globword(w[k])) cdvar(name " " u)
+          else if (u !~ /^\//) {
+            if (!cdrel) crwhy = name " " u
+            cdrel = 1
+          }
+          eqtilde(w[k], "a cd or pushd has a target")
           # Each cd target goes to the shell on one line, and is split into lines there.
           if (index(u, "\n") > 0) found("a cd or pushd target holds a newline, which the guard cannot read")
           if (has_gitcomp(u)) cdgit = 1
@@ -1285,6 +1664,53 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
             if (ncd >= 32) found("the command changes directory more than 32 times, which is more than the guard will check one by one; run the work in smaller commands")
             CD[++ncd] = u
           }
+        }
+        # A bare cd goes to HOME, a bare pushd swaps the directory stack, and zsh reads cd OLD NEW as a replacement in PWD.
+        if (nop == 0) cdvar("a " name " with no directory (HOME, or the directory stack)")
+        if (nop > 1) cdvar("a " name " with two directory words (zsh replaces text in PWD)")
+      }
+
+      # cdable_vars (see the cdable_vars rule at the end of BEGIN). The option name spelled out is found in the text there;
+      # here the forms are read whose option the text does not show: a word after shopt, setopt or unsetopt that is an
+      # expansion or a glob, the zsh single-letter form of cdablevars (-T or +T to setopt, unsetopt or set), zsh setopt or
+      # unsetopt -m (names read as patterns), zsh set -A or +A naming the options array, and for set an
+      # expansion or a glob in the option words (the word after -o or +o, or any word before the first operand or --).
+      # A zsh option cluster may hold any character before the letter: the single-letter options include the digits -0
+      # to -9 (setopt -0T, set -1T), and a letter zsh does not know is warned about and the cluster read on. So T or m
+      # anywhere after the leading - or + counts, fail closed (an o or A before it, which takes the rest of the word as a
+      # name, is not read apart; set -ATx is refused too).
+      if (name == "shopt" || name == "setopt" || name == "unsetopt" || name == "set") {
+        oarg = 0; aarg = ""
+        for (k = cc + 1; k <= nw; k++) {
+          u = unq(w[k])
+          dy = (dynword(w[k]) || globword(w[k]))
+          if (name != "set") {
+            if (dy) cdvopt(name " " u)
+            else if (name != "shopt" && u ~ /^[-+].*T/) cdvopt(name " " u)
+            # zsh setopt -m and unsetopt -m read each name as a pattern (setopt -m QUOTED-cd*), so the name is not in the text.
+            else if (name != "shopt" && u ~ /^[-+].*m/) cdvopt(name " " u " (option names read as patterns)")
+            continue
+          }
+          if (oarg) { oarg = 0; if (dy) cdvopt("set -o " u); continue }
+          # zsh set -A NAME (or +A NAME) assigns the words after NAME to the array NAME. NAME is the rest of the cluster
+          # after the A (set -Aoptions) or, when nothing follows the A, the next word (set -A options). With NAME options
+          # the words turn options on by name (set -A options cdablevars on), so options or an expansion there counts,
+          # fail closed. The words after NAME are the values of the array, not options, and reading stops there.
+          if (aarg != "") {
+            if (dy || u ~ /^options($|\[)/) cdvopt("an assignment to the zsh options array (set " aarg " " u ")")
+            break
+          }
+          if (dy) { cdvopt("set " u); continue }
+          if (u == "--" || u == "-" || u !~ /^[-+]/) break
+          if (u ~ /^[-+].*T/) cdvopt("set " u)
+          if (u ~ /^[-+][^Ao]*A/) {
+            an = u
+            sub(/^[-+][^Ao]*A/, "", an)
+            if (an == "") { aarg = u; continue }
+            if (an ~ /^options($|\[)/) cdvopt("an assignment to the zsh options array (set " u ")")
+            break
+          }
+          if (u ~ /^[-+].*o$/) oarg = 1
         }
       }
 
@@ -1416,6 +1842,8 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
         if (gsub_w != "") {
           wrote = 1
           for (k = cc + 1; k <= nw; k++) {
+            if (tildeword(w[k])) tilderes("a path word of git " gsub_w " (" unq(w[k]) ")")
+            eqtilde(w[k], "a git subcommand that writes a path has a path word")
             u = unq(w[k])
             e = index(u, "=")
             if (u ~ /^--/) { if (e > 0) addpath(substr(u, e + 1)) }
@@ -1528,6 +1956,22 @@ BEGIN {
   # GITW: git subcommands that write a path they are given.
   split("init clone checkout-index archive format-patch bundle worktree submodule apply am", a, " ")
   for (k in a) GITW[a[k]] = 1
+  # The setters of rule 2 (see the end of BEGIN), by kind. NSET: builtins that set a variable named by an operand or an
+  # option argument (bash and zsh), unless litset finds every word plain. CSET: builtins that run code the guard does not
+  # read, or load it (source, ., trap, enable -f, compgen -C and -F, zmodload; zmodload is read as a name setter too, see
+  # scan). OPTSET: builtins that set a name only
+  # through an option (printf -v, wait -p, print -v). let assigns through arithmetic and is read on its own.
+  split("read mapfile readarray declare typeset local export readonly unset getopts vared zparseopts zstyle sysread zstat strftime", a, " ")
+  for (k in a) NSET[a[k]] = 1
+  split("source . trap enable compgen zmodload", a, " ")
+  for (k in a) CSET[a[k]] = 1
+  split("printf wait print", a, " ")
+  for (k in a) OPTSET[a[k]] = 1
+  # LITOPT: for each builtin litset may find plain, the option letters that set no name other than the operands shown.
+  # LITARG: the read options that take an argument (a takes a plain name).
+  LITOPT["read"] = "rse"; LITOPT["export"] = ""; LITOPT["unset"] = "fv"
+  LITOPT["local"] = "aAgrx"; LITOPT["declare"] = "aAgrx"; LITOPT["typeset"] = "aAgrx"; LITOPT["readonly"] = "aAgrx"
+  LITARG = "adinNptu"
   split("then do else if elif while until !", a, " ")
   for (k in a) KEYW[a[k]] = 1
   split("for select case done fi esac [ [[", a, " ")
@@ -1535,10 +1979,64 @@ BEGIN {
 
   wrote = 0; nq = 0; np = 0; ns = 0; ncd = 0; nex = 0; nrt = 0
   unread = 0; runner_seen = 0; cdgit = 0; dyn_cmd = 0
+  hnamed = 0; tseen = 0; cdseen = 0; nsetter = 0; nname = 0; tres = 0; cdenv = 0; cdrel = 0
+  swhy = ""; nwhy = ""; rwhy = ""; cvwhy = ""; crwhy = ""; cdvwhy = ""
 
   scan(CMDTXT)
   for (qi = 1; qi <= nex; qi++) scan(EXQ[qi])
   if (unread && trig == "") rawredirs()
+
+  # HOME, PWD and OLDPWD. The guard resolves some words through HOME, PWD and OLDPWD in its own environment, and the
+  # command may set those first (HOME=/p/.git/hooks; cp x ~/pre-commit). What it resolves that way:
+  #   R (tres). A ~ word it resolves: a write or redirect target, a link or move source, a cd target, or a path word of a
+  #      git subcommand that writes. A ~ in a read operand (cat ~/x, < ~/list) is not resolved and does not count.
+  #   E (cdenv). A cd or pushd that reads a variable or the directory stack: a bare cd or pushd, cd -, cd -N or +N, a cd
+  #      with two directory words (zsh), or a cd to an expansion or a glob.
+  #   L (cdrel). A cd to a relative literal directory. zsh builds it from PWD; bash, dash and busybox sh do not. A cd to
+  #      an absolute literal directory reads none of the three.
+  # The setters (recorded during the scan by setname and setany): a name setter sets a variable named by text the guard
+  # does not read without running code (NSET builtins that litset does not find plain, printf -v and the other OPTSET
+  # forms, ${...} that can assign a string); the other setters run code the guard does not read (CSET builtins, eval
+  # with quoted code, a command word that is an expansion or glob) or assign through arithmetic (let, (( )), $(( )),
+  # $[ ], [[ ]] with -eq or a subscript, ${x:N}, ${a[N]}). Four rules:
+  #   1. Literal names. With a tilde word anywhere (tseen) or any cd or pushd (cdseen): refused when a word names HOME,
+  #      PWD or OLDPWD as a name it may set (see homename: a VAR= prefix or standalone assignment, export HOME=x, for
+  #      HOME in, read HOME, printf -v HOME, unset HOME and the like).
+  #   2a. With R or E: refused when the command holds a setter of any kind (nsetter).
+  #   2b. With L: refused when the command holds a name setter (nname), zmodload included (it loads builtins that set a
+  #      name; see scan). The other code setters and arithmetic do not count here: code the guard does not read can cd
+  #      into .git itself, which the guard does not see in any case (the Runner code and program-from-disk limitations
+  #      in the header), and arithmetic in the command text assigns integers only.
+  #   3. Unread syntax. A command the guard could not read in full (unread: a command substitution, a here-document, a
+  #      group and the like) is refused when its text holds HOME or PWD anywhere (OLDPWD contains PWD; a longer name
+  #      such as XDG_CONFIG_HOME matches too) and a ~.
+  # These rules see only the routes listed. The header lists what they do not see (aliases, zsh precommand modifiers and
+  # emulate -c, CDPATH, startup files and others). Quoted text that only mentions HOME (git commit -m QUOTED-HOME-TEXT)
+  # sets nothing, and passes.
+  HADV = "Variables set in one Bash call do not reach the next one, so running the setter as its own call does not help. What works: spell the path out in full with no ~; drop the cd and give the command absolute paths or its own directory option (git -C DIR, make -C DIR, npm --prefix DIR); or put a VAR=value prefix on the command that needs it (FOO=1 make). read NAME and export NAME=value with plain names are not setters here"
+  if (hnamed && (tseen || cdseen))
+    found("the command sets or unsets HOME, PWD or OLDPWD (a VAR= assignment, export, declare, for, read, printf -v, unset) and also uses a ~ word or a cd or pushd; the guard reads ~, ~+ and cd from its own environment, so it cannot tell where the tilde or the cd leads. " HADV)
+  if (tres && nsetter)
+    found("the command resolves a ~ in " rwhy " through HOME or PWD, and it also holds " swhy ": that can set a variable whose name the guard does not read, and the variable may be HOME or PWD, so the guard cannot tell where the ~ leads. " HADV)
+  if (cdenv && nsetter)
+    found("the command has " cvwhy ", which reads HOME, OLDPWD or the directory stack, and it also holds " swhy ": that can set a variable whose name the guard does not read, and the variable may be the one the cd reads, so the guard cannot tell where the cd leads. " HADV)
+  if (cdrel && nname)
+    found("the command has a relative cd (" crwhy "), which zsh resolves from PWD, and it also holds " nwhy ": that can set a variable whose name the guard does not read, and the variable may be PWD, so the guard cannot tell where the cd leads. " HADV)
+  if (unread && CMDTXT ~ /HOME|PWD/ && index(CMDTXT, "~") > 0)
+    found("the command uses syntax the guard does not read in full and names HOME, PWD or OLDPWD alongside a ~; the guard cannot tell whether HOME or PWD is set before the tilde is expanded. Spell the path out in full")
+
+  # cdable_vars. With bash shopt -s cdable_vars or zsh setopt cdablevars on, a cd to a word that is not a directory goes
+  # to the directory held in the variable of that name (hk=/p/.git/hooks; shopt -s cdable_vars; cd hk), which the guard
+  # does not read. A command that holds a cd, chdir or pushd (read as a command, or the word cd, chdir or pushd anywhere in
+  # its text; zsh chdir is cd) is
+  # refused when its text names the option, as zsh reads names: any case, underscores ignored, with or without a no
+  # prefix (cdable_vars, CDABLEVARS, CD_ABLE_VARS, nocdablevars), whatever turns it on or off; or when scan found a
+  # route whose option name it cannot read (cdvopt). Fails closed: naming the option to turn it off is refused too.
+  tcv = tl0
+  gsub(/_/, "", tcv)
+  if (index(tcv, "cdablevars") > 0) cdvwhy = "the shell option cdable_vars (cdablevars in zsh) in its text"
+  if (cdvwhy != "" && (cdseen || tl0 ~ /(^|[^a-z0-9_])(cd|chdir|pushd)([^a-z0-9_]|$)/))
+    found("the command holds " cdvwhy ", and also a cd, chdir or pushd: with bash cdable_vars or zsh cdablevars on, a cd to a word that is not a directory goes to the directory held in the variable of that name, which the guard does not read. Leave the option alone in a command that changes directory, and give the cd its directory spelled out in full")
 
   inside = (CWDGIT || cdgit)
   if (inside && wrote)
@@ -1649,6 +2147,26 @@ rel_add() {
   esac
 }
 
+# tilde_fix <path>: the shell expands an unquoted leading ~ (unq has already turned a quoted one into ./~...). ~ and ~/
+# are HOME, which in_git and the cd code read. ~+ is the working directory ($PWD, which a cd changes), so ~+ and ~+/x
+# are read as . and ./x, a relative path judged against each cd directory like any other. Every other tilde prefix
+# (~user, ~-, the directory-stack forms ~N, ~+N, ~-N) names a folder the guard cannot know, so TF_BAD is set and the
+# caller refuses. TF_OUT is the path to judge.
+tilde_fix() {
+  TF_BAD=0
+  TF_OUT="$1"
+  case "$1" in
+    "~" | "~/"*) ;;
+    "~+") TF_OUT="." ;;
+    "~+/"*) TF_OUT=".${1#\~+}" ;;
+    "~"*) TF_BAD=1 ;;
+  esac
+}
+
+# The reason given for a target or source that starts with a tilde prefix the guard cannot resolve.
+TILDE_WHY="starts with a tilde prefix the guard cannot resolve (~user, ~- or a directory-stack ~N: the shell expands it to a folder the guard does not know); spell the path out in full, or quote it if a file literally named ~... is meant (for example '~foo')"
+CD_TILDE=""
+
 OLDIFS="$IFS"
 IFS="$NL"
 for line in $RES; do
@@ -1656,15 +2174,30 @@ for line in $RES; do
     "D$TAB"*) deny "${line#D$TAB}" ;;
     "W$TAB"*) HAS_W=1 ;;
     OK) SAW_OK=1 ;;
-    "P$TAB"*) if [ -z "$PATH_GIT" ] && in_git "${line#P$TAB}"; then PATH_GIT="${line#P$TAB}"; PATH_WHY="$IG_WHY"; fi; rel_add "${line#P$TAB}" ;;
-    "S$TAB"*) if [ -z "$SRC_GIT" ] && in_git "${line#S$TAB}"; then SRC_GIT="${line#S$TAB}"; SRC_WHY="$IG_WHY"; fi; rel_add "${line#S$TAB}" ;;
-    "C$TAB"*) if [ -z "$CD_GIT" ] && in_git "${line#C$TAB}"; then CD_GIT="${line#C$TAB}"; CD_WHY="$IG_WHY"; fi; CDLIST="$CDLIST${line#C$TAB}$NL" ;;
+    "P$TAB"*)
+      tilde_fix "${line#P$TAB}"
+      [ "$TF_BAD" = 0 ] || deny "a write-capable command or redirect has a target (${line#P$TAB}) that $TILDE_WHY"
+      if [ -z "$PATH_GIT" ] && in_git "$TF_OUT"; then PATH_GIT="$TF_OUT"; PATH_WHY="$IG_WHY"; fi; rel_add "$TF_OUT" ;;
+    "S$TAB"*)
+      tilde_fix "${line#S$TAB}"
+      [ "$TF_BAD" = 0 ] || deny "a command links to or moves a source (${line#S$TAB}) that $TILDE_WHY"
+      if [ -z "$SRC_GIT" ] && in_git "$TF_OUT"; then SRC_GIT="$TF_OUT"; SRC_WHY="$IG_WHY"; fi; rel_add "$TF_OUT" ;;
+    "C$TAB"*)
+      tilde_fix "${line#C$TAB}"
+      if [ "$TF_BAD" = 1 ]; then CD_TILDE="${line#C$TAB}"; continue; fi
+      if [ -z "$CD_GIT" ] && in_git "$TF_OUT"; then CD_GIT="$TF_OUT"; CD_WHY="$IG_WHY"; fi; CDLIST="$CDLIST$TF_OUT$NL" ;;
   esac
 done
 IFS="$OLDIFS"
 
 # A run that never printed its final line did not finish: empty output with exit 0 is not a pass.
 [ "$SAW_OK" = 1 ] || failsafe "awk did not finish the scan" "$CMD" dec
+
+# A cd to ~user, ~- or a directory-stack form moves to a folder the guard cannot know; a write after it could land in
+# a .git directory there. Refused only when the command writes, so reading after such a cd still passes.
+if [ -n "$CD_TILDE" ] && [ "$HAS_W" = 1 ]; then
+  deny "the command changes into a directory ($CD_TILDE) that $TILDE_WHY, and then writes"
+fi
 
 # A relative target after a cd is written in the directory the cd moved into, not in .cwd: cd src && cp x ../hl-config
 # writes next to src, and cd src; cd ../link; cp x pre-commit writes in link. So each directory a cd names is read
