@@ -169,13 +169,29 @@
 #       worktree, submodule, apply, am), or git config that is not a read (a read flag before its first operand, as
 #       above), names a .git component in any argument.
 #     - find has any of the actions above, as a word, whatever the path or the other words: the command word is find,
-#       directly or through a path that ends /find (/usr/bin/find, ./find). A find action word that is only an argument of
-#       another command (grep -n -- -ok file, grep 'find . -ok' notes.md, rg -- -exec x, echo -delete) is not a find
-#       command: it passes, and it no longer makes the guard read the command in full (changed in step 3 of mission
-#       2026-12-17-git-config-exec-routes-2: before, such text alone made a command with a heredoc, a comment or a
-#       substitution (grep -n -- -ok $(pwd)/f) refuse for its syntax). The guard still reads the command in full, and
-#       refuses a runner in it, when a find action word is in the text and a command word is find, a runner (see below), or
-#       an expansion or a glob (which may spell find: $f . -delete, f=find; $f . -delete), also after a wrapper. On the
+#       directly or through a path that ends /find (/usr/bin/find, ./find). find is refused too when any of its words
+#       holds an expansion or a glob (a=-delete; find . $a, find . $(echo -delete), find "$d" -name x, find . -name *.md
+#       unquoted), since the word may become an action, and when it is run through xargs (echo -delete | xargs find
+#       /tmp), since xargs adds words from stdin (step 4.1 of mission 2026-12-17-git-config-exec-routes-2). A find action
+#       word as an argument of any other command is refused unless that command word is, as written, one of grep, egrep,
+#       fgrep, rg, echo, cat, head, tail, wc and ls (the FRSAFE list, commands that run nothing from their words): a
+#       wrapper the guard does not list (fakeroot find . -delete, prlimit, setpriv, zsh repeat 1 find . -delete), a find
+#       under another name (gfind, zsh =find) or a command that runs a program from its words (git bisect run find .
+#       -delete) may run find with it, and the guard cannot tell which (review 4 W-2; an allowlist, so a name nobody
+#       listed fails closed). So grep -n -- -ok file, rg -- -exec x and echo -delete pass, and a quoted action inside a
+#       longer word (git commit -m 'remove find -delete') is not an action word and passes.
+#       The trigger (see Design) reads the command in full, and so refuses a runner in it and the syntax it does not read,
+#       when a find action word is in the text, unless findreach shows the action cannot reach find: the raw text holds
+#       no quote, backslash, backtick, ( or ) and no ${ (a substitution in any form, which scan does not read as commands,
+#       and quoting, which would make its word reading differ from the shell), and every simple command, cut at ; | &
+#       and newline, has a FRSAFE command word, written bare, with no VAR=value prefix. A redirect before the command
+#       word does not hide it: the operator and its target are skipped (>/dev/null find . -delete is read as find), and a
+#       redirect it cannot read plainly keeps the trigger. Step 3 of this mission had narrowed the trigger to command
+#       words that are find, a runner or an expansion, and cut the text at < and >, so echo `>/dev/null find . -delete`
+#       and echo "$(>/dev/null find . -delete)" passed (review 4 C-1); both are refused again. What this costs, kept on
+#       purpose: a find action word in a command that also holds a substitution, a comment after a quote, a heredoc or a
+#       backslash is refused for its syntax again (grep -n -- -ok $(pwd)/f, echo -delete $(date), as before step 3);
+#       grep -n -- -ok file # note and cat <<EOF | grep -- -fprint0 still pass. On the
 #       fail-closed path (awk missing or failing, jq missing, a command over 32768 bytes) this is NOT narrowed: the raw
 #       text test cannot read which word is the command word, so any find action word still refuses there (raw_risky;
 #       grep -n -- -ok file is refused when awk cannot run), which is the safe side. Wrapped spellings are
@@ -190,10 +206,10 @@
 #     - git has --output, --output=..., or an abbreviation of it that git accepts (--out, --outp, --outpu), in any
 #       git command and any global option, so git -C d log --output=x, env git diff --output x, command git show
 #       --output=x and xargs git log --output=x are refused. git log, git diff and git show without --output pass.
-#     - a command that holds .git, hooksPath, a find action that can reach find (the find bullet above) or --output,
-#       and also a runner (see below).
-#   What passes with no refusal, on purpose: find without those actions, grep and rg with a find action word as the
-#   pattern (grep -n -- -ok file, rg -- -exec x), echo -delete, git log and git diff without --output,
+#     - a command that holds .git, hooksPath, a find action that findreach cannot rule out (the find bullet above) or
+#       --output, and also a runner (see below).
+#   What passes with no refusal, on purpose: find without those actions and with no expansion or glob, grep and rg with a
+#   find action word as the pattern (grep -n -- -ok file, rg -- -exec x), echo -delete, git log and git diff without --output,
 #   cat .git/HEAD, ls .git/hooks, git config --get of any key other than hooksPath, grep -r x .git, sort .git/x,
 #   and a commit message or a gh pr body that mentions .git/hooks as quoted text, or a key or variable of rule 4 as
 #   quoted text (git commit -m 'mentions core.pager and EDITOR=vim'). Rule 4 reads: git config --get, --list and the
@@ -208,8 +224,8 @@
 #      reads text as the shell does before it forms words: a backslash-newline pair is deleted, $ before a quote
 #      is dropped, quotes and backslashes are removed, case is folded. A command triggers when it has: a .git path
 #      component (also one attached to a short option, -o.git/x); hookspath or core.hooks; core. followed by an
-#      expansion; a git config or -c key that starts with an expansion; a find action as a word that can reach find (a command word that is find, a runner, or an
-#      expansion or a glob, also after a wrapper; see the find bullet above); --output or an
+#      expansion; a git config or -c key that starts with an expansion; a find action as a word (also one next to a backtick, a
+#      newline or a redirect) unless findreach shows it cannot reach find (see the find bullet above); --output or an
 #      abbreviation of it (--out, --outp, --outpu) as a word or before an = (other words that start --out, such as
 #      --outDir and --outfile, are not git options and do not trigger); a request for a git directory (--git-dir, --git-path, --git-common-dir, --absolute-git-dir, $GIT_DIR,
 #      $GIT_COMMON_DIR, as in cp x $(git rev-parse --git-path hooks)/y); ANSI-C quoting with a backslash; a brace
@@ -248,8 +264,8 @@
 # osascript, ssh, docker, make, npm, npx, yarn, pnpm, trap, at, tmux, screen, systemd-run, unshare, nsenter,
 # taskset, vim, vi, nvim, less, man, fish, rbash, csh, tcsh, expect, bwrap, nix-shell, su, runuser, chroot, flock,
 # watch, strace, script, parallel and coproc) is refused when the same command holds .git, hooksPath, a find
-# action that can reach find (a runner is such a command word, so grep -n -- -ok f | sed -n 1p is refused, and grep -n
-# -- -ok f alone is not) or --output, since what it runs cannot be read. sed and awk are on the list because sed -i, sed w and
+# action that findreach cannot rule out (a runner is not a FRSAFE command word, so grep -n -- -ok f | sed -n 1p is
+# refused, and grep -n -- -ok f alone is not) or --output, since what it runs cannot be read. sed and awk are on the list because sed -i, sed w and
 # awk's > write files; so sed -n 1p .git/HEAD is refused (cat, head or grep reads the same file). xargs is a
 # wrapper, not a runner, but a write-capable command reached through xargs in a command that names .git is refused,
 # because the paths it will write arrive on stdin and cannot be read.
@@ -513,10 +529,11 @@
 #       - it uses zsh setopt or unsetopt -m, read the same way (-m, -0m: option names read as patterns, setopt -m
 #         'cd*'); or
 #       - it assigns to the zsh options array: options[NAME]=on, options=x, or zsh set -A or +A with options as the
-#         array name (set -A options NAME on, set +A options ..., set -Aoptions ..., and a cluster such as -sA). The
-#         set loop stops at the first operand, the first word that does not start with - or +. The word after a bare -A
-#         or +A is such a word, so the loop used to stop at options and never see the assignment (review 2.10 C-2). It
-#         is now read as the array name: options there, or an expansion or a glob (set -A "$n" ...), is refused. Reading
+#         array name (set -A options NAME on, set +A options ..., set -Aoptions ..., and a cluster such as -sA). With
+#         no -A or +A, the set loop stops at the first operand, the first word that does not start with - or +. The word
+#         after a bare -A or +A is not read as such an operand: the loop used to stop at options there and never see the
+#         assignment (review 2.10 C-2). It is read as the array name: options there, or an expansion or a glob (set -A
+#         "$n" ...), is refused. Reading
 #         does NOT stop at the array name (step 3 of mission 2026-12-17-git-config-exec-routes-2, answering review 2.12,
 #         on the operator's decision of 2026-12-17 13:43 UTC to fail closed): under zsh KSH_ARRAYS, set -A NAME does not
 #         end option parsing, so setopt ksh_arrays; set -A a -T; cd hk turns cdablevars on with the -T after the name.
@@ -527,9 +544,10 @@
 #         set -A a -1T). This over-refuses on purpose: an array value that starts with - or + and holds a T is refused
 #         next to a cd (set -A a -T x, set -A a -Test), which is right under KSH_ARRAYS and a false refusal in zsh
 #         without it, where -T is only a value. What passes: set -A a x y and set -A a -x y next to a cd (no word after
-#         the name starts with - or + and holds a T). Not read: an expansion as a value (set -A a "$@"), which may hold
-#         -T under KSH_ARRAYS; it passes, as it did, because refusing it would refuse every set -A that fills an array
-#         from the arguments. A gap, named here and pinned by a test.
+#         the name starts with - or + and holds a T, and none holds an expansion or a glob). An expansion or a glob among
+#         the values (set -A a "$@", set -A a x "$v" y, set -A a -T$x, set -A a -$x, set -A a +T*) may be -T under
+#         KSH_ARRAYS, and is refused next to a cd (step 4.1, review 4 C-2 and C-3, on the same operator decision: step 3
+#         had let it pass as a gap the developer accepted, which only the operator can do).
 #         options=( ... ) and options+=( ... ) next to a cd are refused before this rule is reached, and not by it:
 #         the guard reads a ( right after a word character as a glob group that may hold any text (glob_names_git), so
 #         the text after the = could match .git; that sets the trigger "it has a glob that could match .git", and in a
@@ -539,7 +557,8 @@
 #     pattern next to a cd, an assignment to a variable named options next to a cd (options[x]=1, options=x, set -A
 #     options x in bash or ksh), a set or setopt cluster that holds a T anywhere (set -ATargets x names an array
 #     Targets in zsh and is refused), an array value that starts with - or + and holds a T (set -A a -Test x, see the
-#     set -A item above), and any text that mentions cdablevars (grep cdable_vars f; cd x). Not seen: the option turned on by code the guard does not read
+#     set -A item above), an array value that holds an expansion or a glob (set -A arr "$@" next to a cd, which fills an
+#     array from the arguments and is refused all the same), and any text that mentions cdablevars (grep cdable_vars f; cd x). Not seen: the option turned on by code the guard does not read
 #     (source, a startup file, eval with quoted code spelling the name with an expansion inside it, emulate), which is
 #     the runner and program-from-disk limitation above, and a cd that code of that kind runs.
 #   - Globs and expansions in write targets are judged only in a command that names .git. cp x */pre-commit in a
@@ -1315,39 +1334,57 @@ function glob_names_git(txt,   s, n, i, ch, d, w, nt) {
   return 0
 }
 
-# findreach(tl): the lower-case command text tl (quotes and backslashes already removed, see lowq) holds a find action as a
-# word. True when that action can reach find, so the command must be read in full: in some simple command, the command
-# word is find (find, or a path ending /find), is a runner (the RUN list: sh, awk, sed, eval and the rest), or is an
-# expansion or a glob (it may spell find), and the same for every word after a wrapper (the WRAP list: env, command,
-# xargs, sudo and the rest), since the guard reads each of those as a command word. VAR=value prefixes and reserved words
-# before the command word are skipped. A find action that is only an argument of some other command (grep -n -- -ok f,
-# rg -- -exec, echo -delete) cannot reach find, and does not trigger. The text is cut at ; | & ( ) < > a backtick and a
-# newline, so a command inside a substitution or a group is read as a simple command of its own.
-# Params: tl, the text. Returns 1 or 0. Side effects: none.
-function findreach(tl,   s, ns, seg, i, nw, w, k, u, first, wrap) {
-  s = tl
-  gsub(/[;|&()<>`\n]/, "\n", s)
-  ns = split(s, seg, "\n")
-  for (i = 1; i <= ns; i++) {
-    nw = split(seg[i], w, /[ \t]+/)
-    first = 1; wrap = 0
-    for (k = 1; k <= nw; k++) {
-      u = w[k]
-      if (u == "") continue
-      if (first && !wrap && (u ~ /^[a-z_][a-z0-9_]*[+]?=/ || (u in KEYW) || (u in SKIPW) || u == "{" || u == "}")) continue
-      if (base(u) == "find" || (u in RUN)) return 1
-      if (u ~ /[$*?\[{]/) return 1
-      first = 0
-      if (u in WRAP) wrap = 1
-      else if (!wrap) break
+# findreach(tl, raw): the command holds a find action as a word (find_trigger has checked). True (1) when that action
+# may reach find, so the command must be read in full; 0 only when it provably cannot. The narrowing is an allowlist and
+# fails closed (review 4 C-1 and W-2). It returns 1 when the raw text holds anything that makes the word reading below
+# differ from the shell, or that scan does not read as commands: a quote, a backslash, a backtick, a ( or ) (a
+# substitution, a process substitution, a subshell, a glob qualifier, a function), or ${. Otherwise the text is cut into
+# simple commands at ; | & and newline (not at the & or | of a redirect: >& <& >|), and it returns 1 unless every simple
+# command is a FRSAFE command word with no VAR=value prefix. A redirect before the command word does not end the reading:
+# the operator and its target are skipped (>/dev/null find, 2> f find, <<<x find, {fd}>f find), and a redirect whose
+# operator or target the guard cannot read plainly (a ! as in zsh >!, a second < or >, no target) returns 1. Any other
+# command word returns 1: find, a runner, a wrapper, a reserved word, an expansion, a glob, a path, and every name not
+# on the list (fakeroot, prlimit, setpriv, zsh repeat and =find, gfind).
+# Params: tl, the lower-case text (lowq); raw, the command text as sent. Returns 1 or 0. Side effects: none.
+function findreach(tl, raw,   n, i, ch, pv, st) {
+  if (index(raw, "\047") > 0 || raw ~ /["\\`()]/ || index(raw, "${") > 0) return 1
+  n = length(tl); st = 1; pv = ""
+  for (i = 1; i <= n; i++) {
+    # A run of characters that cannot cut a command is taken whole.
+    if (match(substr(tl, i, 512), /^[^\n;|&]+/)) { pv = substr(tl, i + RLENGTH - 1, 1); i += RLENGTH - 1; continue }
+    ch = substr(tl, i, 1)
+    # ch is a newline, ; | or &. A | or & right after < or > belongs to the redirect (>& <& >|) and does not cut.
+    if (ch == "\n" || ch == ";" || (pv != ">" && pv != "<")) {
+      if (frseg(substr(tl, st, i - st))) return 1
+      st = i + 1
     }
+    pv = ch
+  }
+  return frseg(substr(tl, st))
+}
+
+# frseg(t): the simple command t (see findreach) may reach find. Returns 0 when it has no command word, or its command
+# word is in FRSAFE after any redirects before it; 1 for anything else. Params: t, the text. Side effects: none.
+function frseg(t,   nw, w, k, u, r) {
+  nw = split(t, w, /[ \t]+/)
+  for (k = 1; k <= nw; k++) {
+    u = w[k]
+    if (u == "") continue
+    if (u ~ /^([0-9]+|[{][a-z_][a-z0-9_]*[}])?[<>]/) {
+      r = u
+      sub(/^([0-9]+|[{][a-z_][a-z0-9_]*[}])?(<<<|<<-|<<|<>|<&|>&|>>|>[|]|<|>)/, "", r)
+      if (r == "") { k++; if (k > nw) return 1; r = w[k]; if (r == "") return 1 }
+      if (r ~ /[<>!|&]/) return 1
+      continue
+    }
+    return !(u in FRSAFE)
   }
   return 0
 }
 
 # find_trigger(txt): the reason the command text txt must be read in full, or "" when it holds nothing the guard looks
-# for. A find action or --output counts only as a word (find -name x-exec does not trigger). A find action counts only
-# where it can reach find (findreach); the raw checks of the fail-closed path do not read that far and still refuse any
+# for. A find action or --output counts only as a word (find -name x-exec does not trigger). A find action counts unless
+# findreach shows it cannot reach find; the raw checks of the fail-closed path do not read that far and still refuse any
 # find action as a word (see raw_risky).
 function find_trigger(txt,   s, tl) {
   s = joinc(txt)
@@ -1357,10 +1394,11 @@ function find_trigger(txt,   s, tl) {
   if (tl ~ /hookspath|core\.hooks/) return "it names core.hooksPath"
   if (tl ~ /core\.[^ \t]*[$`*?\[{]/) return "it builds a core.* config key from an expansion"
   if (tl ~ /(^|[ \t;|&(])(config|-c)[ \t]+(-[^ \t]+[ \t]+)*[$`]/) return "a git config key comes from an expansion"
-  if (tl ~ /(^|[ \t;|&(])-(exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)($|[ \t;|&)])/ && findreach(tl)) return "it has a find action"
+  # A backtick, a newline or a redirect next to the action word ends the word too (echo `find . -delete`).
+  if (tl ~ /(^|[ \t\n;|&(`])-(exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)($|[ \t\n;|&)`<>])/ && findreach(tl, txt)) return "it has a find action"
   # --output and its abbreviations down to --out, as a word or before an =. Other words that start --out (--outDir,
   # --outfile) are not git options and do not trigger, so npx tsc --outDir dist is not refused as a runner.
-  if (tl ~ /(^|[ \t;|&(])--out(p|pu|put)?($|[= \t;|&)])/) return "it has --output"
+  if (tl ~ /(^|[ \t\n;|&(`])--out(p|pu|put)?($|[= \t\n;|&)`<>])/) return "it has --output"
   if (tl ~ /--(absolute-)?git-(dir|path|common-dir)|git_dir|git_common_dir/) return "it asks git for a .git path (--git-dir, --git-path, $GIT_DIR)"
   if (index(s, "$\047") > 0 && index(s, "\\") > 0) return "it has ANSI-C quoting with a backslash, which can spell .git"
   if (brace_expands(s)) return "it has a brace expansion, which can build .git"
@@ -2179,15 +2217,16 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
           # fail closed. Reading does not stop at NAME: under zsh KSH_ARRAYS, set -A NAME does not end option parsing, so
           # set -A a -T turns cdablevars on, whether or not ksh_arrays is visible in the command (review 2.12; the operator
           # decided to fail closed). inarr is 1 once NAME has been read: every later word that starts with - or + is read as
-          # an option cluster as before, a plain word, -- or - among the values is skipped and the reading goes on, and an
-          # expansion among the values is not read (set -A a "$@" passes: a named gap).
+          # an option cluster as before, and a plain word, -- or - among the values is skipped and the reading goes on. An
+          # expansion or a glob among the values (set -A a "$@", set -A a -T$x, set -A a +T*) may be -T under KSH_ARRAYS,
+          # so it counts, fail closed (review 4 C-2 and C-3, on the operator decision of 2026-12-17 13:43 UTC).
           if (aarg != "") {
             if (u ~ /^[-+].*T/) cdvopt("set " aarg " " u)
             if (dy || u ~ /^options($|\[)/) cdvopt("an assignment to the zsh options array (set " aarg " " u ")")
             aarg = ""; inarr = 1
             continue
           }
-          if (inarr && dy) continue
+          if (inarr && dy) { cdvopt("set -A with an array value that is an expansion or a glob (" u ")"); continue }
           if (dy) { cdvopt("set " u); continue }
           if (u == "--" || u == "-" || u !~ /^[-+]/) { if (inarr) continue; break }
           if (u ~ /^[-+].*T/) cdvopt("set " u)
@@ -2229,6 +2268,14 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
         for (k = cc + 1; k <= nw; k++)
           if (unq(w[k]) ~ /^-(exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)$/)
             found("find " unq(w[k]) " runs a program or writes or deletes files; find without -exec, -execdir, -ok, -okdir, -delete, -fprint, -fprint0, -fprintf and -fls is allowed")
+        # A word the guard cannot read may become an action (a=-delete; find . $a), and xargs adds words from stdin
+        # (echo -delete | xargs find /tmp). Both fail closed (step 4.1 of mission 2026-12-17-git-config-exec-routes-2).
+        for (k = j; k < cc; k++)
+          if (base(unq(w[k])) == "xargs")
+            found("find run through xargs takes more words from stdin, and one may be -exec, -delete or another find action; run find with its words written out, or pipe the names to a reader such as grep or wc")
+        for (k = cc + 1; k <= nw; k++)
+          if (dynword(w[k]) || globword(w[k]))
+            found("find with an expansion or a glob (" unq(w[k]) ") may expand to -exec, -delete or another find action, which the guard cannot read; write the path and the expression out in full, and quote a -name pattern so the shell does not expand it")
       }
 
       # sort -o FILE, tree -o FILE: the output file is written. uniq IN OUT: the second file is written.
@@ -2416,6 +2463,16 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
         }
       }
     }
+    # A find action word as an argument of a command word that is not find and not in FRSAFE (review 4 W-2). The guard
+    # cannot tell whether that command runs find with its words: fakeroot find . -delete, prlimit, setpriv, zsh repeat 1
+    # find and =find, gfind, git bisect run find, and any wrapper. find itself was judged above, so a find whose actions
+    # reach here has none. Fail closed: an allowlist, not a list of wrappers.
+    # The command word must be the bare name (./grep or /tmp/x/grep may be any program).
+    if (!(unq(w[j]) in FRSAFE) && name0 != "find") {
+      for (k = j + 1; k <= nw; k++)
+        if (unq(w[k]) ~ /^-(exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)$/)
+          found("a find action word (" unq(w[k]) ") is an argument of " name0 ", which may run find with it (a wrapper such as fakeroot, prlimit or zsh repeat, or a find under another name); the guard cannot tell. What passes: find without -exec, -execdir, -ok, -okdir, -delete, -fprint, -fprint0, -fprintf and -fls, and a find action word as an argument of grep, egrep, fgrep, rg, echo, cat, head, tail, wc or ls")
+    }
   }
 }
 
@@ -2478,14 +2535,17 @@ BEGIN {
   for (k in a) KEYW[a[k]] = 1
   split("for select case done fi esac [ [[", a, " ")
   for (k in a) SKIPW[a[k]] = 1
+  # FRSAFE: command words that never run another program from their words, so a find action word among their arguments
+  # cannot reach find (findreach, and the find-action-word rule in scan). An allowlist: a name not here fails closed.
+  split("grep egrep fgrep rg echo cat head tail wc ls", a, " ")
+  for (k in a) FRSAFE[a[k]] = 1
 
   wrote = 0; nq = 0; np = 0; ns = 0; ncd = 0; nex = 0; nrt = 0
   unread = 0; runner_seen = 0; cdgit = 0; dyn_cmd = 0
   hnamed = 0; tseen = 0; cdseen = 0; nsetter = 0; nname = 0; tres = 0; cdenv = 0; cdrel = 0
   swhy = ""; nwhy = ""; rwhy = ""; cvwhy = ""; crwhy = ""; cdvwhy = ""
 
-  # The trigger is worked out here and not at the top of BEGIN: a find action counts only where it can reach find
-  # (findreach), which reads the RUN, WRAP, KEYW and SKIPW lists set above.
+  # The trigger is worked out here and not at the top of BEGIN: findreach reads the FRSAFE list set above.
   trig = find_trigger(CMDTXT)
   # A call made from inside a .git directory is read in full, as if it had named .git.
   if (trig == "" && CWDGIT) trig = "its working directory is inside a .git directory"
