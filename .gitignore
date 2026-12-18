@@ -8,3 +8,6 @@
 .claude/qa/.playwright-mcp/
 .playwright-mcp/
 .cairnbook.toml
+
+# Local credentials
+.env
