@@ -11,3 +11,7 @@
 
 # Local credentials
 .env
+
+# Local environments: only the *.example folders are tracked
+.claude/local/*
+!.claude/local/*.example/

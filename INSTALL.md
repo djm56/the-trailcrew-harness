@@ -133,6 +133,18 @@ Then start work inside the session:
 - `/qa <target URL> [design reference or acceptance criteria] [environment name]` runs QA.
 - `/intake [OWNER/REPO | issue or PR number | label | milestone]` reads open GitHub work read-only and proposes one mission per item. It writes nothing until you pick one.
 
+**Local environments (optional).** Keep per-machine facts and secrets in `.claude/local/<name>/`, which is gitignored (only `*.example` folders are tracked). Copy `.claude/local/local.example/` to `.claude/local/local/` and edit:
+
+- `ENVIRONMENT.md` holds non-secret facts: site URL, WordPress and plugin paths, "this is non-production", the MCP target. `start-claude.sh` appends it to the session's system prompt, so Claude knows which environment it works in.
+- `secrets.env` holds `KEY=value` lines (quote values with spaces). The script sources it, so tools and hooks inherit the variables. Do not put secrets in `ENVIRONMENT.md`: that file is shown to Claude.
+
+```bash
+./start-claude.sh /path/to/plugin                  # uses .claude/local/local/ if it exists
+./start-claude.sh --env staging /path/to/plugin    # uses .claude/local/staging/
+```
+
+`--env` is consumed by the script and never reaches `claude`; `HARNESS_ENV=name` does the same. An unknown `--env` name exits 2. A name may use only letters, digits, `.`, `_` and `-`. The chosen name is exported as `HARNESS_ENV`.
+
 Notes:
 
 - The `-p` example above is for illustration only. A `-p` run through `start-claude.sh` is not marked headless, so the orchestrator follows the interactive flow and can stall on a question. For unattended runs use `run-headless.sh` (section 7).
