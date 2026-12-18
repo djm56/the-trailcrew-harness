@@ -93,6 +93,9 @@
 #     - an allowed command is given an option that runs a program or reads a config file the hook cannot see: rg
 #       --pre, --pre-glob and --hostname-bin (and RIPGREP_CONFIG_PATH in the command); sort --compress-program and
 #       its abbreviations; curl -K and --config; git with --receive-pack, --upload-pack or --exec, with or without =.
+#       rg and sort with an expansion, or a glob that starts with *, ? or [, among their words before -- (it may be or
+#       match --pre=sh), except as the value of rg -e, --regexp, -f, --file, -g, --glob or sort -k, --key, -t,
+#       --field-separator, -o, --output, -S, --buffer-size, -T, --temporary-directory (step 4.13, review 4.12 W-B).
 #       In the subcommands that take one of them (push, send-pack, fetch-pack, fetch, pull, clone, ls-remote, archive
 #       and rebase, from the git 2.43 documentation and source), in any other subcommand the guard does not list, in an
 #       alias, and where it cannot name the subcommand (an expansion, or a global option it does not read, before it),
@@ -199,24 +202,46 @@
 #       word, after a slash or inside a quoted word, is refused (ls | parallel find ., parallel /usr/bin/find ::: .;
 #       review 4.4 W-4). Both rules match the literal word find, so an expansion or a glob that could become the command
 #       word after xargs or parallel is refused too (F=find; ls | xargs $F ., ls | parallel $F .; step 4.9, review 4.8
-#       W-3; step 4.11, review 4.10 W-1). The search for that command word ends only at a literal word on the XSAFE list
-#       (grep, egrep, fgrep, rg, echo, cat, head, tail, wc, ls, cp, mv, rm, gzip and the other compressors, touch, mkdir,
-#       rmdir, chmod, chown, stat, file, du, basename, dirname, realpath, readlink, printf, sort, uniq, cut, tr, diff,
-#       cmp and the checksum tools: commands that run nothing from their words). Every other literal word keeps the
-#       search going: a wrapper and its operands (xargs timeout 5 $F ., xargs timeout -s KILL 5 $F .), a wrapper the
-#       guard does not list (xargs fakeroot $F .), or any command that may run its arguments. So no table of each
-#       wrapper operand is needed: an operand is a literal word that is not on XSAFE, and the search goes on past it. A
-#       literal word right after an option word counts as that option value and never ends the search, unless the
-#       option carries its value (-n1, -j4, --max-args=1: one letter and digits, or an =); the xargs flags
-#       that take no value (-0, -r, -t, -p, -x, -o, a bare -e, -i or -l, --null, --no-run-if-empty, --verbose,
-#       --interactive, --exit, --open-tty, --show-limits) are read as flags. Within the search, a word that holds $ or a
-#       backtick, even quoted, is refused (xargs env -S '${F} .'). After the command word, words are its arguments and
-#       pass (ls | xargs grep "$pat", ls | xargs -0 grep "$pat"). parallel runs its command line through a shell, which
-#       expands what the outer shell left quoted, so every word of parallel before the first :::, ::::, :::+ or ::::+
-#       is read whole and refused when it holds an expansion, a glob, a quote, a backslash, $, a backtick, ~ or a brace
-#       group with a comma (ls | parallel '$F . $A', parallel 'fi\nd' ., parallel gzip "$f"); the values after ::: are
-#       quoted by parallel and not read. parallel with no literal command word runs its input lines as shell commands
-#       and is refused: cat cmds | parallel, parallel < cmds, parallel ::: a, parallel :::: f, parallel -a f. A find action
+#       W-3; step 4.11, review 4.10 W-1). The search for that command word ends only at a bare name on the XSAFE list
+#       (grep, egrep, fgrep, echo, cat, head, tail, wc, ls, cp, mv, rm, gzip and the other compressors, touch, mkdir,
+#       rmdir, chmod, chown, stat, file, du, basename, dirname, realpath, readlink, printf, uniq, cut, tr, diff, cmp and
+#       the checksum tools: commands that run nothing from their words), and only where a command word must stand: the
+#       first literal word after xargs or parallel, or the first after a bare wrapper name (env, nice, timeout, stdbuf
+#       and the others in the wrapper list), each after its options and their values. The rule, which an operand
+#       cannot fool: every other literal word (an unlisted command, a wrapper the guard does not list, a path such as
+#       /tmp/x/cat, or a wrapper operand such as the 5 of timeout 5) ends the places where a command word must stand,
+#       so after it no word ends the search, whatever its name (step 4.13, review 4.12 W-A and S-E). So xargs flock
+#       /tmp/file $F ., xargs flock cat $F ., xargs chroot /srv/cat $F ., xargs setarch ls $F ., xargs timeout 5 cat
+#       $F . and xargs /tmp/x/cat $F . are refused, where step 4.11 stopped at the operand or path because its base name
+#       was on the list. An option word is always read as an option, never as the value of the one before it. A
+#       literal word right after it counts as its value and never ends the search, unless the option carries its value
+#       or takes none. For xargs and parallel the guard reads their short letters from a table: for xargs the GNU
+#       findutils letters (flags -0 -p -r -t -x -o, an optional value written with -e, -i and -l, and a value, attached
+#       or the next word, for -a -d -E -I -L -n -P -s: -I@, -0I@, -d, and -n1 carry it), for parallel the letters of
+#       the GNU parallel manual (flags -0 -g -k -m -p -q -r -t -u -v -x -X; -e, -i and -l optional; a value for -a -C -d
+#       -E -I -j -J -L -n -N -P -s -S), checked by reading and not against the parallel source in this step. A long
+#       option written with = carries its value, the named flags (--null, --no-run-if-empty, --verbose, --interactive,
+#       --exit, --open-tty, --show-limits, and the optional --eof, --replace and --max-lines of xargs; --null,
+#       --keep-order, --group, --ungroup, --line-buffer, --verbose, --quote, --no-run-if-empty, --dry-run, --tag,
+#       --progress, --eta, --bar, --xargs and --interactive of parallel) take none, and every other letter or long option
+#       takes the next word, which fails closed (step 4.13, review 4.12 W-C). A wrapper option keeps the step 4.11
+#       reading: it takes the next word unless it holds an = or is one letter and digits. Within the search, a word that
+#       holds $ or a backtick, even quoted, is refused (xargs env -S '${F} .'). After the command word, words are its
+#       arguments and pass (ls | xargs grep "$pat", ls | xargs -0 grep "$pat", find . -name x | xargs -I@ cp @
+#       "$dst"). Not closed, found in step 4.13 by probe: the scanner reads an unquoted { or } as a command break in
+#       a command that does not trigger, so the words after a {} (xargs -I{} $F . {}, parallel echo {} "$f" ::: a) are
+#       read as a new simple command and never reach these rules; the fix is in the scanner (read a brace that is
+#       part of a word as a word character) and is left for an operator decision. rg and sort run a program through an option (rg --pre and --hostname-bin, sort --compress-program),
+#       and xargs and parallel add words from stdin, so a file named --pre=sh is an option to them: rg or sort (or a
+#       path ending /rg or /sort) in the search is refused unless a -- follows it (ls | xargs rg -n x -- passes; step
+#       4.13, review 4.12 W-B). parallel runs its command line through a shell, which expands what the outer shell left
+#       quoted, so every word of parallel before the first :::, ::::, :::+ or ::::+ is read whole and refused when it
+#       holds an expansion, a glob, a quote, a backslash, $, a backtick, ~ or a brace group with a comma (ls | parallel
+#       '$F . $A', parallel 'fi\nd' ., parallel gzip "$f"); the values after ::: are quoted by parallel and not read.
+#       That command line is runner code: this check narrows what reaches the shell parallel starts, and does not close
+#       it (see Known limitations, Runner code given inline). parallel with no literal command word runs its input lines
+#       as shell commands and is refused: cat cmds | parallel, parallel < cmds, parallel ::: a, parallel :::: f,
+#       parallel -a f. A find action
 #       word as an argument of any other command is refused unless that command word is, as written, one of grep, egrep,
 #       fgrep, rg, echo, cat, head, tail, wc and ls (the FRSAFE list, commands that run nothing from their words; "as
 #       written" means the bare name in lower case with no path, so GREP -- -ok, ./grep . -delete and /usr/bin/grep -- -ok
@@ -404,7 +429,16 @@
 #     is the permission prompt: no runner or wrapper is pre-allowed (the allow list in .claude/settings.json names
 #     none of them on 2026-12-15), so the operator sees each such command before it runs. A settings allow rule for any runner or wrapper (sh, bash, eval, python, env, xargs, timeout and the
 #     others in the Runners and wrapper lists) would let such a command run unseen, and so reopens this gap; such a
-#     rule needs the same decision again.
+#     rule needs the same decision again. Two spellings fall under this entry and are named here (step 4.13, review
+#     4.12 S-C and S-D), as found by reading: code handed to a runner through xargs, with the xargs replace string
+#     inside it (ls | xargs -I{} sh -c 'find {}' runs find with each input line, -delete included, as shell words;
+#     the find rules do not see find inside the quoted code, and sh is a runner, so find through xargs is not refused
+#     in every spelling), and the command line of parallel, which parallel hands to a shell: the guard refuses the
+#     shell characters it can see in it (see the find bullet), which narrows the gap and does not close it.
+#     parallel 'echo fixnd . -dxelete | tr -d x | sh' ::: a is refused for its quotes only because the guard reads
+#     every quote there; the GNU parallel replacement strings that run Perl ({= =}) and --rpl, which defines one, run
+#     code the guard does not read, and so do the options parallel reads from its own files (~/.parallel/config, a
+#     profile named by -J), as the A program run from disk entry says.
 #   - A program run from disk (a script, a make target, a package script) is not read. A script that writes a hook
 #     is not seen. make and the interpreters in the runner list are refused only when the command names a risk.
 #   - Bash targets are judged for write-capable commands in the list above, for sort, uniq and tree as described,
@@ -709,7 +743,15 @@
 #     backslash, $, backtick, ~ or comma brace group before the first ::: (parallel -j 4 gzip "$f", parallel grep
 #     'a.*b' ::: f), since parallel hands the command line to a shell; and parallel with no command word. parallel -j 4
 #     gzip ::: a b, parallel gzip {} ::: a and parallel 'gzip {}' ::: a pass (the outer quotes are the shell quoting
-#     of one word; what parallel sees holds no shell character).
+#     of one word; what parallel sees holds no shell character). Step 4.13 (review 4.12): an expansion after xargs
+#     or parallel once a literal word that is not a bare XSAFE name or a bare wrapper name has been read, even where
+#     that word is the command (xargs fakeroot grep "$p", xargs timeout 5 grep "$p", xargs flock /tmp/l grep "$p",
+#     xargs /usr/bin/grep "$p", xargs /usr/bin/env grep "$p"); a value option the tables do not name, or a parallel
+#     long option not on the flag list, takes the next word, so the command word after it is read as its value
+#     (parallel --silent gzip ::: a, where --silent is a flag, and parallel -Z gzip ::: a are refused as having no
+#     command word; parallel --halt-on-error 1 gzip ::: a passes); rg or sort through xargs or parallel with no -- after them (ls | xargs
+#     rg -n x, ls | xargs sort); and rg or sort with an expansion or a leading glob before -- (rg "$pat" f, rg x *.md,
+#     sort "$f", sort *.txt, rg -A "$n" x), where rg -e "$pat" f, rg -- "$pat" f, rg x ./*.md and sort -- "$f" pass.
 #   - A FRSAFE name, or any command name, remapped to another program. The guard judges a command by the name it is
 #     called by, and does not follow what that name runs. The three routes below were accepted by the operator 2026-12-18
 #     06:22 UTC; the permission prompt is the control; an allow rule that pre-allows any of hash, alias, export, a
@@ -1275,6 +1317,34 @@ function gitsub(w, cc, nw,   k, u) {
 function gpoptw(u, gs) {
   if (gs in GITFULL) return (u ~ /^--(receive-pack|upload-pack|exec)(=|$)/)
   return ((longopt(u, "receive-pack") || longopt(u, "upload-pack") || longopt(u, "exec")) && length(u) >= 3)
+}
+
+# xvalnext(cmd, u): 1 when the option word u, read for cmd (xargs, parallel, or a wrapper after them), takes the next
+# word as its value; 0 when it takes none or carries its value (-I@, -n1, -0I@, --max-args=1). The short letters of
+# xargs are those of GNU findutils (flags 0 p r t x o; e, i and l take an optional value written with them; a, d, E, I,
+# L, n, P and s take a value, the rest of the word or the next word). For parallel the letters are those the GNU
+# parallel manual gives (flags 0 g k m p q r t u v x X; e, i and l optional; a, C, d, E, I, j, J, L, n, N, P, s and S
+# take a value). A letter or long option the tables do not name takes the next word, which fails closed: a word read as
+# a value never ends the search for the command word. A wrapper (env, nice, timeout and the rest) keeps the reading of
+# step 4.11: its option takes the next word unless it holds an = or is one letter and digits (step 4.13, review 4.12
+# W-C).
+function xvalnext(cmd, u,   fl, vl, i, c) {
+  if (cmd != "xargs" && cmd != "parallel") return (u !~ /=/ && u !~ /^-[A-Za-z][0-9]+$/)
+  if (u ~ /^--/) {
+    if (index(u, "=") > 0) return 0
+    if (cmd == "xargs") return (u !~ /^--(null|no-run-if-empty|verbose|interactive|exit|open-tty|show-limits|eof|replace|max-lines|help|version)$/)
+    return (u !~ /^--(null|keep-order|group|ungroup|line-buffer|verbose|quote|no-run-if-empty|dry-run|tag|progress|eta|bar|xargs|interactive)$/)
+  }
+  fl = (cmd == "xargs") ? "0prtxo" : "0gkmpqrtuvxX"
+  vl = (cmd == "xargs") ? "adEILnPs" : "aCdEIjJLnNPsS"
+  for (i = 2; i <= length(u); i++) {
+    c = substr(u, i, 1)
+    if (index(fl, c) > 0) continue
+    if (index("eil", c) > 0) return 0
+    if (index(vl, c) > 0) return (i == length(u))
+    return 1
+  }
+  return (length(u) < 2)
 }
 
 # has_gitcomp0(s): s, split at /, has a component equal to .git, or names a git config file outside a repository: a last
@@ -2445,20 +2515,27 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
             found("find run through parallel takes more words from stdin, and one may be -exec, -delete or another find action; run find with its words written out, or pipe the names to a reader such as grep or wc")
       # xargs and parallel run a command that takes more words from stdin. An expansion or a glob that may become that
       # command (F=find; ls | xargs $F . with a file named -delete) is refused (step 4.9, review 4.8 W-3; step 4.11,
-      # review 4.10 W-1). The search for the command word ends only at a literal word on the XSAFE list (commands that
-      # run nothing from their words, such as grep, cat, gzip, cp); every other literal word keeps the search going,
-      # since it may be a wrapper operand (timeout 5), a wrapper the guard does not list (fakeroot) or a command that
-      # runs its arguments. A literal word right after an option word may be that option value (xargs -n 1 CMD), so it
-      # never ends the search; the xargs options that take no value (XFLAG: -0, -r, -t and the rest) are read as flags,
-      # so xargs -0 grep "$pat" passes. Within the search a word with $ or a backtick, quoted or not, is refused too
-      # (env -S with ${F} in it). After the command word, words are its arguments (ls | xargs grep "$pat" passes).
+      # review 4.10 W-1). The search for the command word ends only at a bare XSAFE name (no slash: commands that run
+      # nothing from their words, such as grep, cat, gzip, cp) standing where a command word must stand: the first
+      # literal word after xargs or parallel, or the first one after a bare WRAP name (env, nice, timeout and the rest),
+      # each after its options and their values. Any other literal word (an unlisted command, a wrapper the guard does
+      # not list, a path, or the operand of a wrapper, such as timeout 5 or flock FILE) clears xpos for good: what
+      # follows it may be its operands (flock /tmp/file CMD, chroot DIR CMD, setarch ARCH CMD), so no later word ends
+      # the search, whatever its name (step 4.13, review 4.12 W-A and S-E). An option word is read by xvalnext: a value
+      # written with it (-I@, -n1, -d,, --max-args=1) takes no next word, and an option the tables do not name takes
+      # the next word as its value; an option word is never read as a value. Within the search a word with $ or a
+      # backtick, quoted or not, is refused too (env -S with ${F} in it). After the command word, words are its
+      # arguments (ls | xargs grep "$pat" passes). rg and sort read options that run a program (--pre, --hostname-bin,
+      # --compress-program), and xargs and parallel add words from stdin, so rg or sort in the search is refused unless
+      # a -- follows it (before the first ::: for parallel; step 4.13, review 4.12 W-B).
       # parallel runs its command line through a shell, so every word before the first ::: or :::: is read whole: an
       # expansion, a glob, a quote, a backslash, a $, a backtick, a ~ or a brace group with a comma in it is refused
-      # (parallel -j 4 gzip "$f" included: the value of f is shell code to parallel). parallel with no literal command
+      # (parallel -j 4 gzip "$f" included: the value of f is shell code to parallel). This narrows what reaches that
+      # shell; it does not read it (see Known limitations, Runner code given inline). parallel with no literal command
       # word (cat cmds | parallel, parallel < cmds, parallel ::: a, parallel :::: f, parallel -a f) runs its input as
       # commands and is refused.
       if (name == "xargs" || name == "parallel") {
-        xopt = 0; xcur = name; xdone = 0; xcmd = 0
+        xopt = 0; xcur = name; xdone = 0; xcmd = 0; xpos = 1
         for (k = cc + 1; k <= nw; k++) {
           u = unq(w[k])
           if (name == "parallel" && u ~ /^::::?\+?$/) break
@@ -2468,17 +2545,23 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
           if (dynword(w[k]) || globword(w[k]) || u ~ /[$`]/)
             found("an expansion or a glob (" unq(w[k]) ") after " name " may become the command " name " runs, such as find, which takes more words from stdin; write the command word out in full")
           if (u == "--") { xopt = 0; continue }
-          if (u ~ /^-/) {
-            # A value written with the option (-n1, -j4, --max-args=1) takes no next word.
-            xopt = (u !~ /=/ && u !~ /^-[A-Za-z][0-9]+$/)
-            if (xcur == "xargs" && (u ~ /^-[0rtpxoeil]+$/ || u ~ /^--(null|no-run-if-empty|verbose|interactive|exit|open-tty|show-limits)$/)) xopt = 0
-            continue
-          }
+          if (u ~ /^-/) { xopt = xvalnext(xcur, u); continue }
           if (xopt) { xopt = 0; continue }
-          if (base(u) in WRAP) { xcur = base(u); continue }
+          if (u in WRAP) { xcur = u; continue }
           if (u ~ /=/) continue
           xcmd = 1
-          if (base(u) in XSAFE) { if (name == "xargs") break; xdone = 1 }
+          if (base(u) == "rg" || base(u) == "sort") {
+            xdd = 0
+            for (xk = k + 1; xk <= nw; xk++) {
+              xv = unq(w[xk])
+              if (name == "parallel" && xv ~ /^::::?\+?$/) break
+              if (xv == "--") { xdd = 1; break }
+            }
+            if (!xdd)
+              found(u " run through " name " takes more words from stdin, and one may be an option that runs a program (rg --pre, --hostname-bin, sort --compress-program); put -- after the words you write (ls | xargs rg -n x --)")
+          }
+          if (xpos && (u in XSAFE)) { if (name == "xargs") break; xdone = 1; continue }
+          xpos = 0
         }
         if (name == "parallel" && !xcmd)
           found("parallel with no command word runs its input lines (stdin, -a, ::: or :::: values) as shell commands, which the guard cannot read; write the command out, then give its values after :::")
@@ -2525,6 +2608,25 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
           u = unq(w[k])
           if (longopt(u, "compress-program") && length(u) >= 4)
             found("sort " u " runs a program; sort without --compress-program is allowed")
+        }
+      }
+      # rg and sort read their options anywhere among their words, up to --. An expansion there may hold one of those
+      # options (o=--pre=./x; rg "$o" pat), and a glob that starts with *, ? or [ may match a file named after one (a
+      # file named --pre=sh in the folder, then rg pat *, runs sh on every file). Both are refused before --, except as
+      # the value of an option that takes the next word whatever it holds: for rg -e, --regexp, -f, --file, -g and
+      # --glob; for sort -k, --key, -t, --field-separator, -o, --output, -S, --buffer-size, -T and
+      # --temporary-directory (step 4.13, review 4.12 W-B). rg -e "$pat" f, rg -- "$pat" f, rg x ./*.md and sort -- "$f"
+      # pass.
+      if (name == "rg" || name == "sort") {
+        xvn = 0
+        for (k = cc + 1; k <= nw; k++) {
+          u = unq(w[k])
+          if (xvn) { xvn = 0; continue }
+          if (u == "--") break
+          if (dynword(w[k]) || w[k] ~ /^[*?\[]/)
+            found(name " with an expansion or a glob (" u ") before -- may get an option that runs a program (rg --pre, --hostname-bin, sort --compress-program); give a pattern with -e, or put -- before the expanded words (rg -e \"$pat\" f, rg -- \"$pat\" f, sort -- \"$f\"), and start a glob with ./")
+          if (name == "rg") xvn = (u ~ /^(-e|--regexp|-f|--file|-g|--glob)$/)
+          else xvn = (u ~ /^(-k|--key|-t|--field-separator|-o|--output|-S|--buffer-size|-T|--temporary-directory)$/)
         }
       }
       if (name == "curl") {
@@ -2742,9 +2844,11 @@ BEGIN {
   split("env command xargs nohup nice time exec builtin setsid stdbuf ionice timeout sudo doas busybox", a, " ")
   for (k in a) WRAP[a[k]] = 1
   # XSAFE: command words that run nothing from their words. After xargs or parallel, the search for the command word
-  # (see scan) ends at one of these; any other literal word keeps it going (step 4.11, review 4.10 W-1). Their own
-  # writes are judged by their own rules (cp, mv, sort and the rest).
-  split("grep egrep fgrep rg echo cat head tail wc ls cp mv rm gzip gunzip bzip2 bunzip2 xz unxz zstd touch mkdir rmdir chmod chown stat file du basename dirname realpath readlink printf sort uniq cut tr diff cmp md5sum sha1sum sha256sum", a, " ")
+  # (see scan) ends at one of these, as a bare name where a command word must stand; any other literal word keeps it
+  # going (step 4.11, review 4.10 W-1; step 4.13, review 4.12 W-A). Their own writes are judged by their own rules (cp,
+  # mv, uniq and the rest). rg and sort are not on it: rg --pre and --hostname-bin, and sort --compress-program, run a
+  # program (step 4.13, review 4.12 W-B).
+  split("grep egrep fgrep echo cat head tail wc ls cp mv rm gzip gunzip bzip2 bunzip2 xz unxz zstd touch mkdir rmdir chmod chown stat file du basename dirname realpath readlink printf uniq cut tr diff cmp md5sum sha1sum sha256sum", a, " ")
   for (k in a) XSAFE[a[k]] = 1
   # XSQ: the single-quote character, built here so the program text holds none.
   XSQ = sprintf("%c", 39)

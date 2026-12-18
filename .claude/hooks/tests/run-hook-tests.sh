@@ -5459,13 +5459,107 @@ wg_both DENY "$WGP" "ls | xargs env -S '\${F} .'"
 wg_both DENY "$WGP" "ls | xargs mytool '\$x'"
 expect_reason "over-refusal pinned: xargs mytool \"\$x\" (mytool is not on XSAFE)" "$WGUARD" "$(wg_bash 'ls | xargs mytool "$x"' "$WGP")" "after xargs may become the command"
 expect_reason "over-refusal pinned: xargs env -i grep \"\$p\"" "$WGUARD" "$(wg_bash 'ls | xargs env -i grep "$p"' "$WGP")" "after xargs may become the command"
-# S-1: the xargs flags that take no value. The mutant reads every xargs option as taking a value, and xargs -0 grep
-# "$pat" is refused again.
-wg_mutant xflag -e 's/if (xcur == "xargs" \&\& /if (0 \&\& /'
+# S-1: the xargs flags that take no value. The mutant reads every short flag letter as unknown (taking a value), and
+# xargs -0 grep "$pat" is refused again (step 4.13 moved the letters into xvalnext).
+wg_mutant xflag -e 's/if (index(fl, c) > 0) continue/if (0) continue/'
 WGXF="$WGM"
-for fc in 'ls | xargs -0 grep "$pat"' 'ls | xargs -0r grep "$pat"' 'ls | xargs --null grep "$pat"' 'ls | xargs -t grep "$pat"'; do
-  expect ALLOW "an xargs flag with no value: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+for fc in 'ls | xargs -0 grep "$pat"' 'ls | xargs -0r grep "$pat"' 'ls | xargs -t grep "$pat"' 'ls | parallel -k gzip ::: a'; do
+  expect ALLOW "an xargs or parallel flag with no value: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
   expect DENY  "flag table deleted (mutant), the same call is refused: $fc" "$WGXF" "$(wg_bash "$fc" "$WGP")"
+done
+# The long xargs flags. The mutant drops --null from the flag list.
+wg_mutant xflaglong -e 's/return (u !~ \/^--(null|no-run-if-empty|verbose|interactive|exit|open-tty|show-limits|eof/return (u !~ \/^--(nullx|no-run-if-empty|verbose|interactive|exit|open-tty|show-limits|eof/'
+WGXL="$WGM"
+expect ALLOW "an xargs long flag with no value: --null" "$WGUARD" "$(wg_bash 'ls | xargs --null grep "$pat"' "$WGP")"
+expect DENY  "--null off the flag list (mutant), the same call is refused" "$WGXL" "$(wg_bash 'ls | xargs --null grep "$pat"' "$WGP")"
+# Step 4.13 (review 4.12 W-C): a value written with its option (-I{}, -0I{}, -d,, -n1) takes no next word. The mutant
+# reads every value letter as taking the next word, and each of these is refused again.
+wg_mutant xattach -e 's/if (index(vl, c) > 0) return (i == length(u))/if (index(vl, c) > 0) return 1/'
+WGXA="$WGM"
+# The replace string here is @, not {}: the guard reads an unquoted { or } as a command break (see the step 4.13 report),
+# so a {} case would not reach this rule.
+for fc in 'find . -name x | xargs -I@ cp @ "$dst"' 'ls | xargs -0 -I@ mv @ "$dir"' 'ls | xargs -0I@ mv @ "$dir"' \
+          'ls | xargs -d, grep "$p"' 'ls | xargs -n1 grep "$p"' 'ls | xargs -P4 -n1 grep "$p"'; do
+  expect ALLOW "an option with its value attached: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  expect DENY  "attached value read as the next word (mutant), the same call is refused: $fc" "$WGXA" "$(wg_bash "$fc" "$WGP")"
+done
+# A value option with nothing attached still takes the next word, and an unknown option takes it too (fail closed).
+for fc in 'ls | xargs -I cat $F .' 'ls | xargs -d cat $F .' 'ls | xargs -Q cat $F .' 'ls | xargs --frob cat $F .'; do
+  wg_both DENY "$WGP" "$fc"
+done
+expect_reason "over-refusal pinned: parallel --silent (a flag not on the list) takes the command word" "$WGUARD" "$(wg_bash 'ls | parallel --silent gzip ::: a' "$WGP")" "parallel with no command word runs its input lines"
+expect_reason "over-refusal pinned: parallel -Z (a letter not in the tables) takes the command word" "$WGUARD" "$(wg_bash 'ls | parallel -Z gzip ::: a' "$WGP")" "parallel with no command word runs its input lines"
+# Step 4.13 (review 4.12 W-A, S-E): an XSAFE name ends the search only as a bare name where a command word must stand.
+# Mutant xsafeold puts the step 4.11 test back (the base name of any literal word); mutant xsafestop (S-A) ends the
+# search at every literal word.
+wg_mutant xsafeold -e 's/if (xpos \&\& (u in XSAFE))/if (base(u) in XSAFE)/'
+WGXO="$WGM"
+wg_mutant xsafestop -e 's/if (xpos \&\& (u in XSAFE))/if (1)/'
+WGXS="$WGM"
+for fc in 'F=find; cat f | xargs flock /tmp/file $F .' 'cat f | xargs flock cat $F .' 'cat f | xargs chroot /srv/cat $F .' \
+          'cat f | xargs setarch ls $F .' 'cat f | xargs sg wc $F .' 'cat f | xargs timeout 5 cat $F .' \
+          'cat f | xargs /tmp/x/cat $F .' 'cat f | xargs /tmp/x/file $F .' 'cat f | xargs envdir /e/ls $F .'; do
+  wg_flip "an operand or a path named like an XSAFE word does not end the search: $fc" "$WGXO" "$WGP" "$fc"
+  expect DENY  "every literal word ends the search (mutant xsafestop), refused only by the real guard: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  expect ALLOW "mutant xsafestop lets it pass: $fc" "$WGXS" "$(wg_bash "$fc" "$WGP")"
+done
+expect_reason "the flock operand refusal says why" "$WGUARD" "$(wg_bash 'F=find; cat f | xargs flock /tmp/file $F .' "$WGP")" "(\$F) after xargs may become the command"
+expect_reason "over-refusal pinned: xargs fakeroot grep \"\$p\"" "$WGUARD" "$(wg_bash 'ls | xargs fakeroot grep "$p"' "$WGP")" "after xargs may become the command"
+expect_reason "over-refusal pinned: xargs timeout 5 grep \"\$p\"" "$WGUARD" "$(wg_bash 'ls | xargs timeout 5 grep "$p"' "$WGP")" "after xargs may become the command"
+expect_reason "over-refusal pinned: xargs flock /tmp/l grep \"\$p\"" "$WGUARD" "$(wg_bash 'ls | xargs flock /tmp/l grep "$p"' "$WGP")" "after xargs may become the command"
+expect_reason "over-refusal pinned: xargs /usr/bin/grep \"\$p\"" "$WGUARD" "$(wg_bash 'ls | xargs /usr/bin/grep "$p"' "$WGP")" "after xargs may become the command"
+expect_reason "over-refusal pinned: xargs /usr/bin/env grep \"\$p\"" "$WGUARD" "$(wg_bash 'ls | xargs /usr/bin/env grep "$p"' "$WGP")" "after xargs may become the command"
+wg_list ALLOW "$WGP" <<'WGA68'
+ls | xargs nice cat "$x"
+ls | xargs nice -n 5 grep "$p"
+ls | xargs env A=b grep "$p"
+ls | xargs -- grep "$p"
+ls | xargs timeout 5 grep x
+WGA68
+# Step 4.13 (review 4.12 W-B): rg and sort through xargs or parallel need a -- after them, since stdin may add
+# --pre=sh or --compress-program=sh. The mutant deletes the rule.
+wg_mutant xrgsort -e 's/if (base(u) == "rg" || base(u) == "sort") {/if (0) {/'
+WGXR="$WGM"
+for fc in 'ls | xargs rg -n x' 'ls | xargs sort' 'ls | xargs nice rg x' 'ls | xargs /usr/bin/rg x' 'parallel rg x ::: a' \
+          'ls | xargs -I@ rg x @' 'parallel sort ::: a -- b'; do
+  wg_flip "rg or sort through xargs or parallel with no -- after it: $fc" "$WGXR" "$WGP" "$fc"
+done
+expect_reason "the rg through xargs refusal says why" "$WGUARD" "$(wg_bash 'ls | xargs rg -n x' "$WGP")" "rg run through xargs takes more words from stdin"
+wg_list ALLOW "$WGP" <<'WGA69'
+ls | xargs rg -n x --
+ls | xargs sort --
+ls | xargs -I@ rg x -- @
+parallel rg x -- ::: a
+ls | xargs grep sort
+WGA69
+# rg and sort with an expansion or a leading glob before --, outside the value of an option that takes any word. The
+# mutant deletes the rule.
+wg_mutant rgsortexp -e 's/if (name == "rg" || name == "sort") {/if (0) {/'
+WGRS="$WGM"
+for fc in 'o=--pre=./x; rg "$o" pat' 'rg x *' 'rg x ?.md' 'rg x [a-z]*' 'sort "$f"' 'sort *.txt' 'rg -A "$n" x' \
+          'o=--compress-program=sh; sort -S 1 "$o" big' 'rg -n x $files'; do
+  wg_flip "rg or sort with an expansion or a leading glob before --: $fc" "$WGRS" "$WGP" "$fc"
+done
+expect_reason "the rg expansion refusal says why" "$WGUARD" "$(wg_bash 'rg "$pat" f' "$WGP")" "rg with an expansion or a glob (\$pat) before --"
+expect_reason "over-refusal pinned: sort \"\$f\"" "$WGUARD" "$(wg_bash 'sort "$f"' "$WGP")" "sort with an expansion or a glob"
+expect_reason "over-refusal pinned: rg x *.md" "$WGUARD" "$(wg_bash 'rg x *.md' "$WGP")" "rg with an expansion or a glob"
+wg_list ALLOW "$WGP" <<'WGA70'
+rg -e "$pat" f
+rg -- "$pat" f
+rg x ./*.md
+rg -n x src/*.md
+rg -g "$g" x
+rg -f "$pf" src
+sort -- "$f"
+sort -k "$k" f
+sort -t "$sep" -k 2 f
+sort -o "$out" f
+WGA70
+# W-D: each branch of the parallel whole-line check, with its reason.
+for fc in "parallel echo \"it's\" ::: x" "parallel 'echo {a,b}' ::: x" "parallel 'echo \`id\`' ::: x" \
+          'parallel echo \" ::: x' "parallel 'echo \"x\"' ::: a" 'ls | parallel gzip fi\\nd' "parallel echo 'a~b' ::: x" \
+          "parallel 'echo \$x' ::: a" "parallel grep 'a*' ::: f"; do
+  expect_reason "parallel command line read whole, one branch: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")" "parallel runs its command line through a shell"
 done
 # parallel with no literal command word runs its input lines as commands.
 wg_mutant pnocmd -e 's/if (name == "parallel" \&\& !xcmd)/if (0)/'
@@ -6605,6 +6699,26 @@ wg_awk_run() {
             'git grep --op x' 'git -C sub grep -O x' 'git my-alias -O x' 'git grep -O less' 'git --exec-path=/tmp/x status' \
             'git -C d --exec-path=/tmp/x log' 'env git --exec-path=x status'; do
     expect DENY  "[$wal] step 4.11 refused: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  done
+  # Step 4.13 (review 4.12 W-A, W-B, W-C, W-D, S-E) under each awk. The mutation controls stay in the default-awk block.
+  for fc in 'find . -name x | xargs -I@ cp @ "$dst"' 'ls | xargs -0 -I@ mv @ "$dir"' 'ls | xargs -0I@ mv @ "$dir"' \
+            'ls | xargs -d, grep "$p"' 'ls | xargs -P4 -n1 grep "$p"' 'ls | xargs --null grep "$pat"' 'ls | parallel -k gzip ::: a' \
+            'ls | xargs nice cat "$x"' 'ls | xargs nice -n 5 grep "$p"' 'ls | xargs env A=b grep "$p"' 'ls | xargs -- grep "$p"' \
+            'ls | xargs rg -n x --' 'ls | xargs sort --' 'ls | xargs -I@ rg x -- @' 'parallel rg x -- ::: a' 'ls | xargs grep sort' \
+            'rg -e "$pat" f' 'rg -- "$pat" f' 'rg x ./*.md' 'rg -n x src/*.md' 'rg -g "$g" x' 'sort -- "$f"' 'sort -k "$k" f'; do
+    expect ALLOW "[$wal] step 4.13 passes: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  done
+  for fc in 'F=find; cat f | xargs flock /tmp/file $F .' 'cat f | xargs flock cat $F .' 'cat f | xargs chroot /srv/cat $F .' \
+            'cat f | xargs setarch ls $F .' 'cat f | xargs sg wc $F .' 'cat f | xargs timeout 5 cat $F .' \
+            'cat f | xargs /tmp/x/cat $F .' 'cat f | xargs /tmp/x/file $F .' 'cat f | xargs envdir /e/ls $F .' \
+            'ls | xargs -I cat $F .' 'ls | xargs -d cat $F .' 'ls | xargs -Q cat $F .' 'ls | xargs --frob cat $F .' \
+            'ls | parallel --silent gzip ::: a' 'ls | parallel -Z gzip ::: a' 'ls | xargs fakeroot grep "$p"' \
+            'ls | xargs timeout 5 grep "$p"' 'ls | xargs /usr/bin/grep "$p"' 'ls | xargs rg -n x' 'ls | xargs sort' \
+            'ls | xargs nice rg x' 'parallel rg x ::: a' 'ls | xargs -I@ rg x @' 'parallel sort ::: a -- b' \
+            'o=--pre=./x; rg "$o" pat' 'rg x *' 'rg x ?.md' 'sort "$f"' 'sort *.txt' 'rg -A "$n" x' 'rg -n x $files' \
+            "parallel echo \"it's\" ::: x" "parallel 'echo {a,b}' ::: x" "parallel 'echo \`id\`' ::: x" 'parallel echo \" ::: x' \
+            "parallel 'echo \"x\"' ::: a" 'ls | parallel gzip fi\\nd' "parallel 'echo \$x' ::: a" "parallel grep 'a*' ::: f"; do
+    expect DENY  "[$wal] step 4.13 refused: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
   done
   wg_timed_cases "$wal"
   RUN_PATH=""
