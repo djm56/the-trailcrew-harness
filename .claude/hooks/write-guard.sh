@@ -92,11 +92,23 @@
 #       \builtin cd link as cds.
 #     - an allowed command is given an option that runs a program or reads a config file the hook cannot see: rg
 #       --pre, --pre-glob and --hostname-bin (and RIPGREP_CONFIG_PATH in the command); sort --compress-program and
-#       its abbreviations; curl -K and --config; git with --receive-pack or --upload-pack or --exec, and every
-#       abbreviation of three characters or more (--r, --rec, --u, --upl, --e, --ex, --exe), with or without =, in any
-#       git subcommand: git push, fetch and pull, and also git rebase --exec CMD, --ex CMD and --e CMD (step 4.7). git
-#       rebase -x CMD passes (the short form is not read; see Known limitations, Programs run by an option of an
-#       unlisted command). curl is also refused unless -q (or --disable) is its first argument, because curl reads ~/.curlrc
+#       its abbreviations; curl -K and --config; git with --receive-pack, --upload-pack or --exec, with or without =.
+#       In the subcommands that take one of them (push, send-pack, fetch-pack, fetch, pull, clone, ls-remote, archive
+#       and rebase, from the git 2.43 documentation and source), in any other subcommand the guard does not list, in an
+#       alias, and where it cannot name the subcommand (an expansion, or a global option it does not read, before it),
+#       every abbreviation of three characters or more is refused as well (--r, --rec, --u, --upl, --e, --ex, --exe;
+#       git rebase --ex CMD, git push --rec X). In the subcommands listed in GITFULL (add, commit, branch, status,
+#       checkout, switch, restore, reset, grep, log, diff, show, tag, merge, mv, rm, stash, blame, describe, rev-parse,
+#       ls-files, cat-file, shortlog, reflog, cherry-pick, revert, config, init, clean), which take none of the three,
+#       only the full name is refused, so git add --u, git commit --e, git branch --u, git status --u, git checkout
+#       --rec and git grep --rec pass (step 4.9, review 4.8 W-1). A short -u is --upload-pack on git clone, and is
+#       refused there in every short spelling (-u CMD, -uCMD, -qu CMD; a u after -o, -b, -c or -j is their value, not
+#       -u); it is refused the same way on git ls-remote (which has no -u in git 2.43; read so to fail closed) and on
+#       any subcommand in neither list (an alias may be clone). It is read in the words after the global options the
+#       guard reads (-C DIR, -c NAME=VALUE, -cNAME=VALUE, --git-dir and the others), so git -cuser.name=u my-alias x
+#       passes and git -cuser.name=u my-alias -u x is refused. git push -u, git add -u, git stash -u and git fetch -u
+#       (--update-head-ok) pass. git rebase -x CMD passes (the short form is not read; see Known limitations, Programs
+#       run by an option of an unlisted command). curl is also refused unless -q (or --disable) is its first argument, because curl reads ~/.curlrc
 #       first and that file can set an output file; the refusal says to write curl -q -sI ... (the settings allow
 #       rules are for curl -q -sI and curl -q -I).
 #     - a git command names hooksPath: any git word equal to config, -c (or -cNAME=VALUE), or --config-env, in a
@@ -178,7 +190,12 @@
 #       /tmp), since xargs adds words from stdin (step 4.1 of mission 2026-12-17-git-config-exec-routes-2). parallel adds
 #       words from stdin the same way, so a parallel command (also after a wrapper) with find in any word after it, as a
 #       word, after a slash or inside a quoted word, is refused (ls | parallel find ., parallel /usr/bin/find ::: .;
-#       review 4.4 W-4). A find action
+#       review 4.4 W-4). Both rules match the literal word find, so an expansion or a glob that could become the command
+#       word after xargs or parallel is refused too (F=find; ls | xargs $F ., ls | parallel $F .; step 4.9, review 4.8
+#       W-3): every expansion or glob after xargs or parallel up to the first literal word that is their command word.
+#       Option words are skipped, a literal word right after an option word counts as its value and does not end the
+#       search, and nor does a wrapper (env, nice, sudo and the rest of WRAP) or a NAME=VALUE word; after the command
+#       word, expansions are its arguments and pass (ls | xargs grep "$pat"). A find action
 #       word as an argument of any other command is refused unless that command word is, as written, one of grep, egrep,
 #       fgrep, rg, echo, cat, head, tail, wc and ls (the FRSAFE list, commands that run nothing from their words; "as
 #       written" means the bare name in lower case with no path, so GREP -- -ok, ./grep . -delete and /usr/bin/grep -- -ok
@@ -377,14 +394,16 @@
 #     none; file -C -m X writes X.mgc (a file that git does not run); find, sort, uniq and tree are covered
 #     above. The options that make an allowed command run a program or read a config file are refused by word (rg
 #     --pre, --pre-glob, --hostname-bin and RIPGREP_CONFIG_PATH; sort --compress-program; curl -K, --config and a
-#     missing -q; git --receive-pack, --upload-pack and --exec in any git subcommand, git rebase --exec included; the
-#     short git rebase -x is not read). The git program settings reached through -c, git
+#     missing -q; git --receive-pack, --upload-pack and --exec in any git subcommand, git rebase --exec included, their
+#     abbreviations outside the GITFULL subcommands, and git clone -u; the short git rebase -x is not read). The git program settings reached through -c, git
 #     config or the environment (core.pager, core.editor, core.sshCommand, diff.external, GIT_EXTERNAL_DIFF,
 #     GIT_SSH_COMMAND, GIT_EDITOR, GIT_PAGER and the others) are refused by rule 4, with the limits named in the
 #     Program-running git configuration bullet below; the shell's own config for the allowed commands is not read.
 #   - Abbreviations. A long option the guard reads is read for every abbreviation of three characters or more (--o for
 #     --output, --t for --target-directory). An abbreviation that is ambiguous for the command is read as well, which
-#     over-refuses and never under-refuses.
+#     over-refuses and never under-refuses. One exception, named: git --receive-pack, --upload-pack and --exec are read
+#     by abbreviation only outside the GITFULL subcommands (see the git bullet above), since those subcommands take
+#     none of the three and their own options share the prefixes (git add --u is --update).
 #   - Symlinks and hard links made in the same command. The physical and hard-link checks look at the file system
 #     when the hook runs, so a link that does not exist yet is not seen by them. A link made and then written through
 #     in one command (ln -s .git/hooks h; echo x > h/pre-commit, cp -rl .git gl; cp myconf gl/config, cp -s
@@ -655,6 +674,14 @@
 #     find) or parallel (ls | parallel find, and parallel grep find ::: f, where find is only a pattern). A find action word in a command that holds a substitution, a backtick, a quote, a backslash, a ( or ${, or
 #     that has any command word not on the FRSAFE list, makes the command read in full, and refused when its syntax is
 #     outside the subset (grep -n -- -ok $(pwd)/f, echo -delete $(date)).
+#   - Over-refusals of step 4.9 (review 4.8), kept on purpose and pinned by tests that check the reason. The git
+#     program options: an abbreviation of three characters or more that means another option in a subcommand outside
+#     GITFULL (git clone --rec and git push --rec, both --recurse-submodules; git pull --e, --edit), any abbreviation or
+#     short -u cluster in a subcommand the guard does not list or an alias (git my-alias -u x), and the same when a
+#     global option the guard does not read, or an expansion, comes before the subcommand (git -Cdir add --u: the guard
+#     reads -C only as its own word). xargs and parallel: an expansion after a literal word that follows a flag with no value
+#     (xargs -0 grep "$pat", where grep is read as the value of -0; parallel -j4 gzip "$f"), and an expansion that is an
+#     option value (xargs -n "$n" grep x). xargs -0 -- grep "$pat" and parallel -j 4 gzip "$f" pass.
 #   - A FRSAFE name, or any command name, remapped to another program. The guard judges a command by the name it is
 #     called by, and does not follow what that name runs. The three routes below were accepted by the operator 2026-12-18
 #     06:22 UTC; the permission prompt is the control; an allow rule that pre-allows any of hash, alias, export, a
@@ -683,7 +710,8 @@
 #     filter-branch would reopen it and needs a new decision. Which spellings pass: git rebase -x CODE, git bisect run
 #     CMD, git difftool -x CMD, git filter-branch with a filter, and git submodule foreach CMD when no word of it is a
 #     .git path; the guard reads none of them as a runner. git rebase --exec CODE, and every abbreviation down to --e,
-#     is refused by the --exec word rule in any git subcommand. git submodule foreach cp x .git/hooks/pre-commit,
+#     is refused by the --exec word rule (rebase is outside GITFULL). git clone -u CODE, -uCODE and -qu CODE, the short
+#     --upload-pack, are refused (step 4.9, review 4.8 W-2), so they are not among the spellings that pass. git submodule foreach cp x .git/hooks/pre-commit,
 #     unquoted, is refused by the rule for git subcommands that write a path; the same code quoted is one word that is
 #     not a .git path, and passes. git rebase -x and git submodule foreach with quoted code that runs cp x
 #     .git/hooks/pre-commit trigger on .git and then pass (both pinned as accepted ALLOWs in the tests). A bare find
@@ -1187,6 +1215,36 @@ function cluster(u, want, others,   i, ch, rest) {
     }
     if (index(others, ch) > 0) return
   }
+}
+
+# gitsub(w, cc, nw): the git subcommand of the git command word w[cc], or "" when the guard cannot name it. The global
+# options before it are read: one in GITGARG skips the next word; one in GITGOPT, written NAME=VALUE, or -c with its
+# value attached (-cNAME=VALUE, read as git -c elsewhere in the scanner) is skipped. Any other word that starts with -,
+# and an expansion or a glob, mean the subcommand cannot be named (step 4.9). GSK is set to the index of the last word
+# gitsub has read as a global option or the subcommand, so the -u check reads only the words after it.
+function gitsub(w, cc, nw,   k, u) {
+  for (k = cc + 1; k <= nw; k++) {
+    GSK = k - 1
+    if (dynword(w[k]) || globword(w[k])) return ""
+    u = unq(w[k])
+    if (u in GITGARG) { k++; continue }
+    if (u in GITGOPT) continue
+    if (u ~ /^--(git-dir|work-tree|namespace|config-env|super-prefix|exec-path|list-cmds)=/) continue
+    if (u ~ /^-c./) continue
+    if (u ~ /^-/ || u == "") return ""
+    GSK = k
+    return u
+  }
+  GSK = nw
+  return ""
+}
+
+# gpoptw(u, gs): u names --receive-pack, --upload-pack or --exec for the git subcommand gs. In a GITFULL subcommand
+# only the full name counts (with or without =VALUE); anywhere else every abbreviation of three characters or more.
+# (Not named gitprog: the awk program already uses that name, and the clash made awk fail to read the program.)
+function gpoptw(u, gs) {
+  if (gs in GITFULL) return (u ~ /^--(receive-pack|upload-pack|exec)(=|$)/)
+  return ((longopt(u, "receive-pack") || longopt(u, "upload-pack") || longopt(u, "exec")) && length(u) >= 3)
 }
 
 # has_gitcomp0(s): s, split at /, has a component equal to .git, or names a git config file outside a repository: a last
@@ -2355,6 +2413,24 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
         for (k = cc + 1; k <= nw; k++)
           if (unq(w[k]) ~ /(^|[^A-Za-z0-9_.-])find($|[^A-Za-z0-9_.-])/)
             found("find run through parallel takes more words from stdin, and one may be -exec, -delete or another find action; run find with its words written out, or pipe the names to a reader such as grep or wc")
+      # xargs and parallel run the first word after their own options as a command. An expansion or a glob there may
+      # become find (F=find; ls | xargs $F . with a file named -delete), so it is refused (step 4.9, review 4.8 W-3). A
+      # literal word right after an option word may be that value (xargs -n 1 CMD), so it does not end the search, and
+      # nor does a wrapper (xargs env $F) or a NAME=VALUE word. The first other literal word is the command word, and
+      # the words after it are its arguments (ls | xargs grep "$pat" passes).
+      if (name == "xargs" || name == "parallel") {
+        xopt = 0
+        for (k = cc + 1; k <= nw; k++) {
+          if (dynword(w[k]) || globword(w[k]))
+            found("an expansion or a glob (" unq(w[k]) ") after " name " may become the command " name " runs, such as find, which takes more words from stdin; write the command word out in full")
+          u = unq(w[k])
+          if (u == "--") { xopt = 0; continue }
+          if (u ~ /^-/) { xopt = (u !~ /=/); continue }
+          if (xopt) { xopt = 0; continue }
+          if ((base(u) in WRAP) || u ~ /=/) continue
+          break
+        }
+      }
 
       # sort -o FILE, tree -o FILE: the output file is written. uniq IN OUT: the second file is written.
       if (name == "sort" || name == "tree") {
@@ -2413,14 +2489,27 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
 
       if (name == "git") {
         sub_cfg = 0; sub_c = 0; gsub_w = ""; rd = 0; c0 = 0
+        # The subcommand decides how --receive-pack, --upload-pack and --exec are read (step 4.9, review 4.8 W-1, W-2).
+        gsn = gitsub(w, cc, nw)
+        # Short -u is --upload-pack on git clone (git 2.43; ls-remote is read the same way to fail closed), and may be on
+        # a subcommand the guard does not know (an alias). It is read in every short spelling: -u CODE, -uCODE, -qu CODE.
+        gsu = (gsn == "clone" || gsn == "ls-remote" || !((gsn in GITFULL) || (gsn in GITFLOOR)))
+        # On clone, -o, -b, -c and -j take a value, so a u after one of them in a cluster is that value, not -u.
+        gsoth = (gsn == "clone") ? "objcj" : ""
         for (k = cc + 1; k <= nw; k++) {
           u = unq(w[k])
-          # --receive-pack, --exec and --upload-pack name a program that git runs, in any git subcommand (push, fetch,
-          # pull, and rebase --exec). The short git rebase -x is not read here (see Known limitations).
-          # Every abbreviation of three characters or more is read (--r, --rec, --u, --upl, --e, --ex, --exe), as the
-          # Abbreviations item of the header says; this fails closed whatever git itself accepts (step 4.7).
-          if ((longopt(u, "receive-pack") && length(u) >= 3) || (longopt(u, "upload-pack") && length(u) >= 3) || (longopt(u, "exec") && length(u) >= 3))
+          # --receive-pack, --exec and --upload-pack name a program that git runs (push, fetch, pull, clone, ls-remote,
+          # archive, send-pack, fetch-pack, and rebase --exec). The short git rebase -x is not read here (see Known
+          # limitations). gpoptw reads every abbreviation of three characters or more (--r, --rec, --u, --upl, --e,
+          # --ex, --exe) outside the GITFULL subcommands, which fails closed whatever git itself accepts, and only the
+          # full name in a GITFULL subcommand (git add --u, git commit --e pass).
+          if (gpoptw(u, gsn))
             found("git " u " names a program that git runs; git push, fetch and pull without --receive-pack, --exec and --upload-pack are allowed")
+          if (gsu && k > GSK) {
+            cluster(u, "u", gsoth)
+            if (CA_FOUND)
+              found("git " (gsn == "" ? "(a subcommand the guard cannot name)" : gsn) " " u " may name the upload-pack program that git runs (-u is --upload-pack on git clone); git clone without -u is allowed")
+          }
           if (u == "--output" || u ~ /^--output=/ || (longopt(u, "output") && length(u) >= 5))
             found("git " u " writes its output to a file; git log, git diff and git show without --output are allowed")
           if (u == "config") { sub_cfg = k; if (c0 == 0) c0 = k }
@@ -2588,6 +2677,26 @@ BEGIN {
   # GITW: git subcommands that write a path they are given.
   split("init clone checkout-index archive format-patch bundle worktree submodule apply am", a, " ")
   for (k in a) GITW[a[k]] = 1
+  # GITFULL: git subcommands that take none of --receive-pack, --upload-pack and --exec (by reading; each was not checked
+  # one by one against the git 2.43 source), and run no command from their words (so not rebase, bisect, submodule,
+  # difftool, mergetool or filter-branch, whose words may hold a nested git command), so only a word that names one of
+  # those options in full is refused
+  # there (step 4.9, review 4.8 W-1). Every other subcommand, one the guard does not know, an alias, and a subcommand it
+  # cannot name keep the floor of three characters (--e, --ex, --r, --u, --upl).
+  split("add commit branch status checkout switch restore reset grep log diff show tag merge mv rm stash blame describe rev-parse ls-files cat-file shortlog reflog cherry-pick revert config init clean", a, " ")
+  for (k in a) GITFULL[a[k]] = 1
+  # GITFLOOR: the subcommands that take those options (push --receive-pack and --exec, send-pack the same, fetch-pack
+  # --upload-pack and --exec, fetch and pull --upload-pack, clone --upload-pack and -u, ls-remote --upload-pack and
+  # --exec, archive --exec, rebase --exec). Known, so a short -u there is not read as --upload-pack, except on clone and
+  # ls-remote.
+  split("push send-pack fetch-pack fetch pull clone ls-remote archive rebase", a, " ")
+  for (k in a) GITFLOOR[a[k]] = 1
+  # GITGARG: git global options that take the next word as their value. GITGOPT: git global options that take none.
+  # A global option in neither list means gitsub cannot name the subcommand.
+  split("-C -c --git-dir --work-tree --namespace --config-env --super-prefix", a, " ")
+  for (k in a) GITGARG[a[k]] = 1
+  split("-p --paginate -P --no-pager --bare --no-replace-objects --literal-pathspecs --glob-pathspecs --noglob-pathspecs --icase-pathspecs --no-optional-locks --exec-path --html-path --man-path --info-path", a, " ")
+  for (k in a) GITGOPT[a[k]] = 1
   # The setters of rule 2 (see the end of BEGIN), by kind. NSET: builtins that set a variable named by an operand or an
   # option argument (bash and zsh), unless litset finds every word plain. CSET: builtins that run code the guard does not
   # read, or load it (source, ., trap, enable -f, compgen -C and -F, zmodload; zmodload is read as a name setter too, see

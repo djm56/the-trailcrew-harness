@@ -5380,7 +5380,7 @@ wg_both DENY  "$WGP" "git rebase --exec='cp x .git/hooks/pre-commit' HEAD~1"
 expect_reason "git rebase --exec names a program that git runs" "$WGUARD" "$(wg_bash 'git rebase --exec true HEAD~1' "$WGP")" "git --exec names a program that git runs"
 # Step 4.7: the floors were 5 characters for --exec and 6 for --receive-pack and --upload-pack, against the header rule
 # of three. The mutant puts the old floors back; the short abbreviations then pass.
-wg_mutant gitprogabbr -e 's/(longopt(u, "receive-pack") \&\& length(u) >= 3) || (longopt(u, "upload-pack") \&\& length(u) >= 3) || (longopt(u, "exec") \&\& length(u) >= 3)/(longopt(u, "receive-pack") \&\& length(u) >= 6) || (longopt(u, "upload-pack") \&\& length(u) >= 6) || (longopt(u, "exec") \&\& length(u) >= 5)/'
+wg_mutant gitprogabbr -e 's/((longopt(u, "receive-pack") || longopt(u, "upload-pack") || longopt(u, "exec")) \&\& length(u) >= 3)/((longopt(u, "receive-pack") \&\& length(u) >= 6) || (longopt(u, "upload-pack") \&\& length(u) >= 6) || (longopt(u, "exec") \&\& length(u) >= 5))/'
 WGGA="$WGM"
 for fc in 'git rebase --ex true HEAD~1' 'git rebase --e true HEAD~1' 'git push --rec x origin' 'git push --r x origin' \
           'git fetch --upl x origin' 'git fetch --u x origin'; do
@@ -5393,6 +5393,64 @@ expect_reason "git rebase --ex names a program that git runs" "$WGUARD" "$(wg_ba
 wg_both DENY  "$WGP" "git submodule foreach cp x .git/hooks/pre-commit"
 expect_reason "git submodule foreach with an unquoted .git path names the rule" "$WGUARD" "$(wg_bash 'git submodule foreach cp x .git/hooks/pre-commit' "$WGP")" "git submodule with a .git path (.git/hooks/pre-commit)"
 wg_both ALLOW "$WGP" "git submodule foreach 'cp x .git/hooks/pre-commit'"
+# Step 4.9 (review 4.8 W-1): the floor of three characters applies outside the GITFULL subcommands only. In a GITFULL
+# subcommand the reviewer examples pass (pre-allowed commands, whose own options share the prefixes). The mutant applies
+# the floor everywhere, and each of them is refused again.
+wg_mutant gitfloorall -e 's/if (gs in GITFULL) return/if (0) return/'
+WGFA9="$WGM"
+for fc in 'git add --u' 'git add --up' 'git commit --e' 'git branch --u' 'git status --u' 'git checkout --rec main' \
+          'git grep --rec x' 'git -C sub add --u' 'git --no-pager log --e'; do
+  expect ALLOW "GITFULL subcommand, an abbreviation that is another option passes: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  expect DENY  "floor everywhere (mutant), the same call is refused: $fc"            "$WGFA9"  "$(wg_bash "$fc" "$WGP")"
+done
+# The full name is still refused in a GITFULL subcommand; the floor still applies in the others, in an alias and where
+# the subcommand cannot be named. git clone --rec is the over-refusal kept (--recurse-submodules).
+for fc in 'git add --exec x' 'git commit --upload-pack=x' 'git rebase --ex true HEAD~1' 'git push --rec x origin' \
+          'git my-alias --ex x' 'git -Cdir add --u' 'git $sub --ex x'; do
+  wg_both DENY "$WGP" "$fc"
+done
+expect_reason "over-refusal pinned: git clone --rec (--recurse-submodules)" "$WGUARD" "$(wg_bash 'git clone --rec u d' "$WGP")" "git --rec names a program that git runs"
+expect_reason "over-refusal pinned: git pull --e (--edit)" "$WGUARD" "$(wg_bash 'git pull --e' "$WGP")" "git --e names a program that git runs"
+expect_reason "over-refusal pinned: git -Cdir add --u (a global option the guard does not read)" "$WGUARD" "$(wg_bash 'git -Cdir add --u' "$WGP")" "git --u names a program that git runs"
+# Step 4.9 (review 4.8 W-2): short -u is --upload-pack on git clone, refused in every short spelling; ls-remote and a
+# subcommand in neither list are read the same way. The mutant deletes the -u check.
+wg_mutant gitcloneu -e 's/^          if (gsu \&\& k > GSK) {$/          if (0) {/'
+WGCU="$WGM"
+for fc in "git clone -u 'cp x .git/hooks/pre-commit;' ./repo d" 'git clone -ucat ./repo d' 'git clone -qu cat ./repo d' \
+          'git clone -quCAT ./repo d' 'git ls-remote -u cat origin' 'git my-alias -u cat ./repo d'; do
+  wg_flip "short -u as --upload-pack: $fc" "$WGCU" "$WGP" "$fc"
+done
+expect_reason "the clone -u refusal says why" "$WGUARD" "$(wg_bash 'git clone -ucat ./repo d' "$WGP")" "git clone -ucat may name the upload-pack program"
+expect_reason "over-refusal pinned: -u on an alias" "$WGUARD" "$(wg_bash 'git my-alias -u x' "$WGP")" "git my-alias -u may name the upload-pack program"
+expect_reason "-u where the subcommand cannot be named" "$WGUARD" "$(wg_bash 'git $sub -u x' "$WGP")" "(a subcommand the guard cannot name)"
+wg_list ALLOW "$WGP" <<'WGA63'
+git push -u origin task/x
+git add -u
+git stash -u
+git fetch -u origin
+git clone -b u-x ./repo d
+git clone -o upstream ./repo d
+git ls-files -u
+git -cuser.name=u my-alias x
+WGA63
+wg_both DENY "$WGP" 'git -cuser.name=u my-alias -u cat'
+# Step 4.9 (review 4.8 W-3): an expansion or a glob after xargs or parallel, before their command word, may become find.
+wg_mutant xpexp -e 's/if (name == "xargs" || name == "parallel") {/if (0) {/'
+WGXP="$WGM"
+for fc in 'F=find; ls | parallel $F .' 'F=find; ls | xargs $F .' 'ls | xargs -n 1 $F .' 'ls | xargs env $F .' \
+          'ls | xargs nice -n 5 $F .' 'ls | parallel -j 4 "$F" .' 'ls | xargs fin? .'; do
+  wg_flip "an expansion or a glob as the command word after xargs or parallel: $fc" "$WGXP" "$WGP" "$fc"
+done
+expect_reason "the xargs expansion refusal says why" "$WGUARD" "$(wg_bash 'F=find; ls | xargs $F .' "$WGP")" "after xargs may become the command xargs runs"
+expect_reason "over-refusal pinned: xargs -0 grep \"\$pat\"" "$WGUARD" "$(wg_bash 'ls | xargs -0 grep "$pat"' "$WGP")" "after xargs may become the command"
+expect_reason "over-refusal pinned: parallel -j4 gzip \"\$f\"" "$WGUARD" "$(wg_bash 'ls | parallel -j4 gzip "$f"' "$WGP")" "after parallel may become the command"
+expect_reason "over-refusal pinned: xargs -n \"\$n\" grep x" "$WGUARD" "$(wg_bash 'ls | xargs -n "$n" grep x' "$WGP")" "after xargs may become the command"
+wg_list ALLOW "$WGP" <<'WGA64'
+ls | xargs grep "$pat"
+ls | xargs -0 -- grep "$pat"
+ls | parallel -j 4 gzip "$f"
+ls | xargs -I {} cp {} "$dst"
+WGA64
 wg_list ALLOW "$WGP" <<'WGA61'
 find . -name '*.md'
 find src -type f -name "*.js"
@@ -6449,6 +6507,24 @@ wg_awk_run() {
   for fc in 'git rebase --ex true HEAD~1' 'git rebase --e true HEAD~1' 'git push --rec x origin' 'git fetch --upl x origin'; do
     expect DENY  "[$wal] short abbreviation of a git program option: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
   done
+  # Step 4.9 (review 4.8 W-1, W-2, W-3) under each awk. The mutation controls stay in the default-awk block.
+  for fc in 'git add --u' 'git add --up' 'git commit --e' 'git branch --u' 'git status --u' 'git checkout --rec main' \
+            'git grep --rec x' 'git -C sub add --u' 'git --no-pager log --e' 'git push -u origin task/x' 'git add -u' \
+            'git stash -u' 'git fetch -u origin' 'git clone -b u-x ./repo d' 'git clone -o upstream ./repo d' 'git ls-files -u' \
+            'git -cuser.name=u my-alias x' 'ls | xargs grep "$pat"' 'ls | xargs -0 -- grep "$pat"' 'ls | parallel -j 4 gzip "$f"' 'ls | xargs -I {} cp {} "$dst"'; do
+    expect ALLOW "[$wal] step 4.9 passes: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  done
+  for fc in 'git add --exec x' 'git commit --upload-pack=x' 'git my-alias --ex x' 'git -Cdir add --u' 'git $sub --ex x' \
+            "git clone -u 'cp x .git/hooks/pre-commit;' ./repo d" 'git clone -ucat ./repo d' 'git clone -qu cat ./repo d' \
+            'git clone -quCAT ./repo d' 'git ls-remote -u cat origin' 'git my-alias -u cat ./repo d' 'git -cuser.name=u my-alias -u cat' \
+            'F=find; ls | parallel $F .' 'F=find; ls | xargs $F .' 'ls | xargs -n 1 $F .' 'ls | xargs env $F .' \
+            'ls | xargs nice -n 5 $F .' 'ls | parallel -j 4 "$F" .' 'ls | xargs fin? .'; do
+    expect DENY  "[$wal] step 4.9 refused: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  done
+  expect_reason "[$wal] over-refusal pinned: git clone --rec" "$WGUARD" "$(wg_bash 'git clone --rec u d' "$WGP")" "git --rec names a program that git runs"
+  expect_reason "[$wal] over-refusal pinned: xargs -0 grep \"\$pat\"" "$WGUARD" "$(wg_bash 'ls | xargs -0 grep "$pat"' "$WGP")" "after xargs may become the command"
+  expect_reason "[$wal] over-refusal pinned: parallel -j4 gzip \"\$f\"" "$WGUARD" "$(wg_bash 'ls | parallel -j4 gzip "$f"' "$WGP")" "after parallel may become the command"
+  expect_reason "[$wal] over-refusal pinned: -u on an alias" "$WGUARD" "$(wg_bash 'git my-alias -u x' "$WGP")" "git my-alias -u may name the upload-pack program"
   wg_timed_cases "$wal"
   RUN_PATH=""
 }
