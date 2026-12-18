@@ -92,8 +92,11 @@
 #       \builtin cd link as cds.
 #     - an allowed command is given an option that runs a program or reads a config file the hook cannot see: rg
 #       --pre, --pre-glob and --hostname-bin (and RIPGREP_CONFIG_PATH in the command); sort --compress-program and
-#       its abbreviations; curl -K and --config; git push, fetch or pull with --receive-pack, --upload-pack or
-#       --exec. curl is also refused unless -q (or --disable) is its first argument, because curl reads ~/.curlrc
+#       its abbreviations; curl -K and --config; git with --receive-pack or --upload-pack or --exec, and every
+#       abbreviation of three characters or more (--r, --rec, --u, --upl, --e, --ex, --exe), with or without =, in any
+#       git subcommand: git push, fetch and pull, and also git rebase --exec CMD, --ex CMD and --e CMD (step 4.7). git
+#       rebase -x CMD passes (the short form is not read; see Known limitations, Programs run by an option of an
+#       unlisted command). curl is also refused unless -q (or --disable) is its first argument, because curl reads ~/.curlrc
 #       first and that file can set an output file; the refusal says to write curl -q -sI ... (the settings allow
 #       rules are for curl -q -sI and curl -q -I).
 #     - a git command names hooksPath: any git word equal to config, -c (or -cNAME=VALUE), or --config-env, in a
@@ -172,7 +175,10 @@
 #       directly or through a path that ends /find (/usr/bin/find, ./find). find is refused too when any of its words
 #       holds an expansion or a glob (a=-delete; find . $a, find . $(echo -delete), find "$d" -name x, find . -name *.md
 #       unquoted), since the word may become an action, and when it is run through xargs (echo -delete | xargs find
-#       /tmp), since xargs adds words from stdin (step 4.1 of mission 2026-12-17-git-config-exec-routes-2). A find action
+#       /tmp), since xargs adds words from stdin (step 4.1 of mission 2026-12-17-git-config-exec-routes-2). parallel adds
+#       words from stdin the same way, so a parallel command (also after a wrapper) with find in any word after it, as a
+#       word, after a slash or inside a quoted word, is refused (ls | parallel find ., parallel /usr/bin/find ::: .;
+#       review 4.4 W-4). A find action
 #       word as an argument of any other command is refused unless that command word is, as written, one of grep, egrep,
 #       fgrep, rg, echo, cat, head, tail, wc and ls (the FRSAFE list, commands that run nothing from their words; "as
 #       written" means the bare name in lower case with no path, so GREP -- -ok, ./grep . -delete and /usr/bin/grep -- -ok
@@ -271,10 +277,14 @@
 # awk's > write files; so sed -n 1p .git/HEAD is refused (cat, head or grep reads the same file). xargs is a
 # wrapper, not a runner, but a write-capable command reached through xargs in a command that names .git is refused,
 # because the paths it will write arrive on stdin and cannot be read. The runner rule covers only the command words in
-# that list, as command words (or after a wrapper). A program that runs code from an option of a command not on the list
-# is not read as a runner: git rebase --exec CODE and -x CODE, git bisect run, git submodule foreach, git difftool -x and
-# git filter-branch run their argument as a command, and git rebase -x QUOTED-CODE HEAD~1 holding cp x .git/hooks/pre-commit
-# triggers on .git and then passes (see Known limitations, Programs run by an option of an unlisted command).
+# that list, as command words (or after a wrapper). A git subcommand that runs code from its words is not read as a
+# runner; which spellings pass: git rebase -x CODE (git rebase --exec CODE is refused by the --exec word rule above),
+# git bisect run CMD, git difftool -x CMD and git filter-branch with a filter, and git submodule foreach CMD when no word
+# of it is a .git path. git submodule foreach cp x .git/hooks/pre-commit, unquoted, is refused by the rule for git
+# subcommands that write a path (submodule is one of them, and .git/hooks/pre-commit is a word of its own); quoted code
+# holding .git is one word that is not a .git path, so git submodule foreach 'cp x .git/hooks/pre-commit' passes. So
+# git rebase -x QUOTED-CODE HEAD~1 and git submodule foreach QUOTED-CODE, holding cp x .git/hooks/pre-commit, trigger
+# on .git and then pass (see Known limitations, Programs run by an option of an unlisted command).
 #
 # Failing closed. A write-capable command, a redirect or a git command that the scanner cannot read in a triggered
 # command is refused with the reason. A write-capable command that has an expansion or a glob as a word, in a
@@ -291,7 +301,8 @@
 #     00, then 2 to 7, then a hex digit); or
 #   - it is a Bash command (without jq: any input that names Bash) and could name .git by any spelling the scanner
 #     reads: it holds a quote, a backslash, $, a backtick, a glob character (* ? [), a brace, or a > (a redirect), or
-#     a write-capable word (cp, mv, tee, sort, uniq, tree, env, git config and the others in the list above); or
+#     a write-capable word (cp, mv, tee, sort, uniq, tree, env, git config and the others in the list above), or xargs
+#     or parallel, which add words from stdin; or
 #   - it is a Bash command that could carry a route of rule 4 (raw_gitprog, added in review 2.1, C-2): the text holds,
 #     as a plain substring, one of the variables of rule 4 followed by = or += (EDITOR=, PAGER=cat too, GIT_CONFIG_KEY_0=;
 #     the same names the scanner refuses, anywhere in the text, after export, declare, env and the like), or holds git as
@@ -366,7 +377,8 @@
 #     none; file -C -m X writes X.mgc (a file that git does not run); find, sort, uniq and tree are covered
 #     above. The options that make an allowed command run a program or read a config file are refused by word (rg
 #     --pre, --pre-glob, --hostname-bin and RIPGREP_CONFIG_PATH; sort --compress-program; curl -K, --config and a
-#     missing -q; git --receive-pack, --upload-pack and --exec). The git program settings reached through -c, git
+#     missing -q; git --receive-pack, --upload-pack and --exec in any git subcommand, git rebase --exec included; the
+#     short git rebase -x is not read). The git program settings reached through -c, git
 #     config or the environment (core.pager, core.editor, core.sshCommand, diff.external, GIT_EXTERNAL_DIFF,
 #     GIT_SSH_COMMAND, GIT_EDITOR, GIT_PAGER and the others) are refused by rule 4, with the limits named in the
 #     Program-running git configuration bullet below; the shell's own config for the allowed commands is not read.
@@ -640,13 +652,15 @@
 #     and a quoted action word given whole to an unlisted command (git commit -m "-delete"; a longer quoted message that
 #     only mentions it passes). find with an expansion or a glob word is refused (find "$d" -name x, find . -name *.md
 #     unquoted; the operator decided on 2026-12-18 06:22 UTC to keep this), and so is find run through xargs (ls | xargs
-#     find). A find action word in a command that holds a substitution, a backtick, a quote, a backslash, a ( or ${, or
-#     that has any command word not on the FRSAFE list, makes the command read in full, so its syntax is refused as before
-#     step 3 (grep -n -- -ok $(pwd)/f, echo -delete $(date)).
+#     find) or parallel (ls | parallel find, and parallel grep find ::: f, where find is only a pattern). A find action word in a command that holds a substitution, a backtick, a quote, a backslash, a ( or ${, or
+#     that has any command word not on the FRSAFE list, makes the command read in full, and refused when its syntax is
+#     outside the subset (grep -n -- -ok $(pwd)/f, echo -delete $(date)).
 #   - A FRSAFE name, or any command name, remapped to another program. The guard judges a command by the name it is
-#     called by, and does not follow what that name runs. Accepted by the operator 2026-12-18 06:22 UTC; the permission
-#     prompt is the control; an allow rule for hash, alias, export or git rebase would reopen it and needs a new decision.
-#     The routes, by what they do:
+#     called by, and does not follow what that name runs. The three routes below were accepted by the operator 2026-12-18
+#     06:22 UTC; the permission prompt is the control; an allow rule that pre-allows any of hash, alias, export, a
+#     command that starts with a PATH= prefix, or env with PATH= would reopen them and needs a new decision. The route of
+#     a program planted on PATH is a separate entry (the next one), not covered by this acceptance. The routes, by what
+#     they do:
 #       * hash -p PROGRAM NAME (bash) makes NAME run PROGRAM in the same command: hash -p /usr/bin/find grep; grep .
 #         -delete runs find -delete, and grep is a FRSAFE name, so neither the find rules nor the trigger see it. The same
 #         route gets past the write-capable list and the runner rule (review 4.2, reported by reading, not probed here):
@@ -654,26 +668,36 @@
 #         cat -c CODE runs CODE as a shell.
 #       * alias NAME=PROGRAM, then a newline, then NAME ...: zsh (and bash with expand_aliases) expands the alias on the
 #         later line, so alias grep=find, a newline, grep . -delete runs find -delete.
-#       * A PATH= prefix or export PATH= in the same command, next to a program the same command copies or links into a
-#         directory on that PATH under a FRSAFE name or any other name the guard trusts.
-#       * A program named grep (or any name the guard trusts) planted earlier in a directory on PATH, or a symlink to
-#         find under such a name: it runs when the trusted name is typed (this is the program-from-disk limitation above,
-#         named here for the find rules).
+#       * A PATH= prefix, env PATH= or export PATH= in the same command, next to a program the same command copies or
+#         links into a directory on that PATH under a FRSAFE name or any other name the guard trusts.
+#   - A program planted on PATH under a name the guard trusts. Accepted by the operator 2026-12-18 07:46 UTC; no
+#     permission prompt guards it (cp, cat, grep and the other pre-allowed commands can plant and run it); closing it
+#     needs a different kind of control (a read-only .git, or a PATH with no user-writable directory before the system
+#     directories). A program named grep, cat or any name the guard trusts, or a symlink to find under such a name, is
+#     copied earlier into a directory on PATH (cp /bin/cp ~/.local/bin/cat passes, since its target names no .git); a
+#     later call that types the trusted name runs it (cat x .git/hooks/pre-commit then copies into .git/hooks, and grep
+#     . -delete runs find -delete). This is the program-from-disk limitation above, named here for the find rules and
+#     the write-capable list.
 #   - Programs run by an option of an unlisted command. Accepted by the operator 2026-12-18 06:22 UTC; the permission
-#     prompt is the control; an allow rule for hash, alias, export or git rebase would reopen it and needs a new decision.
-#     git rebase --exec CODE (and -x CODE), git bisect run CMD, git submodule foreach CMD, git difftool -x CMD and git
-#     filter-branch run their argument as a command, and the guard reads none of them as a runner. git rebase -x with
-#     quoted code that runs cp x .git/hooks/pre-commit, then HEAD~1, triggers on .git and then passes. A bare find action
-#     word among their words is refused by the find-action-word rule (git bisect run find . -delete); quoted code is not.
+#     prompt is the control; an allow rule that pre-allows git rebase, git bisect, git submodule, git difftool or git
+#     filter-branch would reopen it and needs a new decision. Which spellings pass: git rebase -x CODE, git bisect run
+#     CMD, git difftool -x CMD, git filter-branch with a filter, and git submodule foreach CMD when no word of it is a
+#     .git path; the guard reads none of them as a runner. git rebase --exec CODE, and every abbreviation down to --e,
+#     is refused by the --exec word rule in any git subcommand. git submodule foreach cp x .git/hooks/pre-commit,
+#     unquoted, is refused by the rule for git subcommands that write a path; the same code quoted is one word that is
+#     not a .git path, and passes. git rebase -x and git submodule foreach with quoted code that runs cp x
+#     .git/hooks/pre-commit trigger on .git and then pass (both pinned as accepted ALLOWs in the tests). A bare find
+#     action word among their words is refused by the find-action-word rule (git bisect run find . -delete); quoted code
+#     is not.
 #   - The find rules of step 4.1 on the fail-closed path (awk missing or failing, jq missing, a command over 32768
 #     bytes). Step 4.1 named this as a possible gap; review 4.2 S-3 found, by reading, that it is covered in practice, and
 #     it is withdrawn. That path refuses any find action word, and any Bash command holding a quote, a backslash, $, a
-#     backtick or a glob character (see Failing closed), so find with an expansion or a glob is refused there, and so is
-#     find through xargs whenever the text holds an action word or one of those characters. NOT closed and NOT accepted
-#     (found in step 4.3, reported for an operator decision): a plain ls | xargs find, with neither, passes on that path
-#     (the scanner refuses it). A file named -delete made by an earlier call (touch ./-delete passes) is printed by ls and
-#     handed to find as an action, so a command padded past 32768 bytes with plain text and ending ls | xargs find . runs
-#     find . -delete (by reading the raw test, not probed).
+#     backtick or a glob character (see Failing closed), so find with an expansion or a glob is refused there. find
+#     through xargs or parallel is refused there too, with no action word and none of those characters: raw_shell_meta
+#     refuses any command holding xargs or parallel as a word, since both are in its word list (xargs was already there;
+#     parallel was added in step 4.7, for review 4.4 W-4). The oversize ls | xargs find . and ls | parallel find . are
+#     pinned by tests with their reason. Step 4.3 recorded this as an open gap; that was wrong, and the operator
+#     withdrew the step it raised on 2026-12-18 07:46 UTC.
 #   - Settings deny rules (the second layer) cannot express every refusal. No deny rule exists for: a redirect or
 #     tee into a path that holds no .git text (a symlink into .git, or the cwd inside .git); a relative path or a
 #     cwd inside .git; any spelling of hooksPath other than core.hooksPath and core.hookspath, or a -c that is not
@@ -788,7 +812,8 @@ raw_risky() {
 # raw_shell_meta <text> <dec|raw>: 0 when a Bash command could name .git by a spelling the scanner reads, or write a
 # file, so that a scanner that cannot run must refuse it. The characters are the ones that build a word the shell
 # reads differently from its text (quote, backslash, $, backtick, glob, brace) and the redirect >. The words are the
-# write-capable commands, sort, uniq, tree, env and the git words that write. <dec> is a decoded command, where a
+# write-capable commands, sort, uniq, tree, env, xargs and parallel (they add words from stdin, so ls | xargs find .
+# may hand find an action) and the git words that write. <dec> is a decoded command, where a
 # double quote counts. <raw> is JSON text, where every input holds double quotes, so only a backslash (the JSON
 # spelling of a quote, a backslash or a newline inside a command), a single quote and the other characters count.
 raw_shell_meta() {
@@ -809,7 +834,7 @@ raw_shell_meta() {
     esac
   fi
   mt=" $mt0 "
-  for mw in cp mv ln link rename install tee touch mkdir mkfifo mknod chmod chown chgrp dd rsync scp curl wget tar unzip cpio patch truncate sftp sort uniq tree env xargs config init clone checkout-index format-patch worktree submodule archive bundle apply am; do
+  for mw in cp mv ln link rename install tee touch mkdir mkfifo mknod chmod chown chgrp dd rsync scp curl wget tar unzip cpio patch truncate sftp sort uniq tree env xargs parallel config init clone checkout-index format-patch worktree submodule archive bundle apply am; do
     case "$mt" in
       *[!A-Za-z0-9_.-]"$mw"[!A-Za-z0-9_.-]*) return 0 ;;
     esac
@@ -877,7 +902,7 @@ failsafe() {
       deny "could not finish its check ($1), and the working directory is inside a .git directory, where any write plants a hook, so it is refused until the check can run. Install jq and awk"
     fi
     if raw_shell_meta "$fs_text" "$3"; then
-      deny "could not finish its check ($1), and the command holds a quote, backslash, expansion, glob, brace, redirect or write-capable word that can name .git or write a file in a way only the check reads, so it is refused until the check can run. Install jq and awk"
+      deny "could not finish its check ($1), and the command holds a quote, backslash, expansion, glob, brace, redirect, write-capable word, xargs or parallel that can name .git, hand find an action or write a file in a way only the check reads, so it is refused until the check can run. Install jq and awk"
     fi
     if raw_gitprog "$fs_text" "$3"; then
       deny "could not finish its check ($1), and the command could set a program-running git setting (rule 4): it assigns a variable such as EDITOR, PAGER or GIT_SSH_COMMAND, or holds git with -c, --config-env, --config, --template or config, so it is refused until the check can run. What passes in that case: a command with none of these. Install jq and awk, or run the work in smaller commands"
@@ -2324,6 +2349,12 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
           if (dynword(w[k]) || globword(w[k]))
             found("find with an expansion or a glob (" unq(w[k]) ") may expand to -exec, -delete or another find action, which the guard cannot read; write the path and the expression out in full, and quote a -name pattern so the shell does not expand it")
       }
+      # parallel runs its words as a command and adds words from stdin, as xargs does, so find named in any word after
+      # it (find, /usr/bin/find, or find inside a quoted word) fails closed (review 4.4 W-4).
+      if (name == "parallel")
+        for (k = cc + 1; k <= nw; k++)
+          if (unq(w[k]) ~ /(^|[^A-Za-z0-9_.-])find($|[^A-Za-z0-9_.-])/)
+            found("find run through parallel takes more words from stdin, and one may be -exec, -delete or another find action; run find with its words written out, or pipe the names to a reader such as grep or wc")
 
       # sort -o FILE, tree -o FILE: the output file is written. uniq IN OUT: the second file is written.
       if (name == "sort" || name == "tree") {
@@ -2384,8 +2415,11 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
         sub_cfg = 0; sub_c = 0; gsub_w = ""; rd = 0; c0 = 0
         for (k = cc + 1; k <= nw; k++) {
           u = unq(w[k])
-          # git push, fetch and pull --receive-pack, --exec and --upload-pack name a program that git runs.
-          if ((longopt(u, "receive-pack") && length(u) >= 6) || (longopt(u, "upload-pack") && length(u) >= 6) || (longopt(u, "exec") && length(u) >= 5))
+          # --receive-pack, --exec and --upload-pack name a program that git runs, in any git subcommand (push, fetch,
+          # pull, and rebase --exec). The short git rebase -x is not read here (see Known limitations).
+          # Every abbreviation of three characters or more is read (--r, --rec, --u, --upl, --e, --ex, --exe), as the
+          # Abbreviations item of the header says; this fails closed whatever git itself accepts (step 4.7).
+          if ((longopt(u, "receive-pack") && length(u) >= 3) || (longopt(u, "upload-pack") && length(u) >= 3) || (longopt(u, "exec") && length(u) >= 3))
             found("git " u " names a program that git runs; git push, fetch and pull without --receive-pack, --exec and --upload-pack are allowed")
           if (u == "--output" || u ~ /^--output=/ || (longopt(u, "output") && length(u) >= 5))
             found("git " u " writes its output to a file; git log, git diff and git show without --output are allowed")

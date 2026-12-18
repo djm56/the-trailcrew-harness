@@ -3530,6 +3530,17 @@ expect_reason "over-refusal pinned: a 200 KB PAGER=cat git log" "$WGUARD" "$(wg_
 expect_reason "over-refusal pinned: a 200 KB git log --stat -c (review 2.2 WR-1)" "$WGUARD" "$(wg_bigjson "$WGBIGD/g16.txt" "$WGP")" "could set a program-running git setting (rule 4)"
 expect_reason "the oversize rule 4 refusal says why and what passes" "$WGUARD" "$(wg_bigjson "$WGBIGD/g1.txt" "$WGP")" "What passes in that case: a command with none of these"
 expect_prefix "the oversize rule 4 refusal starts with write-guard: " "$WGUARD" "$(wg_bigjson "$WGBIGD/g1.txt" "$WGP")" "write-guard: "
+# Review 4.4 W-1 and W-4: find through xargs or parallel on the fail-closed path. Neither command holds a find action
+# word or a character raw_shell_meta reads, so only its word list (xargs, and parallel since step 4.7) refuses them. An
+# earlier call could make a file named -delete, which ls prints and xargs or parallel hands to find as an action.
+wg_bigcmd f1 'ls | xargs find .'
+wg_bigcmd f2 'ls | parallel find .'
+expect_reason "a 200 KB ls | xargs find . is refused on the fail-closed path" "$WGUARD" "$(wg_bigjson "$WGBIGD/f1.txt" "$WGP")" "write-capable word, xargs or parallel that can name .git, hand find an action"
+expect_reason "a 200 KB ls | parallel find . is refused on the fail-closed path" "$WGUARD" "$(wg_bigjson "$WGBIGD/f2.txt" "$WGP")" "write-capable word, xargs or parallel that can name .git, hand find an action"
+wg_mutant rawxargs -e 's/ env xargs parallel config / env parallel config /'
+expect ALLOW "xargs deleted from the raw word list, the 200 KB ls | xargs find . passes" "$WGM" "$(wg_bigjson "$WGBIGD/f1.txt" "$WGP")"
+wg_mutant rawparallel -e 's/ env xargs parallel config / env xargs config /'
+expect ALLOW "parallel deleted from the raw word list, the 200 KB ls | parallel find . passes" "$WGM" "$(wg_bigjson "$WGBIGD/f2.txt" "$WGP")"
 
 echo "== write-guard.sh: Bash, pre-allowed commands that write a file (sort, uniq, tree, curl), and targets on a short option (C2)"
 wg_list DENY "$WGP" <<'WGD13'
@@ -5346,6 +5357,42 @@ WGFX="$WGM"
 for fc in 'echo -delete | xargs find /tmp' 'ls | xargs find' 'xargs -0 find src < list'; do
   wg_flip "find through xargs: $fc" "$WGFX" "$WGP" "$fc"
 done
+# Review 4.4 W-4: parallel adds words from stdin as xargs does, so find named in any word after parallel is refused.
+wg_mutant findparallel -e 's/if (name == "parallel")/if (0)/'
+WGFP="$WGM"
+for fc in 'ls | parallel find .' 'env parallel /usr/bin/find ::: .' 'parallel "find ." ::: x' 'parallel -j1 find ::: src'; do
+  wg_flip "find through parallel: $fc" "$WGFP" "$WGP" "$fc"
+done
+expect_reason "the parallel refusal says why" "$WGUARD" "$(wg_bash 'ls | parallel find .' "$WGP")" "find run through parallel takes more words from stdin"
+expect_reason "over-refusal pinned: find as a grep pattern under parallel" "$WGUARD" "$(wg_bash 'parallel grep find ::: f' "$WGP")" "find run through parallel"
+wg_list ALLOW "$WGP" <<'WGA62'
+parallel grep -n x ::: f
+parallel echo ::: finder
+ls | parallel wc -l
+WGA62
+# Review 4.4 W-2: which git rebase spellings pass. --exec and every abbreviation of three characters or more (--e, --ex,
+# --exe; step 4.7) is refused in any git subcommand by the word rule; the short -x is not read. The -x pass below is the accepted limitation (operator 2026-12-18 06:22 UTC, Programs run
+# by an option of an unlisted command): it is pinned as ALLOW so a change to it is seen, not as a wanted behaviour.
+wg_both ALLOW "$WGP" "git rebase -x 'cp x .git/hooks/pre-commit' HEAD~1"
+wg_both DENY  "$WGP" "git rebase --exec true HEAD~1"
+wg_both DENY  "$WGP" "git rebase --exe true HEAD~1"
+wg_both DENY  "$WGP" "git rebase --exec='cp x .git/hooks/pre-commit' HEAD~1"
+expect_reason "git rebase --exec names a program that git runs" "$WGUARD" "$(wg_bash 'git rebase --exec true HEAD~1' "$WGP")" "git --exec names a program that git runs"
+# Step 4.7: the floors were 5 characters for --exec and 6 for --receive-pack and --upload-pack, against the header rule
+# of three. The mutant puts the old floors back; the short abbreviations then pass.
+wg_mutant gitprogabbr -e 's/(longopt(u, "receive-pack") \&\& length(u) >= 3) || (longopt(u, "upload-pack") \&\& length(u) >= 3) || (longopt(u, "exec") \&\& length(u) >= 3)/(longopt(u, "receive-pack") \&\& length(u) >= 6) || (longopt(u, "upload-pack") \&\& length(u) >= 6) || (longopt(u, "exec") \&\& length(u) >= 5)/'
+WGGA="$WGM"
+for fc in 'git rebase --ex true HEAD~1' 'git rebase --e true HEAD~1' 'git push --rec x origin' 'git push --r x origin' \
+          'git fetch --upl x origin' 'git fetch --u x origin'; do
+  wg_flip "a short abbreviation of a git program option: $fc" "$WGGA" "$WGP" "$fc"
+done
+expect_reason "git rebase --ex names a program that git runs" "$WGUARD" "$(wg_bash 'git rebase --ex true HEAD~1' "$WGP")" "git --ex names a program that git runs"
+# git submodule foreach with a .git path as a word of its own is refused by the rule for git subcommands that write a
+# path. The same code quoted is one word that is not a .git path, and passes: the accepted route (operator 2026-12-18
+# 06:22 UTC), pinned as ALLOW so a change to it is seen.
+wg_both DENY  "$WGP" "git submodule foreach cp x .git/hooks/pre-commit"
+expect_reason "git submodule foreach with an unquoted .git path names the rule" "$WGUARD" "$(wg_bash 'git submodule foreach cp x .git/hooks/pre-commit' "$WGP")" "git submodule with a .git path (.git/hooks/pre-commit)"
+wg_both ALLOW "$WGP" "git submodule foreach 'cp x .git/hooks/pre-commit'"
 wg_list ALLOW "$WGP" <<'WGA61'
 find . -name '*.md'
 find src -type f -name "*.js"
@@ -6388,6 +6435,19 @@ wg_awk_run() {
             '=find . -delete' 'git bisect run find . -delete' 'a=-delete; find . $a' 'find "$d" -name x' 'find . -name *.md' \
             'echo -delete | xargs find /tmp' 'ls | xargs find'; do
     expect DENY  "[$wal] find action that may reach find: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  done
+  # Step 4.7 (review 4.4 W-4): find through parallel, and the parallel commands that pass, under each awk. The mutant
+  # flips stay in the default-awk block.
+  for fc in 'ls | parallel find .' 'env parallel /usr/bin/find ::: .' 'parallel "find ." ::: x' 'parallel -j1 find ::: src'; do
+    expect DENY  "[$wal] find through parallel: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  done
+  expect_reason "[$wal] over-refusal pinned: find as a grep pattern under parallel" "$WGUARD" "$(wg_bash 'parallel grep find ::: f' "$WGP")" "find run through parallel"
+  for fc in 'parallel grep -n x ::: f' 'parallel echo ::: finder' 'ls | parallel wc -l'; do
+    expect ALLOW "[$wal] parallel with no find word: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  done
+  # Step 4.7: every abbreviation of three characters or more of the git program options, under each awk.
+  for fc in 'git rebase --ex true HEAD~1' 'git rebase --e true HEAD~1' 'git push --rec x origin' 'git fetch --upl x origin'; do
+    expect DENY  "[$wal] short abbreviation of a git program option: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
   done
   wg_timed_cases "$wal"
   RUN_PATH=""
