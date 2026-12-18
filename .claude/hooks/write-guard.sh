@@ -174,7 +174,9 @@
 #       unquoted), since the word may become an action, and when it is run through xargs (echo -delete | xargs find
 #       /tmp), since xargs adds words from stdin (step 4.1 of mission 2026-12-17-git-config-exec-routes-2). A find action
 #       word as an argument of any other command is refused unless that command word is, as written, one of grep, egrep,
-#       fgrep, rg, echo, cat, head, tail, wc and ls (the FRSAFE list, commands that run nothing from their words): a
+#       fgrep, rg, echo, cat, head, tail, wc and ls (the FRSAFE list, commands that run nothing from their words; "as
+#       written" means the bare name in lower case with no path, so GREP -- -ok, ./grep . -delete and /usr/bin/grep -- -ok
+#       are refused; findreach below reads the text lower-cased, so it treats GREP as grep, and scan then refuses it): a
 #       wrapper the guard does not list (fakeroot find . -delete, prlimit, setpriv, zsh repeat 1 find . -delete), a find
 #       under another name (gfind, zsh =find) or a command that runs a program from its words (git bisect run find .
 #       -delete) may run find with it, and the guard cannot tell which (review 4 W-2; an allowlist, so a name nobody
@@ -184,7 +186,7 @@
 #       when a find action word is in the text, unless findreach shows the action cannot reach find: the raw text holds
 #       no quote, backslash, backtick, ( or ) and no ${ (a substitution in any form, which scan does not read as commands,
 #       and quoting, which would make its word reading differ from the shell), and every simple command, cut at ; | &
-#       and newline, has a FRSAFE command word, written bare, with no VAR=value prefix. A redirect before the command
+#       and newline, has a FRSAFE command word with no path and no VAR=value prefix (compared after lower-casing). A redirect before the command
 #       word does not hide it: the operator and its target are skipped (>/dev/null find . -delete is read as find), and a
 #       redirect it cannot read plainly keeps the trigger. Step 3 of this mission had narrowed the trigger to command
 #       words that are find, a runner or an expansion, and cut the text at < and >, so echo `>/dev/null find . -delete`
@@ -268,7 +270,11 @@
 # refused, and grep -n -- -ok f alone is not) or --output, since what it runs cannot be read. sed and awk are on the list because sed -i, sed w and
 # awk's > write files; so sed -n 1p .git/HEAD is refused (cat, head or grep reads the same file). xargs is a
 # wrapper, not a runner, but a write-capable command reached through xargs in a command that names .git is refused,
-# because the paths it will write arrive on stdin and cannot be read.
+# because the paths it will write arrive on stdin and cannot be read. The runner rule covers only the command words in
+# that list, as command words (or after a wrapper). A program that runs code from an option of a command not on the list
+# is not read as a runner: git rebase --exec CODE and -x CODE, git bisect run, git submodule foreach, git difftool -x and
+# git filter-branch run their argument as a command, and git rebase -x QUOTED-CODE HEAD~1 holding cp x .git/hooks/pre-commit
+# triggers on .git and then passes (see Known limitations, Programs run by an option of an unlisted command).
 #
 # Failing closed. A write-capable command, a redirect or a git command that the scanner cannot read in a triggered
 # command is refused with the reason. A write-capable command that has an expansion or a glob as a word, in a
@@ -627,6 +633,47 @@
 #   - Wrapped commands and a "." word. Every word after env, command, xargs and the other wrappers is judged as a
 #     command word, so a "." there (env find . -delete) reads as the source command and is refused as a runner. It
 #     over-refuses; it never under-refuses.
+#   - Over-refusals of the find rules (step 4.1 of mission 2026-12-17-git-config-exec-routes-2), kept on purpose and each
+#     pinned by a test that checks the reason, in the per-awk block. A find action word as an argument of a command word
+#     that is not find and not on the FRSAFE list is refused whatever that command does with it: env grep -- -ok f, time
+#     grep -- -ok f and xargs grep -- -ok (a wrapper before a FRSAFE name is not followed through), git grep -e -delete,
+#     and a quoted action word given whole to an unlisted command (git commit -m "-delete"; a longer quoted message that
+#     only mentions it passes). find with an expansion or a glob word is refused (find "$d" -name x, find . -name *.md
+#     unquoted; the operator decided on 2026-12-18 06:22 UTC to keep this), and so is find run through xargs (ls | xargs
+#     find). A find action word in a command that holds a substitution, a backtick, a quote, a backslash, a ( or ${, or
+#     that has any command word not on the FRSAFE list, makes the command read in full, so its syntax is refused as before
+#     step 3 (grep -n -- -ok $(pwd)/f, echo -delete $(date)).
+#   - A FRSAFE name, or any command name, remapped to another program. The guard judges a command by the name it is
+#     called by, and does not follow what that name runs. Accepted by the operator 2026-12-18 06:22 UTC; the permission
+#     prompt is the control; an allow rule for hash, alias, export or git rebase would reopen it and needs a new decision.
+#     The routes, by what they do:
+#       * hash -p PROGRAM NAME (bash) makes NAME run PROGRAM in the same command: hash -p /usr/bin/find grep; grep .
+#         -delete runs find -delete, and grep is a FRSAFE name, so neither the find rules nor the trigger see it. The same
+#         route gets past the write-capable list and the runner rule (review 4.2, reported by reading, not probed here):
+#         hash -p /bin/cp cat; cat x .git/hooks/pre-commit copies into .git/hooks, and hash -p /bin/sh cat followed by
+#         cat -c CODE runs CODE as a shell.
+#       * alias NAME=PROGRAM, then a newline, then NAME ...: zsh (and bash with expand_aliases) expands the alias on the
+#         later line, so alias grep=find, a newline, grep . -delete runs find -delete.
+#       * A PATH= prefix or export PATH= in the same command, next to a program the same command copies or links into a
+#         directory on that PATH under a FRSAFE name or any other name the guard trusts.
+#       * A program named grep (or any name the guard trusts) planted earlier in a directory on PATH, or a symlink to
+#         find under such a name: it runs when the trusted name is typed (this is the program-from-disk limitation above,
+#         named here for the find rules).
+#   - Programs run by an option of an unlisted command. Accepted by the operator 2026-12-18 06:22 UTC; the permission
+#     prompt is the control; an allow rule for hash, alias, export or git rebase would reopen it and needs a new decision.
+#     git rebase --exec CODE (and -x CODE), git bisect run CMD, git submodule foreach CMD, git difftool -x CMD and git
+#     filter-branch run their argument as a command, and the guard reads none of them as a runner. git rebase -x with
+#     quoted code that runs cp x .git/hooks/pre-commit, then HEAD~1, triggers on .git and then passes. A bare find action
+#     word among their words is refused by the find-action-word rule (git bisect run find . -delete); quoted code is not.
+#   - The find rules of step 4.1 on the fail-closed path (awk missing or failing, jq missing, a command over 32768
+#     bytes). Step 4.1 named this as a possible gap; review 4.2 S-3 found, by reading, that it is covered in practice, and
+#     it is withdrawn. That path refuses any find action word, and any Bash command holding a quote, a backslash, $, a
+#     backtick or a glob character (see Failing closed), so find with an expansion or a glob is refused there, and so is
+#     find through xargs whenever the text holds an action word or one of those characters. NOT closed and NOT accepted
+#     (found in step 4.3, reported for an operator decision): a plain ls | xargs find, with neither, passes on that path
+#     (the scanner refuses it). A file named -delete made by an earlier call (touch ./-delete passes) is printed by ls and
+#     handed to find as an action, so a command padded past 32768 bytes with plain text and ending ls | xargs find . runs
+#     find . -delete (by reading the raw test, not probed).
 #   - Settings deny rules (the second layer) cannot express every refusal. No deny rule exists for: a redirect or
 #     tee into a path that holds no .git text (a symlink into .git, or the cwd inside .git); a relative path or a
 #     cwd inside .git; any spelling of hooksPath other than core.hooksPath and core.hookspath, or a -c that is not

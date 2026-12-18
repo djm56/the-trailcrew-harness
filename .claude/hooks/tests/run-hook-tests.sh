@@ -6359,6 +6359,19 @@ wg_awk_run() {
   expect_reason "[$wal] refusal names the KSH_ARRAYS option word" "$WGUARD" "$(wg_bash 'setopt ksh_arrays; set -A a x -T; cd hk' "$TLC3")" "set -T (it may turn on cdable_vars)"
   expect_reason "[$wal] refusal names the expansion value" "$WGUARD" "$(wg_bash 'set -A a -T$x; cd hk' "$TLC3")" "set -A with an array value that is an expansion or a glob (-T\$x)"
   expect_reason "[$wal] refusal names the command word before a find action" "$WGUARD" "$(wg_bash 'fakeroot find . -delete' "$WGP")" "is an argument of fakeroot"
+  # Over-refusals of the find rules, named in the header (step 4.3 polish, review 4.2 W-2), pinned by reason.
+  expect_reason "[$wal] over-refusal pinned: env grep -- -ok f" "$WGUARD" "$(wg_bash 'env grep -- -ok f' "$WGP")" "(-ok) is an argument of env"
+  expect_reason "[$wal] over-refusal pinned: time grep -- -ok f" "$WGUARD" "$(wg_bash 'time grep -- -ok f' "$WGP")" "(-ok) is an argument of time"
+  expect_reason "[$wal] over-refusal pinned: xargs grep -- -ok" "$WGUARD" "$(wg_bash 'xargs grep -- -ok' "$WGP")" "(-ok) is an argument of xargs"
+  expect_reason "[$wal] over-refusal pinned: git grep -e -delete" "$WGUARD" "$(wg_bash 'git grep -e -delete' "$WGP")" "(-delete) is an argument of git"
+  expect_reason "[$wal] over-refusal pinned: git commit -m \"-delete\"" "$WGUARD" "$(wg_bash 'git commit -m "-delete"' "$WGP")" "(-delete) is an argument of git"
+  expect_reason "[$wal] over-refusal pinned: GREP -- -ok f (not the bare lower-case name)" "$WGUARD" "$(wg_bash 'GREP -- -ok f' "$WGP")" "(-ok) is an argument of GREP"
+  expect_reason "[$wal] over-refusal pinned: find \"\$d\" -name x" "$WGUARD" "$(wg_bash 'find "$d" -name x' "$WGP")" "find with an expansion or a glob"
+  expect_reason "[$wal] over-refusal pinned: find . -name *.md" "$WGUARD" "$(wg_bash 'find . -name *.md' "$WGP")" "find with an expansion or a glob (*.md)"
+  expect_reason "[$wal] over-refusal pinned: ls | xargs find" "$WGUARD" "$(wg_bash 'ls | xargs find' "$WGP")" "find run through xargs"
+  expect_reason "[$wal] over-refusal pinned: grep -n -- -ok \$(pwd)/f" "$WGUARD" "$(wg_bash 'grep -n -- -ok $(pwd)/f' "$WGP")" "(it has a find action) and uses syntax the guard does not read"
+  expect_reason "[$wal] over-refusal pinned: echo -delete \$(date)" "$WGUARD" "$(wg_bash 'echo -delete $(date)' "$WGP")" "(it has a find action) and uses syntax the guard does not read"
+  expect ALLOW "[$wal] a longer quoted message that only mentions -delete passes" "$WGUARD" "$(wg_bash 'git commit -m "remove find -delete"' "$WGP")"
   # A find action word is narrowed only for FRSAFE command words in text findreach reads (step 4.1).
   for fc in 'grep -n -- -ok file' 'grep -n -- -ok file # note' "grep 'find . -ok' notes.md" 'rg -- -exec x' \
             'echo -delete' 'echo -delete # note' 'cat <<EOF | grep -- -fprint0' '2>/dev/null grep -n -- -ok file # x' \
