@@ -107,8 +107,13 @@
 #       any subcommand in neither list (an alias may be clone). It is read in the words after the global options the
 #       guard reads (-C DIR, -c NAME=VALUE, -cNAME=VALUE, --git-dir and the others), so git -cuser.name=u my-alias x
 #       passes and git -cuser.name=u my-alias -u x is refused. git push -u, git add -u, git stash -u and git fetch -u
-#       (--update-head-ok) pass. git rebase -x CMD passes (the short form is not read; see Known limitations, Programs
-#       run by an option of an unlisted command). curl is also refused unless -q (or --disable) is its first argument, because curl reads ~/.curlrc
+#       (--update-head-ok) pass. git grep -O[CMD] and --open-files-in-pager[=CMD] run CMD (or the pager) through a
+#       shell with the matching files: refused on git grep and on any subcommand in neither list, in every spelling (-O,
+#       -Oless, -nO in a bundle, but not an O that is the value of -e, -f, -A, -B, -C or -m; --open-files-in-pager and
+#       its abbreviations down to --op), in the words after the global options (step 4.11, review 4.10 W-2). git grep
+#       -O takes its value attached only, so in git grep -O less the word less is a pattern; the -O is still refused.
+#       git grep -o and git grep -n x pass. git rebase -x CMD passes (the short form is not read; see Known limitations,
+#       Programs run by an option of an unlisted command). curl is also refused unless -q (or --disable) is its first argument, because curl reads ~/.curlrc
 #       first and that file can set an output file; the refusal says to write curl -q -sI ... (the settings allow
 #       rules are for curl -q -sI and curl -q -I).
 #     - a git command names hooksPath: any git word equal to config, -c (or -cNAME=VALUE), or --config-env, in a
@@ -168,7 +173,9 @@
 #       mix. All of this fails closed: where the guard is unsure, the command is read as a set and judged by its keys.
 #     - a command assigns one of GIT_EXTERNAL_DIFF, GIT_SSH_COMMAND, GIT_SSH, GIT_PAGER, PAGER, GIT_EDITOR, EDITOR, VISUAL,
 #       GIT_SEQUENCE_EDITOR, GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM, GIT_CONFIG, GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT,
-#       GIT_CONFIG_KEY_n, GIT_CONFIG_VALUE_n, GIT_TEMPLATE_DIR, GIT_ASKPASS, SSH_ASKPASS, GIT_PROXY_COMMAND, GIT_EXEC_PATH,
+#       GIT_CONFIG_KEY_n, GIT_CONFIG_VALUE_n, GIT_TEMPLATE_DIR, GIT_ASKPASS, SSH_ASKPASS, GIT_PROXY_COMMAND, GIT_EXEC_PATH
+#       (and its command-line twin, git --exec-path=DIR, refused in any word of a git command; bare git --exec-path only
+#       prints the path and exits in git 2.43, and git --exec-path DIR is the same print, so both pass; step 4.11),
 #       GIT_ALLOW_PROTOCOL (ext:: is a transport that runs a program), LESSOPEN or LESSCLOSE (less runs them as git pager;
 #       names are case sensitive, as in the shell): as a VAR=value or VAR+=value prefix of any command or
 #       standing alone, as a word after env (also in an env -S string, which is decoded and read as a command of its own),
@@ -192,10 +199,24 @@
 #       word, after a slash or inside a quoted word, is refused (ls | parallel find ., parallel /usr/bin/find ::: .;
 #       review 4.4 W-4). Both rules match the literal word find, so an expansion or a glob that could become the command
 #       word after xargs or parallel is refused too (F=find; ls | xargs $F ., ls | parallel $F .; step 4.9, review 4.8
-#       W-3): every expansion or glob after xargs or parallel up to the first literal word that is their command word.
-#       Option words are skipped, a literal word right after an option word counts as its value and does not end the
-#       search, and nor does a wrapper (env, nice, sudo and the rest of WRAP) or a NAME=VALUE word; after the command
-#       word, expansions are its arguments and pass (ls | xargs grep "$pat"). A find action
+#       W-3; step 4.11, review 4.10 W-1). The search for that command word ends only at a literal word on the XSAFE list
+#       (grep, egrep, fgrep, rg, echo, cat, head, tail, wc, ls, cp, mv, rm, gzip and the other compressors, touch, mkdir,
+#       rmdir, chmod, chown, stat, file, du, basename, dirname, realpath, readlink, printf, sort, uniq, cut, tr, diff,
+#       cmp and the checksum tools: commands that run nothing from their words). Every other literal word keeps the
+#       search going: a wrapper and its operands (xargs timeout 5 $F ., xargs timeout -s KILL 5 $F .), a wrapper the
+#       guard does not list (xargs fakeroot $F .), or any command that may run its arguments. So no table of each
+#       wrapper operand is needed: an operand is a literal word that is not on XSAFE, and the search goes on past it. A
+#       literal word right after an option word counts as that option value and never ends the search, unless the
+#       option carries its value (-n1, -j4, --max-args=1: one letter and digits, or an =); the xargs flags
+#       that take no value (-0, -r, -t, -p, -x, -o, a bare -e, -i or -l, --null, --no-run-if-empty, --verbose,
+#       --interactive, --exit, --open-tty, --show-limits) are read as flags. Within the search, a word that holds $ or a
+#       backtick, even quoted, is refused (xargs env -S '${F} .'). After the command word, words are its arguments and
+#       pass (ls | xargs grep "$pat", ls | xargs -0 grep "$pat"). parallel runs its command line through a shell, which
+#       expands what the outer shell left quoted, so every word of parallel before the first :::, ::::, :::+ or ::::+
+#       is read whole and refused when it holds an expansion, a glob, a quote, a backslash, $, a backtick, ~ or a brace
+#       group with a comma (ls | parallel '$F . $A', parallel 'fi\nd' ., parallel gzip "$f"); the values after ::: are
+#       quoted by parallel and not read. parallel with no literal command word runs its input lines as shell commands
+#       and is refused: cat cmds | parallel, parallel < cmds, parallel ::: a, parallel :::: f, parallel -a f. A find action
 #       word as an argument of any other command is refused unless that command word is, as written, one of grep, egrep,
 #       fgrep, rg, echo, cat, head, tail, wc and ls (the FRSAFE list, commands that run nothing from their words; "as
 #       written" means the bare name in lower case with no path, so GREP -- -ok, ./grep . -delete and /usr/bin/grep -- -ok
@@ -679,9 +700,16 @@
 #     GITFULL (git clone --rec and git push --rec, both --recurse-submodules; git pull --e, --edit), any abbreviation or
 #     short -u cluster in a subcommand the guard does not list or an alias (git my-alias -u x), and the same when a
 #     global option the guard does not read, or an expansion, comes before the subcommand (git -Cdir add --u: the guard
-#     reads -C only as its own word). xargs and parallel: an expansion after a literal word that follows a flag with no value
-#     (xargs -0 grep "$pat", where grep is read as the value of -0; parallel -j4 gzip "$f"), and an expansion that is an
-#     option value (xargs -n "$n" grep x). xargs -0 -- grep "$pat" and parallel -j 4 gzip "$f" pass.
+#     reads -C only as its own word). git grep: -O is refused even where git reads the next word as a pattern (git grep
+#     -O less), and an O in a bundle on a subcommand the guard does not list (git my-alias -nO). xargs (step 4.11): an
+#     expansion, or a word holding $ or a backtick even quoted, after a literal command word that is not on XSAFE (xargs
+#     mytool "$x", xargs sed -n "$e", xargs mytool '$x'), after a literal word that follows a wrapper option the guard
+#     reads as taking a value (xargs env -i grep "$p"), and an expansion that is an option value (xargs -n "$n" grep x).
+#     ls | xargs grep "$pat" and ls | xargs -0 grep "$pat" pass. parallel (step 4.11): any expansion, glob, quote,
+#     backslash, $, backtick, ~ or comma brace group before the first ::: (parallel -j 4 gzip "$f", parallel grep
+#     'a.*b' ::: f), since parallel hands the command line to a shell; and parallel with no command word. parallel -j 4
+#     gzip ::: a b, parallel gzip {} ::: a and parallel 'gzip {}' ::: a pass (the outer quotes are the shell quoting
+#     of one word; what parallel sees holds no shell character).
 #   - A FRSAFE name, or any command name, remapped to another program. The guard judges a command by the name it is
 #     called by, and does not follow what that name runs. The three routes below were accepted by the operator 2026-12-18
 #     06:22 UTC; the permission prompt is the control; an allow rule that pre-allows any of hash, alias, export, a
@@ -704,7 +732,9 @@
 #     copied earlier into a directory on PATH (cp /bin/cp ~/.local/bin/cat passes, since its target names no .git); a
 #     later call that types the trusted name runs it (cat x .git/hooks/pre-commit then copies into .git/hooks, and grep
 #     . -delete runs find -delete). This is the program-from-disk limitation above, named here for the find rules and
-#     the write-capable list.
+#     the write-capable list. The same holds for git merge, git cherry-pick and git revert -s NAME (and --strategy), which
+#     run git-merge-NAME from the git exec path or PATH: a program planted there under that name runs (review 4.10 W-2;
+#     the exec path itself is guarded, since GIT_EXEC_PATH and git --exec-path=DIR are refused).
 #   - Programs run by an option of an unlisted command. Accepted by the operator 2026-12-18 06:22 UTC; the permission
 #     prompt is the control; an allow rule that pre-allows git rebase, git bisect, git submodule, git difftool or git
 #     filter-branch would reopen it and needs a new decision. Which spellings pass: git rebase -x CODE, git bisect run
@@ -2413,23 +2443,45 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
         for (k = cc + 1; k <= nw; k++)
           if (unq(w[k]) ~ /(^|[^A-Za-z0-9_.-])find($|[^A-Za-z0-9_.-])/)
             found("find run through parallel takes more words from stdin, and one may be -exec, -delete or another find action; run find with its words written out, or pipe the names to a reader such as grep or wc")
-      # xargs and parallel run the first word after their own options as a command. An expansion or a glob there may
-      # become find (F=find; ls | xargs $F . with a file named -delete), so it is refused (step 4.9, review 4.8 W-3). A
-      # literal word right after an option word may be that value (xargs -n 1 CMD), so it does not end the search, and
-      # nor does a wrapper (xargs env $F) or a NAME=VALUE word. The first other literal word is the command word, and
-      # the words after it are its arguments (ls | xargs grep "$pat" passes).
+      # xargs and parallel run a command that takes more words from stdin. An expansion or a glob that may become that
+      # command (F=find; ls | xargs $F . with a file named -delete) is refused (step 4.9, review 4.8 W-3; step 4.11,
+      # review 4.10 W-1). The search for the command word ends only at a literal word on the XSAFE list (commands that
+      # run nothing from their words, such as grep, cat, gzip, cp); every other literal word keeps the search going,
+      # since it may be a wrapper operand (timeout 5), a wrapper the guard does not list (fakeroot) or a command that
+      # runs its arguments. A literal word right after an option word may be that option value (xargs -n 1 CMD), so it
+      # never ends the search; the xargs options that take no value (XFLAG: -0, -r, -t and the rest) are read as flags,
+      # so xargs -0 grep "$pat" passes. Within the search a word with $ or a backtick, quoted or not, is refused too
+      # (env -S with ${F} in it). After the command word, words are its arguments (ls | xargs grep "$pat" passes).
+      # parallel runs its command line through a shell, so every word before the first ::: or :::: is read whole: an
+      # expansion, a glob, a quote, a backslash, a $, a backtick, a ~ or a brace group with a comma in it is refused
+      # (parallel -j 4 gzip "$f" included: the value of f is shell code to parallel). parallel with no literal command
+      # word (cat cmds | parallel, parallel < cmds, parallel ::: a, parallel :::: f, parallel -a f) runs its input as
+      # commands and is refused.
       if (name == "xargs" || name == "parallel") {
-        xopt = 0
+        xopt = 0; xcur = name; xdone = 0; xcmd = 0
         for (k = cc + 1; k <= nw; k++) {
-          if (dynword(w[k]) || globword(w[k]))
-            found("an expansion or a glob (" unq(w[k]) ") after " name " may become the command " name " runs, such as find, which takes more words from stdin; write the command word out in full")
           u = unq(w[k])
+          if (name == "parallel" && u ~ /^::::?\+?$/) break
+          if (name == "parallel" && (dynword(w[k]) || globword(w[k]) || u ~ /[$`\\"*?[~]/ || index(u, XSQ) > 0 || u ~ /[{][^}]*,/))
+            found("parallel runs its command line through a shell, so " unq(w[k]) " may become shell code or a command such as find; write the command out with no expansion, glob, quote or backslash, and give values after :::")
+          if (xdone) continue
+          if (dynword(w[k]) || globword(w[k]) || u ~ /[$`]/)
+            found("an expansion or a glob (" unq(w[k]) ") after " name " may become the command " name " runs, such as find, which takes more words from stdin; write the command word out in full")
           if (u == "--") { xopt = 0; continue }
-          if (u ~ /^-/) { xopt = (u !~ /=/); continue }
+          if (u ~ /^-/) {
+            # A value written with the option (-n1, -j4, --max-args=1) takes no next word.
+            xopt = (u !~ /=/ && u !~ /^-[A-Za-z][0-9]+$/)
+            if (xcur == "xargs" && (u ~ /^-[0rtpxoeil]+$/ || u ~ /^--(null|no-run-if-empty|verbose|interactive|exit|open-tty|show-limits)$/)) xopt = 0
+            continue
+          }
           if (xopt) { xopt = 0; continue }
-          if ((base(u) in WRAP) || u ~ /=/) continue
-          break
+          if (base(u) in WRAP) { xcur = base(u); continue }
+          if (u ~ /=/) continue
+          xcmd = 1
+          if (base(u) in XSAFE) { if (name == "xargs") break; xdone = 1 }
         }
+        if (name == "parallel" && !xcmd)
+          found("parallel with no command word runs its input lines (stdin, -a, ::: or :::: values) as shell commands, which the guard cannot read; write the command out, then give its values after :::")
       }
 
       # sort -o FILE, tree -o FILE: the output file is written. uniq IN OUT: the second file is written.
@@ -2495,7 +2547,13 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
         # a subcommand the guard does not know (an alias). It is read in every short spelling: -u CODE, -uCODE, -qu CODE.
         gsu = (gsn == "clone" || gsn == "ls-remote" || !((gsn in GITFULL) || (gsn in GITFLOOR)))
         # On clone, -o, -b, -c and -j take a value, so a u after one of them in a cluster is that value, not -u.
-        gsoth = (gsn == "clone") ? "objcj" : ""
+        gsoth = (gsn == "clone") ? "objc" : ""
+        # git grep -O[CMD] and --open-files-in-pager[=CMD] run CMD (or the pager) through a shell with the matching
+        # files as arguments. Read on grep and on any subcommand in neither list (an alias may be grep), in every
+        # spelling: -O, -OCMD, -nO in a bundle, and the long option down to --op (step 4.11, review 4.10 W-2). On grep,
+        # -e, -f, -A, -B, -C and -m take a value, so an O after one of them in a bundle is that value.
+        gso = (gsn == "grep" || !((gsn in GITFULL) || (gsn in GITFLOOR)))
+        gsooth = (gsn == "grep") ? "efABCm" : ""
         for (k = cc + 1; k <= nw; k++) {
           u = unq(w[k])
           # --receive-pack, --exec and --upload-pack name a program that git runs (push, fetch, pull, clone, ls-remote,
@@ -2510,6 +2568,15 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
             if (CA_FOUND)
               found("git " (gsn == "" ? "(a subcommand the guard cannot name)" : gsn) " " u " may name the upload-pack program that git runs (-u is --upload-pack on git clone); git clone without -u is allowed")
           }
+          if (gso && k > GSK) {
+            cluster(u, "O", gsooth)
+            if (CA_FOUND || (longopt(u, "open-files-in-pager") && length(u) >= 4))
+              found("git " (gsn == "" ? "(a subcommand the guard cannot name)" : gsn) " " u " opens the matching files with a program that git runs through a shell (git grep -O, --open-files-in-pager); git grep without -O is allowed")
+          }
+          # git --exec-path=DIR puts DIR at the front of PATH for every program git starts, as GIT_EXEC_PATH does (rule 4).
+          # Bare --exec-path only prints the path and exits (step 4.11, review 4.10 W-3).
+          if (u ~ /^--exec-path=/)
+            found("git " u " makes git run its programs from that directory, as GIT_EXEC_PATH does; git without --exec-path=DIR is allowed")
           if (u == "--output" || u ~ /^--output=/ || (longopt(u, "output") && length(u) >= 5))
             found("git " u " writes its output to a file; git log, git diff and git show without --output are allowed")
           if (u == "config") { sub_cfg = k; if (c0 == 0) c0 = k }
@@ -2674,15 +2741,24 @@ BEGIN {
   # WRAP: command words that run the next command word. Every later word in the segment is judged as a command word.
   split("env command xargs nohup nice time exec builtin setsid stdbuf ionice timeout sudo doas busybox", a, " ")
   for (k in a) WRAP[a[k]] = 1
+  # XSAFE: command words that run nothing from their words. After xargs or parallel, the search for the command word
+  # (see scan) ends at one of these; any other literal word keeps it going (step 4.11, review 4.10 W-1). Their own
+  # writes are judged by their own rules (cp, mv, sort and the rest).
+  split("grep egrep fgrep rg echo cat head tail wc ls cp mv rm gzip gunzip bzip2 bunzip2 xz unxz zstd touch mkdir rmdir chmod chown stat file du basename dirname realpath readlink printf sort uniq cut tr diff cmp md5sum sha1sum sha256sum", a, " ")
+  for (k in a) XSAFE[a[k]] = 1
+  # XSQ: the single-quote character, built here so the program text holds none.
+  XSQ = sprintf("%c", 39)
   # GITW: git subcommands that write a path they are given.
   split("init clone checkout-index archive format-patch bundle worktree submodule apply am", a, " ")
   for (k in a) GITW[a[k]] = 1
   # GITFULL: git subcommands that take none of --receive-pack, --upload-pack and --exec (by reading; each was not checked
-  # one by one against the git 2.43 source), and run no command from their words (so not rebase, bisect, submodule,
-  # difftool, mergetool or filter-branch, whose words may hold a nested git command), so only a word that names one of
-  # those options in full is refused
-  # there (step 4.9, review 4.8 W-1). Every other subcommand, one the guard does not know, an alias, and a subcommand it
-  # cannot name keep the floor of three characters (--e, --ex, --r, --u, --upl).
+  # one by one against the git 2.43 source), and hold no nested git command in their words (so not rebase, bisect,
+  # submodule, difftool, mergetool or filter-branch), so only a word that names one of those options in full is refused
+  # there (step 4.9, review 4.8 W-1). Two of them do run a program, read by other rules or named: git grep -O and
+  # --open-files-in-pager run a command through a shell, and are refused by their own rule (step 4.11, review 4.10 W-2);
+  # git merge, cherry-pick and revert -s NAME run git-merge-NAME from the exec path or PATH, a program found on disk
+  # (Known limitations, A program planted on PATH). Every other subcommand, one the guard does not know, an alias, and a
+  # subcommand it cannot name keep the floor of three characters (--e, --ex, --r, --u, --upl).
   split("add commit branch status checkout switch restore reset grep log diff show tag merge mv rm stash blame describe rev-parse ls-files cat-file shortlog reflog cherry-pick revert config init clean", a, " ")
   for (k in a) GITFULL[a[k]] = 1
   # GITFLOOR: the subcommands that take those options (push --receive-pack and --exec, send-pack the same, fetch-pack

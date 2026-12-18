@@ -5442,15 +5442,81 @@ for fc in 'F=find; ls | parallel $F .' 'F=find; ls | xargs $F .' 'ls | xargs -n 
   wg_flip "an expansion or a glob as the command word after xargs or parallel: $fc" "$WGXP" "$WGP" "$fc"
 done
 expect_reason "the xargs expansion refusal says why" "$WGUARD" "$(wg_bash 'F=find; ls | xargs $F .' "$WGP")" "after xargs may become the command xargs runs"
-expect_reason "over-refusal pinned: xargs -0 grep \"\$pat\"" "$WGUARD" "$(wg_bash 'ls | xargs -0 grep "$pat"' "$WGP")" "after xargs may become the command"
-expect_reason "over-refusal pinned: parallel -j4 gzip \"\$f\"" "$WGUARD" "$(wg_bash 'ls | parallel -j4 gzip "$f"' "$WGP")" "after parallel may become the command"
 expect_reason "over-refusal pinned: xargs -n \"\$n\" grep x" "$WGUARD" "$(wg_bash 'ls | xargs -n "$n" grep x' "$WGP")" "after xargs may become the command"
 wg_list ALLOW "$WGP" <<'WGA64'
 ls | xargs grep "$pat"
 ls | xargs -0 -- grep "$pat"
-ls | parallel -j 4 gzip "$f"
 ls | xargs -I {} cp {} "$dst"
 WGA64
+# Step 4.11 (review 4.10 W-1): the search for the command word after xargs or parallel ends only at an XSAFE word, so
+# a wrapper operand (timeout 5), wrapper option values and an unlisted wrapper do not end it. Mutant xpexp above deletes
+# the whole rule.
+for fc in 'F=find; ls | xargs timeout 5 $F .' 'ls | xargs timeout -s KILL 5 $F .' 'ls | xargs timeout -k 2 5 $F .' \
+          'ls | xargs fakeroot $F .' 'ls | xargs nice -n 5 timeout 5 $F .' 'ls | xargs stdbuf -o L $F .'; do
+  wg_flip "a wrapper operand or an unlisted wrapper does not end the search: $fc" "$WGXP" "$WGP" "$fc"
+done
+wg_both DENY "$WGP" "ls | xargs env -S '\${F} .'"
+wg_both DENY "$WGP" "ls | xargs mytool '\$x'"
+expect_reason "over-refusal pinned: xargs mytool \"\$x\" (mytool is not on XSAFE)" "$WGUARD" "$(wg_bash 'ls | xargs mytool "$x"' "$WGP")" "after xargs may become the command"
+expect_reason "over-refusal pinned: xargs env -i grep \"\$p\"" "$WGUARD" "$(wg_bash 'ls | xargs env -i grep "$p"' "$WGP")" "after xargs may become the command"
+# S-1: the xargs flags that take no value. The mutant reads every xargs option as taking a value, and xargs -0 grep
+# "$pat" is refused again.
+wg_mutant xflag -e 's/if (xcur == "xargs" \&\& /if (0 \&\& /'
+WGXF="$WGM"
+for fc in 'ls | xargs -0 grep "$pat"' 'ls | xargs -0r grep "$pat"' 'ls | xargs --null grep "$pat"' 'ls | xargs -t grep "$pat"'; do
+  expect ALLOW "an xargs flag with no value: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  expect DENY  "flag table deleted (mutant), the same call is refused: $fc" "$WGXF" "$(wg_bash "$fc" "$WGP")"
+done
+# parallel with no literal command word runs its input lines as commands.
+wg_mutant pnocmd -e 's/if (name == "parallel" \&\& !xcmd)/if (0)/'
+WGPN="$WGM"
+for fc in 'cat cmds | parallel' 'parallel < cmds' 'parallel ::: a b' 'parallel :::: f' 'parallel -a f' 'parallel -j 4 ::: a'; do
+  wg_flip "parallel with no command word: $fc" "$WGPN" "$WGP" "$fc"
+done
+expect_reason "the parallel no-command refusal says why" "$WGUARD" "$(wg_bash 'cat cmds | parallel' "$WGP")" "parallel with no command word runs its input lines"
+# parallel hands its command line to a shell: every word before ::: is read whole.
+wg_mutant pmeta -e 's/if (name == "parallel" \&\& (dynword(w\[k\]) || globword(w\[k\])/if (0 \&\& (dynword(w[k]) || globword(w[k])/'
+WGPM="$WGM"
+for fc in 'ls | parallel -j 4 gzip "$f"' "parallel grep 'a.*b' ::: f" 'ls | parallel gzip fi\\nd' "parallel echo 'a~b' ::: x"; do
+  wg_flip "parallel command line read whole: $fc" "$WGPM" "$WGP" "$fc"
+done
+wg_both DENY "$WGP" "ls | parallel '\$F . \$A'"
+expect_reason "over-refusal pinned: parallel -j 4 gzip \"\$f\"" "$WGUARD" "$(wg_bash 'ls | parallel -j 4 gzip "$f"' "$WGP")" "parallel runs its command line through a shell"
+expect_reason "over-refusal pinned: parallel -j4 gzip \"\$f\"" "$WGUARD" "$(wg_bash 'ls | parallel -j4 gzip "$f"' "$WGP")" "parallel runs its command line through a shell"
+wg_list ALLOW "$WGP" <<'WGA65'
+ls | parallel -j 4 gzip ::: a b
+parallel gzip {} ::: a
+parallel 'gzip {}' ::: a
+ls | parallel wc -l
+ls | parallel -j4 gzip ::: a
+ls | xargs -n1 grep "$p"
+WGA65
+# Step 4.11 (review 4.10 W-2): git grep -O and --open-files-in-pager run a command through a shell.
+wg_mutant grepO -e 's/if (CA_FOUND || (longopt(u, "open-files-in-pager")/if (0 \&\& CA_FOUND || 0 \&\& (longopt(u, "open-files-in-pager")/'
+WGGO="$WGM"
+for fc in 'git grep -O x' 'git grep -Oless x' 'git grep -nO x' 'git grep --open-files-in-pager=vim x' 'git grep --op x' \
+          'git -C sub grep -O x' 'git my-alias -O x'; do
+  wg_flip "git grep -O: $fc" "$WGGO" "$WGP" "$fc"
+done
+expect_reason "over-refusal pinned: git grep -O less (less is a pattern; -O is still refused)" "$WGUARD" "$(wg_bash 'git grep -O less' "$WGP")" "git grep -O opens the matching files"
+wg_list ALLOW "$WGP" <<'WGA66'
+git grep -o x
+git grep -n x
+git grep -eO x
+git grep -e O x
+git grep --only-matching x
+git log -O orderfile
+WGA66
+# Step 4.11 (review 4.10 W-3): git --exec-path=DIR. Bare --exec-path only prints the path and exits.
+wg_mutant execpath -e 's#if (u ~ /^--exec-path=/)#if (0)#'
+WGEP="$WGM"
+for fc in 'git --exec-path=/tmp/x status' 'git -C d --exec-path=/tmp/x log' 'env git --exec-path=x status'; do
+  wg_flip "git --exec-path=DIR: $fc" "$WGEP" "$WGP" "$fc"
+done
+wg_list ALLOW "$WGP" <<'WGA67'
+git --exec-path
+git --exec-path /tmp/x
+WGA67
 wg_list ALLOW "$WGP" <<'WGA61'
 find . -name '*.md'
 find src -type f -name "*.js"
@@ -6511,7 +6577,7 @@ wg_awk_run() {
   for fc in 'git add --u' 'git add --up' 'git commit --e' 'git branch --u' 'git status --u' 'git checkout --rec main' \
             'git grep --rec x' 'git -C sub add --u' 'git --no-pager log --e' 'git push -u origin task/x' 'git add -u' \
             'git stash -u' 'git fetch -u origin' 'git clone -b u-x ./repo d' 'git clone -o upstream ./repo d' 'git ls-files -u' \
-            'git -cuser.name=u my-alias x' 'ls | xargs grep "$pat"' 'ls | xargs -0 -- grep "$pat"' 'ls | parallel -j 4 gzip "$f"' 'ls | xargs -I {} cp {} "$dst"'; do
+            'git -cuser.name=u my-alias x' 'ls | xargs grep "$pat"' 'ls | xargs -0 -- grep "$pat"' 'ls | xargs -I {} cp {} "$dst"'; do
     expect ALLOW "[$wal] step 4.9 passes: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
   done
   for fc in 'git add --exec x' 'git commit --upload-pack=x' 'git my-alias --ex x' 'git -Cdir add --u' 'git $sub --ex x' \
@@ -6522,9 +6588,24 @@ wg_awk_run() {
     expect DENY  "[$wal] step 4.9 refused: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
   done
   expect_reason "[$wal] over-refusal pinned: git clone --rec" "$WGUARD" "$(wg_bash 'git clone --rec u d' "$WGP")" "git --rec names a program that git runs"
-  expect_reason "[$wal] over-refusal pinned: xargs -0 grep \"\$pat\"" "$WGUARD" "$(wg_bash 'ls | xargs -0 grep "$pat"' "$WGP")" "after xargs may become the command"
-  expect_reason "[$wal] over-refusal pinned: parallel -j4 gzip \"\$f\"" "$WGUARD" "$(wg_bash 'ls | parallel -j4 gzip "$f"' "$WGP")" "after parallel may become the command"
   expect_reason "[$wal] over-refusal pinned: -u on an alias" "$WGUARD" "$(wg_bash 'git my-alias -u x' "$WGP")" "git my-alias -u may name the upload-pack program"
+  # Step 4.11 (review 4.10 W-1, W-2, W-3, S-1, S-2) under each awk. The mutation controls stay in the default-awk block.
+  for fc in 'ls | xargs -0 grep "$pat"' 'ls | xargs -0r grep "$pat"' 'ls | xargs --null grep "$pat"' 'ls | xargs -t grep "$pat"' \
+            'ls | parallel -j 4 gzip ::: a b' 'parallel gzip {} ::: a' "parallel 'gzip {}' ::: a" 'git grep -o x' 'git grep -n x' \
+            'git grep -eO x' 'git grep -e O x' 'git grep --only-matching x' 'git log -O orderfile' 'git --exec-path' \
+            'git --exec-path /tmp/x' 'git clone -b u-x ./repo d' 'ls | parallel -j4 gzip ::: a' 'ls | xargs -n1 grep "$p"'; do
+    expect ALLOW "[$wal] step 4.11 passes: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  done
+  for fc in 'F=find; ls | xargs timeout 5 $F .' 'ls | xargs timeout -s KILL 5 $F .' 'ls | xargs timeout -k 2 5 $F .' \
+            'ls | xargs fakeroot $F .' 'ls | xargs nice -n 5 timeout 5 $F .' 'ls | xargs stdbuf -o L $F .' \
+            "ls | xargs env -S '\${F} .'" "ls | xargs mytool '\$x'" 'ls | xargs mytool "$x"' 'ls | xargs env -i grep "$p"' \
+            'cat cmds | parallel' 'parallel < cmds' 'parallel ::: a b' 'parallel :::: f' 'parallel -a f' 'parallel -j 4 ::: a' \
+            'ls | parallel -j 4 gzip "$f"' 'ls | parallel -j4 gzip "$f"' "parallel grep 'a.*b' ::: f" "parallel echo 'a~b' ::: x" \
+            "ls | parallel '\$F . \$A'" 'git grep -O x' 'git grep -Oless x' 'git grep -nO x' 'git grep --open-files-in-pager=vim x' \
+            'git grep --op x' 'git -C sub grep -O x' 'git my-alias -O x' 'git grep -O less' 'git --exec-path=/tmp/x status' \
+            'git -C d --exec-path=/tmp/x log' 'env git --exec-path=x status'; do
+    expect DENY  "[$wal] step 4.11 refused: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  done
   wg_timed_cases "$wal"
   RUN_PATH=""
 }
