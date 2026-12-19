@@ -6813,9 +6813,12 @@ expect_wg_setting "the write-guard hook entry says onFailure block" \
   '[.hooks.PreToolUse[] | select(any(.hooks[]; .command | test("write-guard\\.sh"))) | .hooks[] | select(.onFailure == "block")] | length == 1'
 expect_wg_setting "the write-guard hook entry keeps its 10 second timeout" \
   '[.hooks.PreToolUse[] | select(any(.hooks[]; .command | test("write-guard\\.sh"))) | .hooks[] | select(.timeout == 10)] | length == 1'
-# curl is allowed only as curl -q ..., the form the guard accepts (-q first keeps ~/.curlrc from being read).
-expect_wg_setting "the curl allow rules start with -q" \
-  '[.permissions.allow[] | select(startswith("Bash(curl"))] == ["Bash(curl -q -sI:*)", "Bash(curl -q -I:*)"]'
+# Step 4.15: the operator removed the allow rules for rg, sort, curl -q -sI and curl -q -I on 2026-12-19, so the
+# permission prompt is the control for the routes the guard does not close for them (the brace command break, and
+# options made by a glob or an expansion; see the write-guard header). This case replaced "the curl allow rules start
+# with -q", which asserted the two curl rules were present. An allow rule for rg, sort or curl reopens those routes.
+expect_wg_setting "no allow rule for rg, sort or curl (removed by the operator, 2026-12-19)" \
+  '[.permissions.allow[] | select(test("^Bash\\((rg|sort|curl)[ :)]"))] | length == 0'
 # Rule 4 deny rules (2026-12-17): each starts with the command or the variable, so quoted text does not match.
 WGRULES4='Bash(git config core.pager*)
 Bash(git -c core.pager*)

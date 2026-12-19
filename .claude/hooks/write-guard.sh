@@ -96,6 +96,12 @@
 #       rg and sort with an expansion, or a glob that starts with *, ? or [, among their words before -- (it may be or
 #       match --pre=sh), except as the value of rg -e, --regexp, -f, --file, -g, --glob or sort -k, --key, -t,
 #       --field-separator, -o, --output, -S, --buffer-size, -T, --temporary-directory (step 4.13, review 4.12 W-B).
+#       These word rules read only the words the scanner gives them, as they are written. They do not hold in two
+#       cases, both NOT closed (Known limitations, The brace command break and Options made by a glob or an
+#       expansion): a word after an unquoted { or } is never read as a word of the same command (rg x ./evil.sh ./{}
+#       --pre=sh, curl -q -sI -H x{} -Kcfg pass), and a glob or an expansion that the shell turns into one of these
+#       options is not read (rg x -*, rg x --p*, sort -S 1 --comp* big, rg -e $p . with p='x --pre=sh', curl -q -sI
+#       -* with a file named -Kcfg). In the git program options that follow, the same two limits apply.
 #       In the subcommands that take one of them (push, send-pack, fetch-pack, fetch, pull, clone, ls-remote, archive
 #       and rebase, from the git 2.43 documentation and source), in any other subcommand the guard does not list, in an
 #       alias, and where it cannot name the subcommand (an expansion, or a global option it does not read, before it),
@@ -118,7 +124,7 @@
 #       git grep -o and git grep -n x pass. git rebase -x CMD passes (the short form is not read; see Known limitations,
 #       Programs run by an option of an unlisted command). curl is also refused unless -q (or --disable) is its first argument, because curl reads ~/.curlrc
 #       first and that file can set an output file; the refusal says to write curl -q -sI ... (the settings allow
-#       rules are for curl -q -sI and curl -q -I).
+#       rules for curl -q -sI and curl -q -I were removed by the operator on 2026-12-19, so every curl call prompts).
 #     - a git command names hooksPath: any git word equal to config, -c (or -cNAME=VALUE), or --config-env, in a
 #       command that also holds hookspath or core.hooks in any letter case. This covers git config core.hooksPath
 #       x, git config --get core.hooksPath, git -c core.hooksPath=x commit, git -C d config --global core.hookspath
@@ -228,10 +234,11 @@
 #       reading: it takes the next word unless it holds an = or is one letter and digits. Within the search, a word that
 #       holds $ or a backtick, even quoted, is refused (xargs env -S '${F} .'). After the command word, words are its
 #       arguments and pass (ls | xargs grep "$pat", ls | xargs -0 grep "$pat", find . -name x | xargs -I@ cp @
-#       "$dst"). Not closed, found in step 4.13 by probe: the scanner reads an unquoted { or } as a command break in
-#       a command that does not trigger, so the words after a {} (xargs -I{} $F . {}, parallel echo {} "$f" ::: a) are
-#       read as a new simple command and never reach these rules; the fix is in the scanner (read a brace that is
-#       part of a word as a word character) and is left for an operator decision. rg and sort run a program through an option (rg --pre and --hostname-bin, sort --compress-program),
+#       "$dst"). NOT closed: the scanner reads an unquoted { or } as a command break in a command that does not
+#       trigger, so the words after a {} (xargs -I{} $F . {}, parallel echo {} "$f" ::: a) are read as a new simple
+#       command and never reach these rules. This is one case of a wider gap that predates this mission and reaches
+#       every word-reading rule, not only xargs and parallel; see Known limitations, The brace command break.
+#       rg and sort run a program through an option (rg --pre and --hostname-bin, sort --compress-program),
 #       and xargs and parallel add words from stdin, so a file named --pre=sh is an option to them: rg or sort (or a
 #       path ending /rg or /sort) in the search is refused unless a -- follows it (ls | xargs rg -n x -- passes; step
 #       4.13, review 4.12 W-B). parallel runs its command line through a shell, which expands what the outer shell left
@@ -439,15 +446,60 @@
 #     every quote there; the GNU parallel replacement strings that run Perl ({= =}) and --rpl, which defines one, run
 #     code the guard does not read, and so do the options parallel reads from its own files (~/.parallel/config, a
 #     profile named by -J), as the A program run from disk entry says.
+#   - The brace command break. NOT closed; carried to a later mission (the brace-gap mission) by the operator decision
+#     of 2026-12-18 14:13 UTC, confirmed 2026-12-18 15:09 UTC and 2026-12-19. It predates mission
+#     2026-12-17-git-config-exec-routes-2 and was found there by probe (steps 4.13 and 4.14, review 4.14 C-1). In a
+#     command that names none of the triggers, the scanner reads an unquoted { or } as a command break (the tolerant
+#     read in scan), so every word after it is read as part of a new simple command. The shell reads a brace inside a
+#     word ({}, -I{}, x{}) as a plain character, so to the shell those words still belong to the first command. Every
+#     rule that reads the words of a command, and that no trigger ties down, misses them:
+#       * the option rules of rg, sort and curl: rg x ./evil.sh ./{} --pre=sh runs sh ./evil.sh, and curl -q -sI -H x{}
+#         -Kcfg reads cfg (review 4.14 C-1). Since 2026-12-19 rg, sort, curl -q -sI and curl -q -I are not
+#         pre-allowed in .claude/settings.json (the operator removed those allow rules), so the permission prompt is
+#         the control for these three commands. An allow rule for any of them would reopen this route.
+#       * the git program options (--upload-pack, --receive-pack, --exec, clone -u, grep -O, --exec-path=DIR): git
+#         fetch origin {} --upload-pack=x is read as git fetch origin. Those subcommands are not pre-allowed in the
+#         forms that take the options, so the prompt applies. git diff, git log and git show are pre-allowed; their
+#         --output is a trigger, and is still refused after a brace.
+#       * the write targets and sources of cp and mv, which ARE pre-allowed (Bash(cp:*), Bash(mv:*)), so no prompt
+#         guards this route: in cp pre-commit {} hooklink/ the guard takes {} as nothing and judges pre-commit as
+#         the target, so hooklink/ (a symlink into .git/hooks) is never sent to the symlink check, and the shell
+#         copies pre-commit into .git/hooks (found by reading). mv, and an option such as -t after a brace, are read
+#         the same way. Carried to the brace-gap mission by the same decision; NOT guarded by the prompt.
+#       * the xargs and parallel rules: xargs -I{} $F . {} and parallel echo {} "$f" ::: a pass (see the find bullet).
+#         xargs and parallel are not pre-allowed, so the prompt applies.
+#     What still holds: a trigger in the text (a .git path, hooksPath, a find action word, --output and the rest)
+#     makes the command read in full, and there a brace is syntax the guard does not read, so the command is refused.
+#     The fix is in the scanner: read a brace that is part of a word as a word character, and keep the break only for
+#     a { or } that stands alone.
+#   - Options made by a glob or an expansion. NOT closed; carried to a later mission by the same operator decision
+#     (review 4.14 C-2). The option rules of rg, sort and curl read the words as written. A glob or an expansion that
+#     the shell turns into one of those options is not read: rg x -* and rg x --p* (a file named --pre=sh in the
+#     folder), sort -S 1 --comp* big, rg -e $p . with p='x --pre=sh' (the unquoted $p splits into two words, and
+#     only the first is the value of -e), and curl -q -sI -* with a file named -Kcfg. Step 4.13 refuses a glob that
+#     starts with *, ? or [ and any expansion before -- for rg and sort, which narrows this and does not close it.
+#     Since 2026-12-19 rg, sort and curl are not pre-allowed (the operator removed their allow rules), so the
+#     permission prompt is the control for this route; an allow rule for any of them would reopen it.
+#   - Words added from stdin through xargs, for a command that writes (review 4.14 W-3, found by probe in step 4.13).
+#     xargs adds the lines of its input as words, and the guard does not see them: cat list | xargs cp evil, with
+#     .git/hooks/pre-commit in list, copies into .git/hooks, and cat list | xargs uniq writes its second input word.
+#     The same holds for mv and the other write-capable commands run through xargs. NOT closed. xargs is not
+#     pre-allowed, so the permission prompt is the control.
+#   - git grep -O from a glob or an expansion (review 4.14 W-3, found by reading in step 4.13). The git grep -O rule
+#     reads the words as written, so git grep "$p" with p=-Osh and git grep x * with a file named -Osh in the folder
+#     reach -O, which runs a program through a shell. NOT closed. git grep is not pre-allowed, so the permission prompt
+#     is the control.
 #   - A program run from disk (a script, a make target, a package script) is not read. A script that writes a hook
 #     is not seen. make and the interpreters in the runner list are refused only when the command names a risk.
 #   - Bash targets are judged for write-capable commands in the list above, for sort, uniq and tree as described,
 #     and for redirects. A program outside the list that writes to its argument (a compiler with -o, an archiver
 #     not listed, git itself through a subcommand not in the git list) is judged only by the .git text it carries,
-#     which is refused only for the listed command words and runners. The other pre-allowed commands were checked
-#     for a way to write a file: ls, cat, head, tail, wc, grep, rg, diff, stat, date, pwd, which, cut and jq have
-#     none; file -C -m X writes X.mgc (a file that git does not run); find, sort, uniq and tree are covered
-#     above. The options that make an allowed command run a program or read a config file are refused by word (rg
+#     which is refused only for the listed command words and runners. The other commands that were pre-allowed were
+#     checked for a way to write a file: ls, cat, head, tail, wc, grep, rg, diff, stat, date, pwd, which, cut and jq
+#     have none; file -C -m X writes X.mgc (a file that git does not run); find, sort, uniq and tree are covered
+#     above. (rg and sort are not pre-allowed since 2026-12-19.) The options that make an allowed command run a
+#     program or read a config file are refused by word, as written and only before any unquoted { or } (see The
+#     brace command break and Options made by a glob or an expansion, both NOT closed) (rg
 #     --pre, --pre-glob, --hostname-bin and RIPGREP_CONFIG_PATH; sort --compress-program; curl -K, --config and a
 #     missing -q; git --receive-pack, --upload-pack and --exec in any git subcommand, git rebase --exec included, their
 #     abbreviations outside the GITFULL subcommands, and git clone -u; the short git rebase -x is not read). The git program settings reached through -c, git

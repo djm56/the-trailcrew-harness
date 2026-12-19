@@ -14,9 +14,9 @@
       "WebFetch", "WebSearch",
 
       "Bash(ls:*)", "Bash(cat:*)", "Bash(head:*)", "Bash(tail:*)", "Bash(wc:*)",
-      "Bash(find:*)", "Bash(grep:*)", "Bash(rg:*)", "Bash(diff:*)", "Bash(stat:*)",
+      "Bash(find:*)", "Bash(grep:*)", "Bash(diff:*)", "Bash(stat:*)",
       "Bash(file:*)", "Bash(date:*)", "Bash(pwd)", "Bash(which:*)", "Bash(tree:*)",
-      "Bash(sort:*)", "Bash(uniq:*)", "Bash(cut:*)", "Bash(jq:*)",
+      "Bash(uniq:*)", "Bash(cut:*)", "Bash(jq:*)",
 
       "Bash(mkdir:*)", "Bash(cp:*)", "Bash(mv:*)", "Bash(touch:*)",
       "Bash(echo:*)", "Bash(printf:*)",
@@ -54,9 +54,6 @@
       "Bash(gh project item-list:*)", "Bash(gh project field-list:*)",
       "Bash(gh auth status:*)", "Bash(gh api:*)",
       "Bash(gh version)", "Bash(gh --version)",
-
-      "Bash(curl -q -sI:*)", "Bash(curl -q -I:*)",
-
       "mcp__playwright__*"
     ],
     "deny": [
