@@ -251,6 +251,8 @@ Applies only when the system prompt says HEADLESS RUN.
   - `QA_BROWSER` → "Browser tooling is connected" (which browser; you still confirm a server is connected)
   - `QA_GUARD_VERIFIED` → the guard check, "Is the guard running?"
 
+Headless QA cannot clear the reachability check in pre-flight item 1 while curl has no allow rule. That check is a `curl -q -sI <url>` call. Since 2026-12-19 no settings file allows curl, so the call prompts an interactive session and is refused in a headless run. No `QA_*` key stands in for it, so the run stops at that gate.
+
 A headless stop is the same `blocked` stop as in Terms. The third senior fix round and every other operator-stop in this file keep their meaning; headless mode only changes how the question is delivered, as a `blocked` row and a final output rather than a prompt.
 
 ### Fleet Runs
@@ -315,7 +317,7 @@ The orchestrator clears all five before delegating to `qa-verifier`. Any one mis
 
 Order matters: confirm the environment is non-production (item 4) and read the conf for the target's origin (item 1) before any request goes to the target — the reachability check included. The orchestrator's shell is outside the guard.
 
-1. **A reachable target URL** — staging, development, localhost, or a preview URL, with an origin `qa-guard.sh` allows. Read `.claude/qa.conf` whatever the origin: with no conf, or one that doesn't set `QA_ALLOWED_ORIGINS`, only localhost (`localhost`, `127.0.0.1`, `[::1]`, any port) is allowed; a set `QA_ALLOWED_ORIGINS` replaces that default, a `QA_BLOCKED_ORIGINS` entry always wins, and an entry without a port matches only its scheme's default port (80 for `http`, 443 for `https`). Only the operator writes the conf, or authorises a step that does — the orchestrator cannot. Then, and only then, confirm it resolves now — a read-only request such as `curl -q -sI <url>` is enough. The `-q` must be curl's first argument: `write-guard.sh` refuses curl without it.
+1. **A reachable target URL** — staging, development, localhost, or a preview URL, with an origin `qa-guard.sh` allows. Read `.claude/qa.conf` whatever the origin: with no conf, or one that doesn't set `QA_ALLOWED_ORIGINS`, only localhost (`localhost`, `127.0.0.1`, `[::1]`, any port) is allowed; a set `QA_ALLOWED_ORIGINS` replaces that default, a `QA_BLOCKED_ORIGINS` entry always wins, and an entry without a port matches only its scheme's default port (80 for `http`, 443 for `https`). Only the operator writes the conf, or authorises a step that does — the orchestrator cannot. Then, and only then, confirm it resolves now — a read-only request such as `curl -q -sI <url>` is enough. The `-q` must be curl's first argument: `write-guard.sh` refuses curl without it. No settings file allows curl since 2026-12-19, so this call prompts the operator, and in a headless run it is refused, which means this item cannot be cleared (see Headless Mode, QA in a headless run).
 2. **A design reference or written acceptance criteria** — a design file or frame, a screenshot, a specification, or an explicit statement of intent. None supplied is a stop, never an inference.
 3. **The target is staged and ready** — built, content in place, forms wired to something safe, authentication arranged if needed. Ready now, not almost.
 4. **The environment is named and confirmed non-production**, and the target's origin is not in `QA_BLOCKED_ORIGINS` — that list is where production belongs.
