@@ -49,9 +49,11 @@
 #       and the word after -t or in --target-directory= (for cp, mv and install also a target attached to a short
 #       option, -t.git/hooks, and one inside a cluster, -rt.git/hooks); for every other one, any word counts, as
 #       does the text after an = (dd of=.git/x) and a path attached to a short option (curl -o.git/config, curl
-#       -sIo.git/config). Three pre-allowed commands write a file only through an option, and are read for that
-#       option alone: sort (-o FILE, -oFILE, -uo FILE, --output FILE, --output=FILE and its abbreviations), tree
-#       (-o FILE, -oFILE) and uniq (its second non-option word is the output file). Any redirect (> >> >| &> <> n>,
+#       -sIo.git/config). Three commands write a file only through an option, and are read for that option alone:
+#       sort (-o FILE, -oFILE, -uo FILE, --output FILE, --output=FILE and its abbreviations), tree (-o FILE, -oFILE)
+#       and uniq (its second non-option word is the output file). tree and uniq are pre-allowed in
+#       .claude/settings.json (Bash(tree:*), Bash(uniq:*)); sort is not, and neither are rg and curl: the operator
+#       removed their allow rules on 2026-12-19 (step 4.18, review 4.16 W-1). Any redirect (> >> >| &> <> n>,
 #       and the zsh clobber forms >! >>! >>| &>! &>>!) whose target has a .git component is refused too, whatever
 #       command it is on (echo x > .git/hooks/pre-push). A redirect to /dev/null, /dev/stderr, /dev/stdout or
 #       /dev/tty, and a descriptor copy such as 2>&1, is not a write.
@@ -458,14 +460,40 @@
 #         pre-allowed in .claude/settings.json (the operator removed those allow rules), so the permission prompt is
 #         the control for these three commands. An allow rule for any of them would reopen this route.
 #       * the git program options (--upload-pack, --receive-pack, --exec, clone -u, grep -O, --exec-path=DIR): git
-#         fetch origin {} --upload-pack=x is read as git fetch origin. Those subcommands are not pre-allowed in the
-#         forms that take the options, so the prompt applies. git diff, git log and git show are pre-allowed; their
-#         --output is a trigger, and is still refused after a brace.
+#         fetch origin {} --upload-pack=x is read as git fetch origin. git fetch, pull, clone, ls-remote, archive,
+#         rebase and grep are not pre-allowed in the forms that take the options (the fetch and pull allow rules are
+#         exact commands with no trailing :*), so the prompt applies to them. git push IS pre-allowed
+#         (Bash(git push origin:*), Bash(git push -u origin:*)), so the prompt is not the control for git push origin
+#         {} --receive-pack=x: push-guard.sh is. It judges every command that its scope test reads as git push, and
+#         refuses any option other than -u or --set-upstream, any brace or other shell syntax, and (with jq or tr
+#         missing) every push (read in the push-guard.sh header, step 4.18, review 4.16 W-2). git diff, git log and
+#         git show are pre-allowed; their --output is a trigger, and is still refused after a brace.
 #       * the write targets and sources of cp and mv, which ARE pre-allowed (Bash(cp:*), Bash(mv:*)), so no prompt
 #         guards this route: in cp pre-commit {} hooklink/ the guard takes {} as nothing and judges pre-commit as
 #         the target, so hooklink/ (a symlink into .git/hooks) is never sent to the symlink check, and the shell
 #         copies pre-commit into .git/hooks (found by reading). mv, and an option such as -t after a brace, are read
-#         the same way. Carried to the brace-gap mission by the same decision; NOT guarded by the prompt.
+#         the same way. Review 4.16 CR-1 names the same route for the write targets of uniq and tree, which are
+#         pre-allowed too (Bash(uniq:*), Bash(tree:*)): uniq x{} hooklink/pre-commit (the output file, the second
+#         non-option word, is read as a word of a new command) and tree -P x{} -o hooklink/pre-commit (the -o is read
+#         after the break). So cp pre-commit {} hooklink/, mv in the same spelling, uniq x{} hooklink/pre-commit and
+#         tree -P x{} -o hooklink/pre-commit run with no prompt. Review 4.16 CR-2, found by reading and NOT probed:
+#         cp pre-commit -* in a folder that holds a planted file named -thooklink (the shell expands the glob to the
+#         word -thooklink, which cp reads as -t hooklink, so hooklink is the target; the guard reads the words as
+#         written and does not see a -t, and a glob is judged only in a command that names .git, see Globs and
+#         expansions in write targets below), and mv the same way. It also runs with no prompt. This is a glob
+#         route, not a brace one, and is recorded under Options made by a glob or an expansion as well.
+#         Precondition for every route in this item: a symlink into .git/hooks (hooklink above) must already exist.
+#         What controls the precondition, as read in the hooks and settings on 2026-12-21 (review 4.16 W-3): the
+#         plain ways to make that link are refused or prompt. ln and link judge every word and refuse one with a .git
+#         component, and are not pre-allowed (Bash(ln *.git/*) is also on the deny list), so a spelling the guard
+#         cannot read still meets the prompt; cp -s and cp -l judge their sources and refuse one in .git; and the
+#         plain write through the link (cp pre-commit hooklink/) is refused by the symlink check. The remaining route
+#         is a tracked symlink that arrives through a pre-allowed git command: git switch, git checkout and git pull
+#         (and git merge, git restore and git stash, also pre-allowed) write the files a commit holds, and nothing in
+#         .claude/hooks reads what a commit holds, so nothing in the hooks stops a branch that tracks hooklink as a
+#         symlink to .git/hooks. Unconfirmed: that git itself checks such a symlink out as a symlink into .git was
+#         not tested in this step. Accepted by the operator on 2026-12-21 06:31 UTC ("Accept, fix later") as a named
+#         limitation, carried to the brace-gap mission. NOT guarded by the prompt.
 #       * the xargs and parallel rules: xargs -I{} $F . {} and parallel echo {} "$f" ::: a pass (see the find bullet).
 #         xargs and parallel are not pre-allowed, so the prompt applies.
 #     What still holds: a trigger in the text (a .git path, hooksPath, a find action word, --output and the rest)
@@ -480,6 +508,13 @@
 #     starts with *, ? or [ and any expansion before -- for rg and sort, which narrows this and does not close it.
 #     Since 2026-12-19 rg, sort and curl are not pre-allowed (the operator removed their allow rules), so the
 #     permission prompt is the control for this route; an allow rule for any of them would reopen it.
+#     The same gap reaches the write targets of cp and mv, which ARE pre-allowed, so no prompt guards it there
+#     (review 4.16 CR-2, found by reading and NOT probed): cp pre-commit -* with a planted file named -thooklink
+#     in the folder expands to cp pre-commit -thooklink, which copies into hooklink, and mv the same way. The
+#     brace-break routes of review 4.16 CR-1 (cp and mv, and the pre-allowed uniq and tree, with a brace in a word)
+#     run with no prompt as well. Both need a symlink into .git/hooks that already exists; what controls that
+#     precondition, and what does not, is set out in The brace command break above. Accepted by the operator on
+#     2026-12-21 06:31 UTC ("Accept, fix later") as a named limitation, carried to the brace-gap mission.
 #   - Words added from stdin through xargs, for a command that writes (review 4.14 W-3, found by probe in step 4.13).
 #     xargs adds the lines of its input as words, and the guard does not see them: cat list | xargs cp evil, with
 #     .git/hooks/pre-commit in list, copies into .git/hooks, and cat list | xargs uniq writes its second input word.
