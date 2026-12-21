@@ -243,7 +243,7 @@ Applies only when the system prompt says HEADLESS RUN.
 - Never invent an answer. Never treat silence or a missing value as yes.
 - `ALLOW_DESTRUCTIVE` and `DEVIATION_POLICY` in `headless.conf` are never honoured as yes, whatever the value. One-way actions and DEVIATION decisions always stop a headless run.
 - Resuming: the next run, headless or interactive, finds the `blocked` row through "Picking Up A Session" and continues once the operator has answered — by editing `headless.conf`, or by replying in an interactive session.
-- **QA in a headless run** requires `QA_GUARD_VERIFIED=yes` and every QA gate value; otherwise QA is a stop. `QA_GUARD_VERIFIED=yes` is set by the operator only, after check V5 in `INSTALL.md` has passed. Each `QA_*` key answers one item of the Pre-Flight Gate (or the guard check in `.claude/commands/qa.md`, section 4):
+- **QA in a headless run** requires `QA_GUARD_VERIFIED=yes` and every QA gate value; otherwise QA is a stop. `QA_GUARD_VERIFIED=yes` is set by the operator only, after check V5 in `INSTALL.md` has passed. While no settings file allows curl, the reachability check at pre-flight item 1 cannot run in a headless run, so QA stops there whatever the values are (see the paragraph below). Each `QA_*` key answers one item of the Pre-Flight Gate (or the guard check in `.claude/commands/qa.md`, section 4):
   - `QA_TARGET` and `QA_ENV_NAME` → "A reachable target URL" and "The environment is named and confirmed non-production" (target and environment)
   - `QA_ENV_NON_PRODUCTION` → "The environment is named and confirmed non-production"
   - `QA_TARGET_READY` → "The target is staged and ready"
@@ -251,7 +251,7 @@ Applies only when the system prompt says HEADLESS RUN.
   - `QA_BROWSER` → "Browser tooling is connected" (which browser; you still confirm a server is connected)
   - `QA_GUARD_VERIFIED` → the guard check, "Is the guard running?"
 
-Headless QA cannot clear the reachability check in pre-flight item 1 while curl has no allow rule. That check is a `curl -q -sI <url>` call. Since 2026-12-19 no settings file allows curl, so the call prompts an interactive session and is refused in a headless run. No `QA_*` key stands in for it, so the run stops at that gate.
+Headless QA cannot clear the reachability check in pre-flight item 1 while curl has no allow rule. That check is a `curl -q -sI <url>` call. Since 2026-12-19 no settings file allows curl, so the call prompts an interactive session and is refused in a headless run. No `QA_*` key stands in for it, so the run stops at that gate. A curl allow rule would reopen, with no prompt, the curl routes the write-guard header names (`curl -q -sI -H x{} -Kcfg`, and `curl -q -sI -*` with a planted `-Kcfg` file). The operator removed the rules after review 4.14 found those routes, so a new allow rule needs a new operator decision.
 
 A headless stop is the same `blocked` stop as in Terms. The third senior fix round and every other operator-stop in this file keep their meaning; headless mode only changes how the question is delivered, as a `blocked` row and a final output rather than a prompt.
 
