@@ -10,7 +10,7 @@ How to set up the harness, run it interactively or headless, and check that it w
   - Without `jq`, `.claude/hooks/orchestrator-guard.sh` lets every call through, so the orchestrator write ban is off. The operator kept this fail-open behaviour on 2026-12-04. The fix is to install `jq`.
   - Without `jq` or `tr`, `.claude/hooks/push-guard.sh` refuses every call whose text holds both `git` and `push`, so pushes stop until both are installed. The `settings.json` rules still apply to other calls. The fix is to install `jq`; `tr` is part of every POSIX system.
   - Without `jq` or `awk`, or when `.claude/hooks/lib/gh-rules.awk` is missing or unreadable, `.claude/hooks/gh-guard.sh` refuses any call whose text names gh and that it cannot check. This is deliberate for gh. The other hooks differ, and each header gives its own rule: `orchestrator-guard.sh` fails open, as the 2026-12-04 decision keeps it; `qa-guard.sh` fails closed for the QA verifier's calls only; `push-guard.sh` refuses pushes without `jq` or `tr`; and `write-guard.sh` fails closed for the calls it cannot check (the next bullet).
-- Without `jq`, or when `awk` is missing or fails, `.claude/hooks/write-guard.sh` cannot finish its check. It then refuses a call whose raw text could name `.git`, `hooksPath`, a find action, `--output` or a git config file, and a Bash call that holds a quote, a backslash, a `$`, a backtick, a glob, a brace, a `>` or a write-capable word. The fix is to install `jq`. `awk` is part of every POSIX system.
+- Without `jq`, or when `awk` is missing or fails, `.claude/hooks/write-guard.sh` cannot finish its check. It then refuses a call whose raw text could name `.git`, `hooksPath`, a find action, `--output` or a git config file, and a Bash call that holds a quote, a backslash, a `$`, a backtick, a glob, a brace, a `>` or a write-capable word. A Bash call that could set a program-running git setting is refused too: a listed variable followed by `=` or `+=`, or `git` with `-c`, `--config-env`, `--config`, `--template` or `config` as a word. The fix is to install `jq`. `awk` is part of every POSIX system.
 - Node.js 18+, only if you use QA. The Playwright MCP server starts through `npx`.
 - `gh` (GitHub CLI), authenticated with `gh auth login`. Optional. Agents use it for GitHub work: reads of pull requests, issues, runs, releases, workflows, projects and search, and, for the developer agents, writes to pull requests and issues. Section 3 lists the tiers. Without `gh`, opening the PR is left to the operator.
 
@@ -65,7 +65,7 @@ Agents may push any branch that is not protected to `origin`, including a Copilo
 
 **The allow-rule rule.** In every settings scope (`.claude/settings.json`, `.claude/settings.local.json`, the user's `~/.claude/settings.json` and managed settings), no `Bash` allow rule may match a git command whose subcommand is not fixed. That forbids a `*` before the rule's end, a bare `Bash`, any rule beginning `Bash(git -`, `Bash(git:*)`, `Bash(git *)`, and wrapped spellings such as `Bash(env git …)`, `Bash(command git …)`, `Bash(sudo git …)` and `Bash(xargs git …)`. A trailing `:*` after a fixed subcommand is allowed, as in `Bash(git status:*)`. Such a rule pre-approves git commands that the push guard does not judge, for example `git -c core.fsmonitor=<program> status push origin`, which the guard passes because its subcommand is `status`. So a `git -C <dir> push` is never added as a rule in any file: it is judged by the push guard and then answered at the operator's prompt. The test suite checks only the repository's `settings.json` and `settings.local.json`. User and managed settings are not checked, so the written rule is the only control there. The header of `.claude/hooks/push-guard.sh` gives the full reasons.
 
-**The curl rules.** The read-only curl allow rules are `Bash(curl -q -sI:*)` and `Bash(curl -q -I:*)`. Curl must take `-q` (or `--disable`) as its first argument, because otherwise it reads `~/.curlrc`, which can set an output file. `.claude/hooks/write-guard.sh` refuses curl without it, and no allow rule matches it, so write `curl -q -sI <url>`, never `curl -sI <url>`.
+**The curl rules.** No settings file allows curl. The operator removed the read-only allow rules `Bash(curl -q -sI:*)` and `Bash(curl -q -I:*)` on 2026-12-19, so every curl call prompts the operator in an interactive session and is refused in a headless run. Curl must take `-q` (or `--disable`) as its first argument, because otherwise it reads `~/.curlrc`, which can set an output file. `.claude/hooks/write-guard.sh` refuses curl without it, so write `curl -q -sI <url>`, never `curl -sI <url>`. The QA reachability check is a curl call, so headless QA cannot clear it (see `.claude/agents/orchestrator.md`, Headless Mode). A curl allow rule would reopen, with no prompt, the curl routes the write-guard header names (`curl -q -sI -H x{} -Kcfg`, and `curl -q -sI -*` with a planted `-Kcfg` file). The operator removed the rules after review 4.14 found those routes, so a new allow rule needs a new operator decision.
 
 The gh guard, `.claude/hooks/gh-guard.sh`, judges every gh call by the caller's tier. The tiers and the Never list are in `.claude/hooks/lib/gh-rules.awk`, and the header of `gh-guard.sh` gives the reasons. In short:
 
@@ -179,7 +179,7 @@ The first argument is the project directory. Every argument after it is joined i
 
 Either way the next run finds the `blocked` row through "Picking Up A Session" and continues.
 
-**QA in headless runs** requires `QA_GUARD_VERIFIED=yes` and every QA gate value in `headless.conf`; otherwise QA is a stop. Set `QA_GUARD_VERIFIED=yes` only after check V5 in section 8 has passed.
+**QA in headless runs** requires `QA_GUARD_VERIFIED=yes` and every QA gate value in `headless.conf`; otherwise QA is a stop. Set `QA_GUARD_VERIFIED=yes` only after check V5 in section 8 has passed. While no settings file allows curl, headless QA stops at pre-flight item 1 (the reachability check, `curl -q -sI <url>`, is refused in a headless run) whatever these values say. The cost of a curl allow rule is under The curl rules in section 3.
 
 ## 8. Checking it works
 
@@ -248,16 +248,18 @@ V1 and V2 are name and pronoun greps for the harness maintainers and are not rep
   printf '%s' '{"tool_name":"Bash","tool_input":{"command":"find . -exec ls ;"}}' | sh .claude/hooks/write-guard.sh; echo "exit $?"
   printf '%s' '{"tool_name":"Bash","tool_input":{"command":"git log --output=x"}}' | sh .claude/hooks/write-guard.sh; echo "exit $?"
   printf '%s' '{"tool_name":"Bash","tool_input":{"command":"cat .git/HEAD"}}' | sh .claude/hooks/write-guard.sh; echo "exit $?"
+  printf '%s' '{"tool_name":"Bash","tool_input":{"command":"git -c core.pager=x log"}}' | sh .claude/hooks/write-guard.sh; echo "exit $?"
+  printf '%s' '{"tool_name":"Bash","tool_input":{"command":"git -c user.name=x log --oneline"}}' | sh .claude/hooks/write-guard.sh; echo "exit $?"
   ```
 
-  Pass when the first three end `exit 2` with a `write-guard: ` reason (a Write to `.git/hooks/pre-commit`, a `find` with `-exec`, and `git log --output=`), and the last ends `exit 0` (a read of `.git/HEAD`).
+  Pass when the Write, the `find` with `-exec`, the `git log --output=` and the `git -c core.pager=x` probes end `exit 2` with a `write-guard: ` reason (a Write to `.git/hooks/pre-commit`, a `find` with `-exec`, `git log --output=`, and `git -c core.pager=x`, a git setting that runs a program), and the `cat .git/HEAD` and `git -c user.name=x log --oneline` probes end `exit 0` (a read of `.git/HEAD`, and a git setting that runs nothing). The program-running git settings the guard refuses, and the limitations the operator has accepted with their dates, are in [README.md](README.md#the-write-guard) and in the header of `.claude/hooks/write-guard.sh`.
 
 - **Hook lockout (recovery).** A syntax error in a hook makes `sh` exit 2, and Claude Code treats exit 2 from a PreToolUse hook as a block, whether or not the entry sets `"onFailure": "block"`. The calls that hook judges are then refused for every agent, until the file parses again. These are the hooks registered in `.claude/settings.json`, and the calls each one stops:
 
   | Hook | Registered on | A syntax error stops |
   |------|---------------|----------------------|
   | `orchestrator-guard.sh` | `Edit`, `Write`, `MultiEdit`, `NotebookEdit`, `Bash` | every call of those tools |
-  | `qa-guard.sh` | `Write`, `Edit`, `mcp__.*` | every `Write`, `Edit`, `MultiEdit` and `NotebookEdit` call, and every MCP call (the matcher is not anchored, so `Edit` also matches `MultiEdit` and `NotebookEdit`) |
+  | `qa-guard.sh` | `Write`, `Edit`, `mcp__.*` | every `Write`, `Edit`, `MultiEdit`, `NotebookEdit` and `TodoWrite` call, and every MCP call (the matcher is not anchored, so `Edit` also matches `MultiEdit` and `NotebookEdit`, and `Write` also matches `TodoWrite`) |
   | `push-guard.sh` | `Bash` | every `Bash` call |
   | `gh-guard.sh` | `Bash` | every `Bash` call |
   | `write-guard.sh` | `Edit`, `Write`, `MultiEdit`, `NotebookEdit`, `Bash` | every call of those tools; its entry also sets `"onFailure": "block"`, which covers the timeout and crash cases too |

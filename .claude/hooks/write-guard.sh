@@ -5,7 +5,7 @@
 # Refuses the ways an agent can plant code that git or the shell then runs outside every other guard. The
 # pre-allowed git commands run repository hooks (git commit runs pre-commit, git switch and git checkout run
 # post-checkout, git merge and git pull run post-merge, git push runs pre-push), so a hook planted in a repository
-# runs with no prompt. Three holes are closed here, all as refusals:
+# runs with no prompt. Four holes are closed here, all as refusals:
 #   1. A write into a git directory or a git config file: any Edit, Write, MultiEdit or NotebookEdit on a path with a
 #      .git component (.git/hooks/*, .git/config, anything inside it), or on a git config file outside a repository (a
 #      last component of .gitconfig, a path ending in git/config such as ~/.config/git/config and
@@ -14,10 +14,18 @@
 #      git config file.
 #   2. Setting core.hooksPath in a command: any git config or git -c that names hooksPath, in any letter case, and
 #      any command that holds hooksPath and writes a file (a redirect or a write-capable command). Other routes to the
-#      same setting are listed under Known limitations; this guard does not close them.
+#      same setting are named under Known limitations.
 #   3. Two actions that write or run things through a command the permission rules allow: find with -exec,
 #      -execdir, -ok, -okdir, -delete, -fprint, -fprint0, -fprintf or -fls, and git with --output (git log, git diff
 #      and git show write the diff to a file).
+#   4. Program-running git configuration, refused by key name and variable name (added 2026-12-17, on the operator's
+#      decision of that date). git runs a program for core.pager, core.fsmonitor, core.sshCommand, diff.external, a
+#      textconv or filter driver and many other settings, and reads another config file for include.path, so a setting
+#      made on the command line, in git config or in the environment makes a pre-allowed git command (git log, git diff,
+#      git add, git commit, git status, git checkout, git push) run a program outside every other guard. The guard
+#      refuses setting those keys through git -c, --config-env, git config and git clone --config, assigning those
+#      variables, and git init and git clone with --template. The lists, the forms that pass and the routes it does not
+#      close are below (rule 4 under What it refuses, and Known limitations).
 #
 # PreToolUse, registered in .claude/settings.json on Edit|Write|MultiEdit|NotebookEdit|Bash, as its own entry. It
 # applies to every caller, the orchestrator and every specialist alike. It does not read agent_type or agent_id:
@@ -41,9 +49,11 @@
 #       and the word after -t or in --target-directory= (for cp, mv and install also a target attached to a short
 #       option, -t.git/hooks, and one inside a cluster, -rt.git/hooks); for every other one, any word counts, as
 #       does the text after an = (dd of=.git/x) and a path attached to a short option (curl -o.git/config, curl
-#       -sIo.git/config). Three pre-allowed commands write a file only through an option, and are read for that
-#       option alone: sort (-o FILE, -oFILE, -uo FILE, --output FILE, --output=FILE and its abbreviations), tree
-#       (-o FILE, -oFILE) and uniq (its second non-option word is the output file). Any redirect (> >> >| &> <> n>,
+#       -sIo.git/config). Three commands write a file only through an option, and are read for that option alone:
+#       sort (-o FILE, -oFILE, -uo FILE, --output FILE, --output=FILE and its abbreviations), tree (-o FILE, -oFILE)
+#       and uniq (its second non-option word is the output file). tree and uniq are pre-allowed in
+#       .claude/settings.json (Bash(tree:*), Bash(uniq:*)); sort is not, and neither are rg and curl: the operator
+#       removed their allow rules on 2026-12-19 (step 4.18, review 4.16 W-1). Any redirect (> >> >| &> <> n>,
 #       and the zsh clobber forms >! >>! >>| &>! &>>!) whose target has a .git component is refused too, whatever
 #       command it is on (echo x > .git/hooks/pre-push). A redirect to /dev/null, /dev/stderr, /dev/stdout or
 #       /dev/tty, and a descriptor copy such as 2>&1, is not a write.
@@ -84,10 +94,39 @@
 #       \builtin cd link as cds.
 #     - an allowed command is given an option that runs a program or reads a config file the hook cannot see: rg
 #       --pre, --pre-glob and --hostname-bin (and RIPGREP_CONFIG_PATH in the command); sort --compress-program and
-#       its abbreviations; curl -K and --config; git push, fetch or pull with --receive-pack, --upload-pack or
-#       --exec. curl is also refused unless -q (or --disable) is its first argument, because curl reads ~/.curlrc
+#       its abbreviations; curl -K and --config; git with --receive-pack, --upload-pack or --exec, with or without =.
+#       rg and sort with an expansion, or a glob that starts with *, ? or [, among their words before -- (it may be or
+#       match --pre=sh), except as the value of rg -e, --regexp, -f, --file, -g, --glob or sort -k, --key, -t,
+#       --field-separator, -o, --output, -S, --buffer-size, -T, --temporary-directory (step 4.13, review 4.12 W-B).
+#       These word rules read only the words the scanner gives them, as they are written. They do not hold in two
+#       cases, both NOT closed (Known limitations, The brace command break and Options made by a glob or an
+#       expansion): a word after an unquoted { or } is never read as a word of the same command (rg x ./evil.sh ./{}
+#       --pre=sh, curl -q -sI -H x{} -Kcfg pass), and a glob or an expansion that the shell turns into one of these
+#       options is not read (rg x -*, rg x --p*, sort -S 1 --comp* big, rg -e $p . with p='x --pre=sh', curl -q -sI
+#       -* with a file named -Kcfg). In the git program options that follow, the same two limits apply.
+#       In the subcommands that take one of them (push, send-pack, fetch-pack, fetch, pull, clone, ls-remote, archive
+#       and rebase, from the git 2.43 documentation and source), in any other subcommand the guard does not list, in an
+#       alias, and where it cannot name the subcommand (an expansion, or a global option it does not read, before it),
+#       every abbreviation of three characters or more is refused as well (--r, --rec, --u, --upl, --e, --ex, --exe;
+#       git rebase --ex CMD, git push --rec X). In the subcommands listed in GITFULL (add, commit, branch, status,
+#       checkout, switch, restore, reset, grep, log, diff, show, tag, merge, mv, rm, stash, blame, describe, rev-parse,
+#       ls-files, cat-file, shortlog, reflog, cherry-pick, revert, config, init, clean), which take none of the three,
+#       only the full name is refused, so git add --u, git commit --e, git branch --u, git status --u, git checkout
+#       --rec and git grep --rec pass (step 4.9, review 4.8 W-1). A short -u is --upload-pack on git clone, and is
+#       refused there in every short spelling (-u CMD, -uCMD, -qu CMD; a u after -o, -b, -c or -j is their value, not
+#       -u); it is refused the same way on git ls-remote (which has no -u in git 2.43; read so to fail closed) and on
+#       any subcommand in neither list (an alias may be clone). It is read in the words after the global options the
+#       guard reads (-C DIR, -c NAME=VALUE, -cNAME=VALUE, --git-dir and the others), so git -cuser.name=u my-alias x
+#       passes and git -cuser.name=u my-alias -u x is refused. git push -u, git add -u, git stash -u and git fetch -u
+#       (--update-head-ok) pass. git grep -O[CMD] and --open-files-in-pager[=CMD] run CMD (or the pager) through a
+#       shell with the matching files: refused on git grep and on any subcommand in neither list, in every spelling (-O,
+#       -Oless, -nO in a bundle, but not an O that is the value of -e, -f, -A, -B, -C or -m; --open-files-in-pager and
+#       its abbreviations down to --op), in the words after the global options (step 4.11, review 4.10 W-2). git grep
+#       -O takes its value attached only, so in git grep -O less the word less is a pattern; the -O is still refused.
+#       git grep -o and git grep -n x pass. git rebase -x CMD passes (the short form is not read; see Known limitations,
+#       Programs run by an option of an unlisted command). curl is also refused unless -q (or --disable) is its first argument, because curl reads ~/.curlrc
 #       first and that file can set an output file; the refusal says to write curl -q -sI ... (the settings allow
-#       rules are for curl -q -sI and curl -q -I).
+#       rules for curl -q -sI and curl -q -I were removed by the operator on 2026-12-19, so every curl call prompts).
 #     - a git command names hooksPath: any git word equal to config, -c (or -cNAME=VALUE), or --config-env, in a
 #       command that also holds hookspath or core.hooks in any letter case. This covers git config core.hooksPath
 #       x, git config --get core.hooksPath, git -c core.hooksPath=x commit, git -C d config --global core.hookspath
@@ -97,13 +136,145 @@
 #       ='x'", GIT_CONFIG_KEY_0=core.hooksPath). A git config key built from an expansion (git config core.$k x,
 #       git -c "$k=x" ...) is refused, since it can be hooksPath.
 #     - a git command defines an alias: git -c alias.NAME=..., git -calias.NAME=..., --config-env=alias.NAME=VAR,
-#       or git config (without a read flag) with a key that starts alias. An alias can run a program or add
+#       or git config (not a read: a read flag counts before the first operand only, see the next item) with a key that
+#       starts alias, so git config alias.x VALUE --get is refused. An alias can run a program or add
 #       --output to a command the permission rules allow. A command that holds alias. and a GIT_CONFIG_ variable
 #       name is refused too.
+#     - a git command sets a program-running config key (rule 4). The key is read in any letter case in its section and
+#       variable name (a subsection is any text) from git -c NAME=VALUE (also -cNAME=VALUE, and -c inside a cluster such
+#       as -qc), --config-env=NAME=VAR and --config-env NAME=VAR, git clone --config NAME=VALUE and --config=NAME=VALUE
+#       (and the abbreviations of --config down to --c), and from the words of git config in any form that is not a read,
+#       whatever the scope (--global, --system, --local, --worktree, --file F, -f F) and whatever the form (a plain
+#       git config KEY VALUE, --add, --replace-all, set). The keys: core.pager, core.editor, core.fsmonitor,
+#       core.sshCommand, core.askPass, core.gitProxy, core.alternateRefsCommand, pager.NAME, diff.external,
+#       diff.NAME.textconv, diff.NAME.command, sequence.editor, interactive.diffFilter, filter.NAME.clean, .smudge and
+#       .process, merge.NAME.driver, include.path, includeIf.CONDITION.path, init.templateDir, credential.helper,
+#       credential.NAME.helper, gpg.program, gpg.NAME.program, gpg.NAME.defaultKeyCommand, uploadpack.packObjectsHook,
+#       imap.tunnel, web.browser, help.browser, instaweb.httpd, difftool.NAME.cmd and .path, mergetool.NAME.cmd and
+#       .path, guitool.NAME.cmd, trailer.NAME.cmd and .command, browser.NAME.cmd and .path, man.NAME.cmd and .path,
+#       submodule.NAME.update, remote.NAME.uploadpack, .receivepack and .vcs, tar.NAME.command, sendemail.smtpServer,
+#       .toCmd, .ccCmd, .sendmailCmd and .headerCmd (with or without an identity before them), and protocol.allow and
+#       protocol.NAME.allow (whatever the value: protocol.ext.allow=always turns on the ext:: transport, which runs a
+#       program named in a remote URL). The value is not read: git -c core.pager=cat is
+#       refused as git -c core.pager=less is (git --no-pager passes). A key given to -c, --config-env or --config that holds
+#       an expansion or a glob (git -c "core.$k=x") is refused, since it could be one of these; so is an expansion or
+#       glob in a git config word that is neither the first operand (the hooksPath rule judges that one) nor the last (a
+#       value may hold an expansion: git config user.name "$N" passes). git config --edit, -e and the edit subcommand are
+#       refused (an editor can write any key), and so is git config --rename-section and rename-section (it turns a key
+#       that runs nothing into one that does). These pass: git config --get, --get-all, --get-regexp, --get-urlmatch,
+#       --list, -l, get and list (get and list as the first word after config and the scope flags), the removals --unset,
+#       --unset-all, --remove-section, unset and remove-section, git -c with any other key, and git config with a key that
+#       runs nothing (user.name, safe.directory; alias.* has its own rule above). git config with no read flag and a single
+#       key (git config core.pager) is refused as well: it is a read to git, and to the guard a set form with no value.
+#       A read flag counts only where git reads it as an option: legacy git config stops reading options at its first
+#       operand, so a flag after the key is a value or a value pattern, and git config --global core.fsmonitor /tmp/x
+#       --get, git config alias.x VALUE --list and git config core.pager x --unset are sets and are refused (review 2.1
+#       C-1). The words before the first operand are read as options; --file F, -f F, --blob B, --type T, --default D,
+#       --comment C and --value V take the next word as their argument, so F is not the first operand; -- ends the options,
+#       so a flag after it counts for nothing; an expansion or glob where the first operand would be ends the options (the
+#       command is a set). Before the first operand only an allowlist of option words is accepted: the read flags in their
+#       full spelling, --global, --system, --local, --worktree, --file, -f, --blob, --type, --default, --comment, --value,
+#       --fixed-value, --show-origin, --show-scope, --null, -z, --name-only, --includes, --bool, --int, --bool-or-int,
+#       --path and --expiry-date. Any other option word there ends the read and the command is judged as a set: every
+#       --no-* (also --no-includes, an over-refusal kept on purpose), an abbreviation (--no-get-r, --get-r), a cluster
+#       (-lz), and an unknown option (--file=F, --blob=B, --type=T, --default=D, --comment=C and --value=V pass). The reason is that git before 2.46 declares its actions (--get, --list,
+#       --unset and the rest) with OPT_BIT, so a negation clears the action again: git config --get --no-get
+#       core.fsmonitor /tmp/x sets core.fsmonitor (review 2.2 CR-1). Two different read flags before the first operand
+#       (--get --list; -l and --list count as one) also end the read, since the guard does not rely on git rejecting the
+#       mix. All of this fails closed: where the guard is unsure, the command is read as a set and judged by its keys.
+#     - a command assigns one of GIT_EXTERNAL_DIFF, GIT_SSH_COMMAND, GIT_SSH, GIT_PAGER, PAGER, GIT_EDITOR, EDITOR, VISUAL,
+#       GIT_SEQUENCE_EDITOR, GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM, GIT_CONFIG, GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT,
+#       GIT_CONFIG_KEY_n, GIT_CONFIG_VALUE_n, GIT_TEMPLATE_DIR, GIT_ASKPASS, SSH_ASKPASS, GIT_PROXY_COMMAND, GIT_EXEC_PATH
+#       (and its command-line twin, git --exec-path=DIR, refused in any word of a git command; bare git --exec-path only
+#       prints the path and exits in git 2.43, and git --exec-path DIR is the same print, so both pass; step 4.11),
+#       GIT_ALLOW_PROTOCOL (ext:: is a transport that runs a program), LESSOPEN or LESSCLOSE (less runs them as git pager;
+#       names are case sensitive, as in the shell): as a VAR=value or VAR+=value prefix of any command or
+#       standing alone, as a word after env (also in an env -S string, which is decoded and read as a command of its own),
+#       and as an operand of export, declare, typeset, readonly or local. An element assignment, NAME[SUBSCRIPT]=value
+#       (zsh EDITOR[1,-1]=x, bash EDITOR[0]=x), is refused whatever the value, as a prefix, standing alone or after
+#       export and the like (review 2.1 W-5). GIT_PAGER and PAGER set to nothing or to exactly
+#       cat pass (GIT_PAGER=, GIT_PAGER='', PAGER=cat, PAGER="cat"); PAGER+=cat does not. unset NAME and env -u NAME pass,
+#       since they assign nothing. Other variables, and a name that merely starts with one (EDITORX=1), pass.
+#     - git init or git clone is given --template, --template=DIR or an abbreviation git accepts (three characters or
+#       more, --tem, --t): hooks and config are copied from the template into the new repository. git init and git clone
+#       without it pass.
 #     - a git command that writes a path it is given (init, clone, checkout-index, archive, format-patch, bundle,
-#       worktree, submodule, apply, am), or git config without a read flag (--get*, --list, -l, --show-origin),
-#       names a .git component in any argument.
-#     - find has any of the actions above, as a word, whatever the path or the other words. Wrapped spellings are
+#       worktree, submodule, apply, am), or git config that is not a read (a read flag before its first operand, as
+#       above), names a .git component in any argument.
+#     - find has any of the actions above, as a word, whatever the path or the other words: the command word is find,
+#       directly or through a path that ends /find (/usr/bin/find, ./find). find is refused too when any of its words
+#       holds an expansion or a glob (a=-delete; find . $a, find . $(echo -delete), find "$d" -name x, find . -name *.md
+#       unquoted), since the word may become an action, and when it is run through xargs (echo -delete | xargs find
+#       /tmp), since xargs adds words from stdin (step 4.1 of mission 2026-12-17-git-config-exec-routes-2). parallel adds
+#       words from stdin the same way, so a parallel command (also after a wrapper) with find in any word after it, as a
+#       word, after a slash or inside a quoted word, is refused (ls | parallel find ., parallel /usr/bin/find ::: .;
+#       review 4.4 W-4). Both rules match the literal word find, so an expansion or a glob that could become the command
+#       word after xargs or parallel is refused too (F=find; ls | xargs $F ., ls | parallel $F .; step 4.9, review 4.8
+#       W-3; step 4.11, review 4.10 W-1). The search for that command word ends only at a bare name on the XSAFE list
+#       (grep, egrep, fgrep, echo, cat, head, tail, wc, ls, cp, mv, rm, gzip and the other compressors, touch, mkdir,
+#       rmdir, chmod, chown, stat, file, du, basename, dirname, realpath, readlink, printf, uniq, cut, tr, diff, cmp and
+#       the checksum tools: commands that run nothing from their words), and only where a command word must stand: the
+#       first literal word after xargs or parallel, or the first after a bare wrapper name (env, nice, timeout, stdbuf
+#       and the others in the wrapper list), each after its options and their values. The rule, which an operand
+#       cannot fool: every other literal word (an unlisted command, a wrapper the guard does not list, a path such as
+#       /tmp/x/cat, or a wrapper operand such as the 5 of timeout 5) ends the places where a command word must stand,
+#       so after it no word ends the search, whatever its name (step 4.13, review 4.12 W-A and S-E). So xargs flock
+#       /tmp/file $F ., xargs flock cat $F ., xargs chroot /srv/cat $F ., xargs setarch ls $F ., xargs timeout 5 cat
+#       $F . and xargs /tmp/x/cat $F . are refused, where step 4.11 stopped at the operand or path because its base name
+#       was on the list. An option word is always read as an option, never as the value of the one before it. A
+#       literal word right after it counts as its value and never ends the search, unless the option carries its value
+#       or takes none. For xargs and parallel the guard reads their short letters from a table: for xargs the GNU
+#       findutils letters (flags -0 -p -r -t -x -o, an optional value written with -e, -i and -l, and a value, attached
+#       or the next word, for -a -d -E -I -L -n -P -s: -I@, -0I@, -d, and -n1 carry it), for parallel the letters of
+#       the GNU parallel manual (flags -0 -g -k -m -p -q -r -t -u -v -x -X; -e, -i and -l optional; a value for -a -C -d
+#       -E -I -j -J -L -n -N -P -s -S), checked by reading and not against the parallel source in this step. A long
+#       option written with = carries its value, the named flags (--null, --no-run-if-empty, --verbose, --interactive,
+#       --exit, --open-tty, --show-limits, and the optional --eof, --replace and --max-lines of xargs; --null,
+#       --keep-order, --group, --ungroup, --line-buffer, --verbose, --quote, --no-run-if-empty, --dry-run, --tag,
+#       --progress, --eta, --bar, --xargs and --interactive of parallel) take none, and every other letter or long option
+#       takes the next word, which fails closed (step 4.13, review 4.12 W-C). A wrapper option keeps the step 4.11
+#       reading: it takes the next word unless it holds an = or is one letter and digits. Within the search, a word that
+#       holds $ or a backtick, even quoted, is refused (xargs env -S '${F} .'). After the command word, words are its
+#       arguments and pass (ls | xargs grep "$pat", ls | xargs -0 grep "$pat", find . -name x | xargs -I@ cp @
+#       "$dst"). NOT closed: the scanner reads an unquoted { or } as a command break in a command that does not
+#       trigger, so the words after a {} (xargs -I{} $F . {}, parallel echo {} "$f" ::: a) are read as a new simple
+#       command and never reach these rules. This is one case of a wider gap that predates this mission and reaches
+#       every word-reading rule, not only xargs and parallel; see Known limitations, The brace command break.
+#       rg and sort run a program through an option (rg --pre and --hostname-bin, sort --compress-program),
+#       and xargs and parallel add words from stdin, so a file named --pre=sh is an option to them: rg or sort (or a
+#       path ending /rg or /sort) in the search is refused unless a -- follows it (ls | xargs rg -n x -- passes; step
+#       4.13, review 4.12 W-B). parallel runs its command line through a shell, which expands what the outer shell left
+#       quoted, so every word of parallel before the first :::, ::::, :::+ or ::::+ is read whole and refused when it
+#       holds an expansion, a glob, a quote, a backslash, $, a backtick, ~ or a brace group with a comma (ls | parallel
+#       '$F . $A', parallel 'fi\nd' ., parallel gzip "$f"); the values after ::: are quoted by parallel and not read.
+#       That command line is runner code: this check narrows what reaches the shell parallel starts, and does not close
+#       it (see Known limitations, Runner code given inline). parallel with no literal command word runs its input lines
+#       as shell commands and is refused: cat cmds | parallel, parallel < cmds, parallel ::: a, parallel :::: f,
+#       parallel -a f. A find action
+#       word as an argument of any other command is refused unless that command word is, as written, one of grep, egrep,
+#       fgrep, rg, echo, cat, head, tail, wc and ls (the FRSAFE list, commands that run nothing from their words; "as
+#       written" means the bare name in lower case with no path, so GREP -- -ok, ./grep . -delete and /usr/bin/grep -- -ok
+#       are refused; findreach below reads the text lower-cased, so it treats GREP as grep, and scan then refuses it): a
+#       wrapper the guard does not list (fakeroot find . -delete, prlimit, setpriv, zsh repeat 1 find . -delete), a find
+#       under another name (gfind, zsh =find) or a command that runs a program from its words (git bisect run find .
+#       -delete) may run find with it, and the guard cannot tell which (review 4 W-2; an allowlist, so a name nobody
+#       listed fails closed). So grep -n -- -ok file, rg -- -exec x and echo -delete pass, and a quoted action inside a
+#       longer word (git commit -m 'remove find -delete') is not an action word and passes.
+#       The trigger (see Design) reads the command in full, and so refuses a runner in it and the syntax it does not read,
+#       when a find action word is in the text, unless findreach shows the action cannot reach find: the raw text holds
+#       no quote, backslash, backtick, ( or ) and no ${ (a substitution in any form, which scan does not read as commands,
+#       and quoting, which would make its word reading differ from the shell), and every simple command, cut at ; | &
+#       and newline, has a FRSAFE command word with no path and no VAR=value prefix (compared after lower-casing). A redirect before the command
+#       word does not hide it: the operator and its target are skipped (>/dev/null find . -delete is read as find), and a
+#       redirect it cannot read plainly keeps the trigger. Step 3 of this mission had narrowed the trigger to command
+#       words that are find, a runner or an expansion, and cut the text at < and >, so echo `>/dev/null find . -delete`
+#       and echo "$(>/dev/null find . -delete)" passed (review 4 C-1); both are refused again. What this costs, kept on
+#       purpose: a find action word in a command that also holds a substitution, a comment after a quote, a heredoc or a
+#       backslash is refused for its syntax again (grep -n -- -ok $(pwd)/f, echo -delete $(date), as before step 3);
+#       grep -n -- -ok file # note and cat <<EOF | grep -- -fprint0 still pass. On the
+#       fail-closed path (awk missing or failing, jq missing, a command over 32768 bytes) this is NOT narrowed: the raw
+#       text test cannot read which word is the command word, so any find action word still refuses there (raw_risky;
+#       grep -n -- -ok file is refused when awk cannot run), which is the safe side. Wrapped spellings are
 #       seen: every word after env, command, xargs, nohup, nice, time, exec, builtin, setsid, stdbuf, ionice,
 #       timeout, sudo, doas and busybox is judged as a command word, so env find . -delete, command find . -exec x
 #       and xargs find -fprint f are refused, and command cd .git, builtin cd link and time cd .git/hooks are read as
@@ -115,10 +286,15 @@
 #     - git has --output, --output=..., or an abbreviation of it that git accepts (--out, --outp, --outpu), in any
 #       git command and any global option, so git -C d log --output=x, env git diff --output x, command git show
 #       --output=x and xargs git log --output=x are refused. git log, git diff and git show without --output pass.
-#     - a command that holds .git, hooksPath, a find action or --output, and also a runner (see below).
-#   What passes with no refusal, on purpose: find without those actions, git log and git diff without --output,
+#     - a command that holds .git, hooksPath, a find action that findreach cannot rule out (the find bullet above) or
+#       --output, and also a runner (see below).
+#   What passes with no refusal, on purpose: find without those actions and with no expansion or glob, grep and rg with a
+#   find action word as the pattern (grep -n -- -ok file, rg -- -exec x), echo -delete, git log and git diff without --output,
 #   cat .git/HEAD, ls .git/hooks, git config --get of any key other than hooksPath, grep -r x .git, sort .git/x,
-#   and a commit message or a gh pr body that mentions .git/hooks as quoted text.
+#   and a commit message or a gh pr body that mentions .git/hooks as quoted text, or a key or variable of rule 4 as
+#   quoted text (git commit -m 'mentions core.pager and EDITOR=vim'). Rule 4 reads: git config --get, --list and the
+#   other reads of any key, git --no-pager, git -c with a key that runs nothing, GIT_PAGER=cat, PAGER= and PAGER=cat,
+#   unset EDITOR, env -u EDITOR, and git init and git clone without --template.
 #
 # Design: a small syntax, read exactly. This copies gh-guard.sh's approach, not its code (gh-guard.sh holds its
 # scanner inside the file, so there is nothing to load). A reader of shell that is not the shell can be made to
@@ -128,7 +304,8 @@
 #      reads text as the shell does before it forms words: a backslash-newline pair is deleted, $ before a quote
 #      is dropped, quotes and backslashes are removed, case is folded. A command triggers when it has: a .git path
 #      component (also one attached to a short option, -o.git/x); hookspath or core.hooks; core. followed by an
-#      expansion; a git config or -c key that starts with an expansion; a find action as a word; --output or an
+#      expansion; a git config or -c key that starts with an expansion; a find action as a word (also one next to a backtick, a
+#      newline or a redirect) unless findreach shows it cannot reach find (see the find bullet above); --output or an
 #      abbreviation of it (--out, --outp, --outpu) as a word or before an = (other words that start --out, such as
 #      --outDir and --outfile, are not git options and do not trigger); a request for a git directory (--git-dir, --git-path, --git-common-dir, --absolute-git-dir, $GIT_DIR,
 #      $GIT_COMMON_DIR, as in cp x $(git rev-parse --git-path hooks)/y); ANSI-C quoting with a backslash; a brace
@@ -167,10 +344,19 @@
 # osascript, ssh, docker, make, npm, npx, yarn, pnpm, trap, at, tmux, screen, systemd-run, unshare, nsenter,
 # taskset, vim, vi, nvim, less, man, fish, rbash, csh, tcsh, expect, bwrap, nix-shell, su, runuser, chroot, flock,
 # watch, strace, script, parallel and coproc) is refused when the same command holds .git, hooksPath, a find
-# action or --output, since what it runs cannot be read. sed and awk are on the list because sed -i, sed w and
+# action that findreach cannot rule out (a runner is not a FRSAFE command word, so grep -n -- -ok f | sed -n 1p is
+# refused, and grep -n -- -ok f alone is not) or --output, since what it runs cannot be read. sed and awk are on the list because sed -i, sed w and
 # awk's > write files; so sed -n 1p .git/HEAD is refused (cat, head or grep reads the same file). xargs is a
 # wrapper, not a runner, but a write-capable command reached through xargs in a command that names .git is refused,
-# because the paths it will write arrive on stdin and cannot be read.
+# because the paths it will write arrive on stdin and cannot be read. The runner rule covers only the command words in
+# that list, as command words (or after a wrapper). A git subcommand that runs code from its words is not read as a
+# runner; which spellings pass: git rebase -x CODE (git rebase --exec CODE is refused by the --exec word rule above),
+# git bisect run CMD, git difftool -x CMD and git filter-branch with a filter, and git submodule foreach CMD when no word
+# of it is a .git path. git submodule foreach cp x .git/hooks/pre-commit, unquoted, is refused by the rule for git
+# subcommands that write a path (submodule is one of them, and .git/hooks/pre-commit is a word of its own); quoted code
+# holding .git is one word that is not a .git path, so git submodule foreach 'cp x .git/hooks/pre-commit' passes. So
+# git rebase -x QUOTED-CODE HEAD~1 and git submodule foreach QUOTED-CODE, holding cp x .git/hooks/pre-commit, trigger
+# on .git and then pass (see Known limitations, Programs run by an option of an unlisted command).
 #
 # Failing closed. A write-capable command, a redirect or a git command that the scanner cannot read in a triggered
 # command is refused with the reason. A write-capable command that has an expansion or a glob as a word, in a
@@ -182,11 +368,22 @@
 #   - the raw text holds a .git component (also one attached to a short option), hookspath or core.hooks in any
 #     letter case, the name of a git config file outside a repository (.gitconfig, git/config or /gitconfig, also
 #     with the JSON escape \/ for the slash, so a Write to ~/.gitconfig or ~/.config/git/config is refused), a find
-#     action as a word, a word starting --out, or a JSON unicode escape of a printable ASCII character (backslash u
+#     action as a word (any find action word, in any position: the narrowing of the find bullet above needs the scanner
+#     to say which word is the command word, so it is not done here), a word starting --out, or a JSON unicode escape of a printable ASCII character (backslash u
 #     00, then 2 to 7, then a hex digit); or
 #   - it is a Bash command (without jq: any input that names Bash) and could name .git by any spelling the scanner
 #     reads: it holds a quote, a backslash, $, a backtick, a glob character (* ? [), a brace, or a > (a redirect), or
-#     a write-capable word (cp, mv, tee, sort, uniq, tree, env, git config and the others in the list above); or
+#     a write-capable word (cp, mv, tee, sort, uniq, tree, env, git config and the others in the list above), or xargs
+#     or parallel, which add words from stdin; or
+#   - it is a Bash command that could carry a route of rule 4 (raw_gitprog, added in review 2.1, C-2): the text holds,
+#     as a plain substring, one of the variables of rule 4 followed by = or += (EDITOR=, PAGER=cat too, GIT_CONFIG_KEY_0=;
+#     the same names the scanner refuses, anywhere in the text, after export, declare, env and the like), or holds git as
+#     a substring and also a word that is -c or starts with -c, a short-option cluster with a c in it (-qc), --c, --co,
+#     --con, anything starting --conf (--config, --config-env), --t, --te, anything starting --tem (--template), or the
+#     word config. This is a word test, not a reading of the syntax, so it over-refuses: any command over 32768 bytes
+#     that holds git and (say) find -exec, git log --stat -c, or git config --get is refused, and so is PAGER=cat. A
+#     plain command with none of these passes (git log --oneline padded to 200 KB). The same test runs when awk is
+#     missing or fails, and, with the JSON text read after the command key, when jq is missing; or
 #   - the working directory is inside a .git directory (known when jq works and awk fails).
 # Any other call passes with a note on stderr. This is the gh-guard.sh and push-guard.sh behaviour, and it
 # over-refuses: without jq a Write whose content mentions --output or .git/hooks is refused too, and a Bash command
@@ -199,7 +396,8 @@
 # refusal unless the settings entry says "onFailure": "block" (Claude Code reads that key from v2.1.295; with an
 # older Claude Code a timeout lets the call through, so the minimum version is v2.1.295). The entry carries it. The
 # work is also bounded: a command over 32768 bytes is not scanned (it takes the fail-closed path, which refuses it when
-# it could name .git, hooksPath or a protected target and lets plain text through); the glob matcher walks the pattern
+# it could name .git, hooksPath or a protected target, or could carry a route of rule 4 (see above), and lets plain text
+# through); the glob matcher walks the pattern
 # once (no backtracking); a glob component over 200 characters, or a word of over 40 components, reads as matching;
 # and a command with over 4000 words, 2000 simple commands, 300 glob words, 1000 quoted parts, 500 or 1500 redirects,
 # 40 write targets, 40 link or move sources, 32 cd targets, a wrapped command (env, xargs, sudo and the other
@@ -214,9 +412,15 @@
 # an 8-hop symlink chain and a cd into that chain followed by 31 relative targets.
 #
 # Awk. The scanner uses only POSIX awk and runs with LC_ALL=C. The suite runs a block of cases (the refusals and
-# passes for each rule, and the timed worst-case inputs) under gawk 5.2.1, mawk, busybox awk and the one-true-awk (BWK
-# awk, original-awk 2023-11-27, named by WG_ORIGINAL_AWK), and runs the WHOLE suite when an awk is put first on PATH
-# (see tests/run-hook-tests.sh). A different awk that reads the program differently is caught by the OK-line rule.
+# passes for each rule, among them the cdable_vars cases of step 2.11 (option clusters with digits, set -A and +A, chdir
+# read as cd), the KSH_ARRAYS cases for set -A and the find-narrowing cases, and the timed worst-case inputs; step 3 of
+# mission 2026-12-17-git-config-exec-routes-2 moved the step 2.11 cases into that block, where review 2.12 found them
+# missing) under gawk 5.2.1, mawk and busybox awk, and under the
+# one-true-awk (BWK awk, original-awk 2023-11-27, named by WG_ORIGINAL_AWK) when it is installed: the block says
+# "skip" for an awk that is not there, and original-awk was not installed when rule 4 was added (2026-12-17) or when its
+# review was answered, so that block has not run under it for rule 4. The suite runs the WHOLE suite when an awk is put
+# first on PATH (see tests/run-hook-tests.sh). A different awk that reads the program differently is caught by the
+# OK-line rule.
 #
 # Known limitations (a guard against accidental and casual planting, not a sandbox):
 #   - Text scanning. A path or command word assembled by the shell with no .git text in the command, such as
@@ -228,27 +432,120 @@
 #     -c '...', and the like) is not read when the command names none of the triggers: a write through a symlink or
 #     hard link inside it (sh -c 'cp x link/pre-commit'), and a cd inside it (sh -c 'cd link; cp x pre-commit',
 #     eval 'cd link'; cp x pre-commit), are not seen. eval with plain words (eval cd link) is read for its cd. With a
-#     trigger in the command the runner is refused. Accepted by the operator (2026-12-15). The control for this gap
+#     trigger in the command the runner is refused. Rule 4 is in the same position: a program-running key or variable
+#     is not a trigger, so sh -c 'git config core.pager x' and sh -c 'EDITOR=vim git commit' are not seen (the
+#     runner is not refused either, as it is for hooksPath). Accepted by the operator (2026-12-15). The control for this gap
 #     is the permission prompt: no runner or wrapper is pre-allowed (the allow list in .claude/settings.json names
 #     none of them on 2026-12-15), so the operator sees each such command before it runs. A settings allow rule for any runner or wrapper (sh, bash, eval, python, env, xargs, timeout and the
 #     others in the Runners and wrapper lists) would let such a command run unseen, and so reopens this gap; such a
-#     rule needs the same decision again.
+#     rule needs the same decision again. Two spellings fall under this entry and are named here (step 4.13, review
+#     4.12 S-C and S-D), as found by reading: code handed to a runner through xargs, with the xargs replace string
+#     inside it (ls | xargs -I{} sh -c 'find {}' runs find with each input line, -delete included, as shell words;
+#     the find rules do not see find inside the quoted code, and sh is a runner, so find through xargs is not refused
+#     in every spelling), and the command line of parallel, which parallel hands to a shell: the guard refuses the
+#     shell characters it can see in it (see the find bullet), which narrows the gap and does not close it.
+#     parallel 'echo fixnd . -dxelete | tr -d x | sh' ::: a is refused for its quotes only because the guard reads
+#     every quote there; the GNU parallel replacement strings that run Perl ({= =}) and --rpl, which defines one, run
+#     code the guard does not read, and so do the options parallel reads from its own files (~/.parallel/config, a
+#     profile named by -J), as the A program run from disk entry says.
+#   - The brace command break. NOT closed; carried to a later mission (the brace-gap mission) by the operator decision
+#     of 2026-12-18 14:13 UTC, confirmed 2026-12-18 15:09 UTC and 2026-12-19. It predates mission
+#     2026-12-17-git-config-exec-routes-2 and was found there by probe (steps 4.13 and 4.14, review 4.14 C-1). In a
+#     command that names none of the triggers, the scanner reads an unquoted { or } as a command break (the tolerant
+#     read in scan), so every word after it is read as part of a new simple command. The shell reads a brace inside a
+#     word ({}, -I{}, x{}) as a plain character, so to the shell those words still belong to the first command. Every
+#     rule that reads the words of a command, and that no trigger ties down, misses them:
+#       * the option rules of rg, sort and curl: rg x ./evil.sh ./{} --pre=sh runs sh ./evil.sh, and curl -q -sI -H x{}
+#         -Kcfg reads cfg (review 4.14 C-1). Since 2026-12-19 rg, sort, curl -q -sI and curl -q -I are not
+#         pre-allowed in .claude/settings.json (the operator removed those allow rules), so the permission prompt is
+#         the control for these three commands. An allow rule for any of them would reopen this route.
+#       * the git program options (--upload-pack, --receive-pack, --exec, clone -u, grep -O, --exec-path=DIR): git
+#         fetch origin {} --upload-pack=x is read as git fetch origin. git fetch, pull, clone, ls-remote, archive,
+#         rebase and grep are not pre-allowed in the forms that take the options (the fetch and pull allow rules are
+#         exact commands with no trailing :*), so the prompt applies to them. git push IS pre-allowed
+#         (Bash(git push origin:*), Bash(git push -u origin:*)), so the prompt is not the control for git push origin
+#         {} --receive-pack=x: push-guard.sh is. It judges every command that its scope test reads as git push, and
+#         refuses any option other than -u or --set-upstream, any brace or other shell syntax, and (with jq or tr
+#         missing) every push (read in the push-guard.sh header, step 4.18, review 4.16 W-2). git diff, git log and
+#         git show are pre-allowed; their --output is a trigger, and is still refused after a brace.
+#       * the write targets and sources of cp and mv, which ARE pre-allowed (Bash(cp:*), Bash(mv:*)), so no prompt
+#         guards this route: in cp pre-commit {} hooklink/ the guard takes {} as nothing and judges pre-commit as
+#         the target, so hooklink/ (a symlink into .git/hooks) is never sent to the symlink check, and the shell
+#         copies pre-commit into .git/hooks (found by reading). mv, and an option such as -t after a brace, are read
+#         the same way. Review 4.16 CR-1 names the same route for the write targets of uniq and tree, which are
+#         pre-allowed too (Bash(uniq:*), Bash(tree:*)): uniq x{} hooklink/pre-commit (the output file, the second
+#         non-option word, is read as a word of a new command) and tree -P x{} -o hooklink/pre-commit (the -o is read
+#         after the break). So cp pre-commit {} hooklink/, mv in the same spelling, uniq x{} hooklink/pre-commit and
+#         tree -P x{} -o hooklink/pre-commit run with no prompt. Review 4.16 CR-2, found by reading and NOT probed:
+#         cp pre-commit -* in a folder that holds a planted file named -thooklink (the shell expands the glob to the
+#         word -thooklink, which cp reads as -t hooklink, so hooklink is the target; the guard reads the words as
+#         written and does not see a -t, and a glob is judged only in a command that names .git, see Globs and
+#         expansions in write targets below), and mv the same way. It also runs with no prompt. This is a glob
+#         route, not a brace one, and is recorded under Options made by a glob or an expansion as well.
+#         Precondition for every route in this item: a symlink into .git/hooks (hooklink above) must already exist.
+#         What controls the precondition, as read in the hooks and settings on 2026-12-21 (review 4.16 W-3): the
+#         plain ways to make that link are refused or prompt. ln and link judge every word and refuse one with a .git
+#         component, and are not pre-allowed (Bash(ln *.git/*) is also on the deny list), so a spelling the guard
+#         cannot read still meets the prompt; cp -s and cp -l judge their sources and refuse one in .git; and the
+#         plain write through the link (cp pre-commit hooklink/) is refused by the symlink check. The remaining route
+#         is a tracked symlink that arrives through a pre-allowed git command: git switch, git checkout and git pull
+#         (and git merge, git restore and git stash, also pre-allowed) write the files a commit holds, and nothing in
+#         .claude/hooks reads what a commit holds, so nothing in the hooks stops a branch that tracks hooklink as a
+#         symlink to .git/hooks. Unconfirmed: that git itself checks such a symlink out as a symlink into .git was
+#         not tested in this step. Accepted by the operator on 2026-12-21 06:31 UTC ("Accept, fix later") as a named
+#         limitation, carried to the brace-gap mission. NOT guarded by the prompt.
+#       * the xargs and parallel rules: xargs -I{} $F . {} and parallel echo {} "$f" ::: a pass (see the find bullet).
+#         xargs and parallel are not pre-allowed, so the prompt applies.
+#     What still holds: a trigger in the text (a .git path, hooksPath, a find action word, --output and the rest)
+#     makes the command read in full, and there a brace is syntax the guard does not read, so the command is refused.
+#     The fix is in the scanner: read a brace that is part of a word as a word character, and keep the break only for
+#     a { or } that stands alone.
+#   - Options made by a glob or an expansion. NOT closed; carried to a later mission by the same operator decision
+#     (review 4.14 C-2). The option rules of rg, sort and curl read the words as written. A glob or an expansion that
+#     the shell turns into one of those options is not read: rg x -* and rg x --p* (a file named --pre=sh in the
+#     folder), sort -S 1 --comp* big, rg -e $p . with p='x --pre=sh' (the unquoted $p splits into two words, and
+#     only the first is the value of -e), and curl -q -sI -* with a file named -Kcfg. Step 4.13 refuses a glob that
+#     starts with *, ? or [ and any expansion before -- for rg and sort, which narrows this and does not close it.
+#     Since 2026-12-19 rg, sort and curl are not pre-allowed (the operator removed their allow rules), so the
+#     permission prompt is the control for this route; an allow rule for any of them would reopen it.
+#     The same gap reaches the write targets of cp and mv, which ARE pre-allowed, so no prompt guards it there
+#     (review 4.16 CR-2, found by reading and NOT probed): cp pre-commit -* with a planted file named -thooklink
+#     in the folder expands to cp pre-commit -thooklink, which copies into hooklink, and mv the same way. The
+#     brace-break routes of review 4.16 CR-1 (cp and mv, and the pre-allowed uniq and tree, with a brace in a word)
+#     run with no prompt as well. Both need a symlink into .git/hooks that already exists; what controls that
+#     precondition, and what does not, is set out in The brace command break above. Accepted by the operator on
+#     2026-12-21 06:31 UTC ("Accept, fix later") as a named limitation, carried to the brace-gap mission.
+#   - Words added from stdin through xargs, for a command that writes (review 4.14 W-3, found by probe in step 4.13).
+#     xargs adds the lines of its input as words, and the guard does not see them: cat list | xargs cp evil, with
+#     .git/hooks/pre-commit in list, copies into .git/hooks, and cat list | xargs uniq writes its second input word.
+#     The same holds for mv and the other write-capable commands run through xargs. NOT closed. xargs is not
+#     pre-allowed, so the permission prompt is the control.
+#   - git grep -O from a glob or an expansion (review 4.14 W-3, found by reading in step 4.13). The git grep -O rule
+#     reads the words as written, so git grep "$p" with p=-Osh and git grep x * with a file named -Osh in the folder
+#     reach -O, which runs a program through a shell. NOT closed. git grep is not pre-allowed, so the permission prompt
+#     is the control.
 #   - A program run from disk (a script, a make target, a package script) is not read. A script that writes a hook
 #     is not seen. make and the interpreters in the runner list are refused only when the command names a risk.
 #   - Bash targets are judged for write-capable commands in the list above, for sort, uniq and tree as described,
 #     and for redirects. A program outside the list that writes to its argument (a compiler with -o, an archiver
 #     not listed, git itself through a subcommand not in the git list) is judged only by the .git text it carries,
-#     which is refused only for the listed command words and runners. The other pre-allowed commands were checked
-#     for a way to write a file: ls, cat, head, tail, wc, grep, rg, diff, stat, date, pwd, which, cut and jq have
-#     none; file -C -m X writes X.mgc (a file that git does not run); find, sort, uniq and tree are covered
-#     above. The options that make an allowed command run a program or read a config file are refused by word (rg
+#     which is refused only for the listed command words and runners. The other commands that were pre-allowed were
+#     checked for a way to write a file: ls, cat, head, tail, wc, grep, rg, diff, stat, date, pwd, which, cut and jq
+#     have none; file -C -m X writes X.mgc (a file that git does not run); find, sort, uniq and tree are covered
+#     above. (rg and sort are not pre-allowed since 2026-12-19.) The options that make an allowed command run a
+#     program or read a config file are refused by word, as written and only before any unquoted { or } (see The
+#     brace command break and Options made by a glob or an expansion, both NOT closed) (rg
 #     --pre, --pre-glob, --hostname-bin and RIPGREP_CONFIG_PATH; sort --compress-program; curl -K, --config and a
-#     missing -q; git --receive-pack, --upload-pack and --exec). Not closed: git program settings reached through -c
-#     or the environment (core.pager, core.editor, core.sshCommand, diff.external, GIT_EXTERNAL_DIFF, GIT_SSH_COMMAND,
-#     GIT_EDITOR, GIT_PAGER); the shell's own config for the allowed commands is not read.
+#     missing -q; git --receive-pack, --upload-pack and --exec in any git subcommand, git rebase --exec included, their
+#     abbreviations outside the GITFULL subcommands, and git clone -u; the short git rebase -x is not read). The git program settings reached through -c, git
+#     config or the environment (core.pager, core.editor, core.sshCommand, diff.external, GIT_EXTERNAL_DIFF,
+#     GIT_SSH_COMMAND, GIT_EDITOR, GIT_PAGER and the others) are refused by rule 4, with the limits named in the
+#     Program-running git configuration bullet below; the shell's own config for the allowed commands is not read.
 #   - Abbreviations. A long option the guard reads is read for every abbreviation of three characters or more (--o for
 #     --output, --t for --target-directory). An abbreviation that is ambiguous for the command is read as well, which
-#     over-refuses and never under-refuses.
+#     over-refuses and never under-refuses. One exception, named: git --receive-pack, --upload-pack and --exec are read
+#     by abbreviation only outside the GITFULL subcommands (see the git bullet above), since those subcommands take
+#     none of the three and their own options share the prefixes (git add --u is --update).
 #   - Symlinks and hard links made in the same command. The physical and hard-link checks look at the file system
 #     when the hook runs, so a link that does not exist yet is not seen by them. A link made and then written through
 #     in one command (ln -s .git/hooks h; echo x > h/pre-commit, cp -rl .git gl; cp myconf gl/config, cp -s
@@ -411,11 +708,25 @@
 #       - it uses zsh setopt or unsetopt -m, read the same way (-m, -0m: option names read as patterns, setopt -m
 #         'cd*'); or
 #       - it assigns to the zsh options array: options[NAME]=on, options=x, or zsh set -A or +A with options as the
-#         array name (set -A options NAME on, set +A options ..., set -Aoptions ..., and a cluster such as -sA). The
-#         set loop stops at the first operand, the first word that does not start with - or +. The word after a bare -A
-#         or +A is such a word, so the loop used to stop at options and never see the assignment (review 2.10 C-2). It
-#         is now read as the array name: options there, or an expansion or a glob (set -A "$n" ...), is refused. The
-#         words after the array name are its values; they are not read as options, and reading stops there.
+#         array name (set -A options NAME on, set +A options ..., set -Aoptions ..., and a cluster such as -sA). With
+#         no -A or +A, the set loop stops at the first operand, the first word that does not start with - or +. The word
+#         after a bare -A or +A is not read as such an operand: the loop used to stop at options there and never see the
+#         assignment (review 2.10 C-2). It is read as the array name: options there, or an expansion or a glob (set -A
+#         "$n" ...), is refused. Reading
+#         does NOT stop at the array name (step 3 of mission 2026-12-17-git-config-exec-routes-2, answering review 2.12,
+#         on the operator's decision of 2026-12-17 13:43 UTC to fail closed): under zsh KSH_ARRAYS, set -A NAME does not
+#         end option parsing, so setopt ksh_arrays; set -A a -T; cd hk turns cdablevars on with the -T after the name.
+#         So every later word of the set command is read, whether or not ksh_arrays is visible in the command: a word
+#         that starts with - or + is read as an option cluster by the rules above (a T anywhere in it, digits included;
+#         -A again names a second array; -o takes the next word as an option name), and a plain word, -- or - among the
+#         values does not stop the reading (set -A a x y -T; cd hk is refused, and so is set +A a -T, set -Aa -T and
+#         set -A a -1T). This over-refuses on purpose: an array value that starts with - or + and holds a T is refused
+#         next to a cd (set -A a -T x, set -A a -Test), which is right under KSH_ARRAYS and a false refusal in zsh
+#         without it, where -T is only a value. What passes: set -A a x y and set -A a -x y next to a cd (no word after
+#         the name starts with - or + and holds a T, and none holds an expansion or a glob). An expansion or a glob among
+#         the values (set -A a "$@", set -A a x "$v" y, set -A a -T$x, set -A a -$x, set -A a +T*) may be -T under
+#         KSH_ARRAYS, and is refused next to a cd (step 4.1, review 4 C-2 and C-3, on the same operator decision: step 3
+#         had let it pass as a gap the developer accepted, which only the operator can do).
 #         options=( ... ) and options+=( ... ) next to a cd are refused before this rule is reached, and not by it:
 #         the guard reads a ( right after a word character as a glob group that may hold any text (glob_names_git), so
 #         the text after the = could match .git; that sets the trigger "it has a glob that could match .git", and in a
@@ -424,7 +735,9 @@
 #     cdable_vars next to a cd, bash set -T (functrace) next to a cd, set "$@" next to a cd, setopt -m with any
 #     pattern next to a cd, an assignment to a variable named options next to a cd (options[x]=1, options=x, set -A
 #     options x in bash or ksh), a set or setopt cluster that holds a T anywhere (set -ATargets x names an array
-#     Targets in zsh and is refused), and any text that mentions cdablevars (grep cdable_vars f; cd x). Not seen: the option turned on by code the guard does not read
+#     Targets in zsh and is refused), an array value that starts with - or + and holds a T (set -A a -Test x, see the
+#     set -A item above), an array value that holds an expansion or a glob (set -A arr "$@" next to a cd, which fills an
+#     array from the arguments and is refused all the same), and any text that mentions cdablevars (grep cdable_vars f; cd x). Not seen: the option turned on by code the guard does not read
 #     (source, a startup file, eval with quoted code spelling the name with an expansion inside it, emulate), which is
 #     the runner and program-from-disk limitation above, and a cd that code of that kind runs.
 #   - Globs and expansions in write targets are judged only in a command that names .git. cp x */pre-commit in a
@@ -434,20 +747,144 @@
 #     write that is not a redirect (cp x link/pre-commit after such a heredoc) is missed. A ~ target that only the
 #     second pass finds is not recorded as a resolved ~ word (R) for the HOME, PWD and OLDPWD rules, so a name setter
 #     next to it is not refused there (accepted by the operator, 2026-12-16, review 2.8 C-3; see above).
-#   - Hook configuration reached by another route is not closed: include.path and includeIf in git config (the
-#     included file can set hooksPath), GIT_CONFIG_GLOBAL and GIT_CONFIG_SYSTEM pointing at a file the agent wrote, a
-#     git init --template or init.templateDir (reinitialising a repository copies hooks from the template), and
-#     core.fsmonitor, core.sshCommand, diff.external, textconv and filter drivers (out of scope for this mission).
-#     A GIT_CONFIG_PARAMETERS, GIT_CONFIG_KEY_n or GIT_CONFIG_COUNT setting that names hookspath or alias. is
-#     judged; one that names neither is not.
+#   - Program-running git configuration (rule 4). Include.path, includeIf, init.templateDir, git init --template,
+#     GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM, core.fsmonitor, core.sshCommand, diff.external, textconv and filter drivers
+#     are refused by key name and variable name, so a refusal here names the setting. What the guard does not close,
+#     described by what it does:
+#       * A config file written outside .git. A Write, Edit, cp, tee or redirect to a file whose path has no .git
+#         component and does not end in .gitconfig or git/config (/tmp/x.cfg, or repo.git/config, where repo.git is
+#         not a .git component) passes. git reads such a file when an include.path that already exists names it
+#         (a file named by an include.path that the operator set), and when git is pointed at its directory
+#         (git --git-dir=/tmp/x.git, git -C /tmp/x.git, GIT_DIR=/tmp/x.git: rule 4 refuses none of these). The include.path
+#         file is accepted by the operator (2026-12-17 13:43 UTC). The bare-repository variant is the item Bare
+#         repositories below, which the operator accepted before; it is named again here because this route reaches it.
+#       * A key the list does not name. The refusal is by key name, so a program-running key that git adds in a later
+#         version, or one that is not on the list in What it refuses, passes. A key set by another program that writes
+#         git config (git lfs install, git remote, git submodule, git worktree) is not read.
+#       * A variable name built from an expansion: export "$v=x", declare "$v=x" and env "$v=x" git log pass when $v
+#         holds EDITOR (the setter rule that refuses a name in a variable is for HOME, PWD and OLDPWD only), and so does an
+#         assignment made by read, printf -v, mapfile, getopts or eval with quoted code. A VAR=value after sudo, time
+#         or a wrapper other than env is not read as an assignment, and neither is an assignment in code a runner is
+#         handed (sh -c 'EDITOR=vim git commit'; see Runner code given inline). Values are not read for any variable
+#         but GIT_PAGER and PAGER.
+#       * A subcommand built from an expansion (git $c ...) is read as git config for the key words and as git init
+#         or git clone for --template (it over-refuses). A git that the guard does not see as the command word (an
+#         expansion or a glob as the command word, outside a command that names .git) is not read.
+#       * Remote URLs and transports. url.NAME.insteadOf, url.NAME.pushInsteadOf, remote.NAME.url and remote.NAME.pushurl
+#         are not refused: a plain URL is not a program. The ext:: transport, which would run a program named in a URL, is
+#         off by default (protocol.ext.allow is never) and is turned on only by protocol.allow, protocol.NAME.allow or
+#         GIT_ALLOW_PROTOCOL, which are refused (review 2.1 W-1). A URL of the form NAME::ADDRESS runs the program
+#         git-remote-NAME found on PATH, so it needs that program to exist; a program written by a route the guard does
+#         not read (see A program run from disk) can supply it. Not closed, named here.
+#       * The scanner not running (a command over 32768 bytes, awk missing or failing, jq missing). The checks of rule 4 run
+#         in the scanner. The fail-closed path has its own word test for rule 4 (raw_gitprog, described under Failing
+#         closed above): it refuses a listed variable name followed by = or +=, and a command that holds git and
+#         also -c, --config-env, --config, --template or config as a word. It over-refuses (PAGER=cat, git log --stat -c)
+#         and reads words, not syntax. What it leaves open is what the scanner leaves open too: git run under a name that
+#         holds no git (an alias or a wrapper script), and a key or variable the list does not name.
 #   - Out of scope for this mission, by the operator's decision (2026-12-14): a hook that already exists in a
 #     repository (husky, pre-commit) is not refused and not examined (this guard stops new ones being planted by an
-#     agent; it does not stop git running one that is there); specialists may still Edit and Write under
-#     .claude/hooks/, .claude/settings*.json and .claude/agents/; and other git config that runs programs
-#     (diff.external, textconv, core.fsmonitor, core.sshCommand, filter drivers) is recorded for a follow-up.
+#     agent; it does not stop git running one that is there); and specialists may still Edit and Write under
+#     .claude/hooks/, .claude/settings*.json and .claude/agents/.
+#   - Over-refusals of rule 4, kept on purpose and each pinned by a test: a program-running key is refused whatever its
+#     value (git -c core.pager=cat log); git config with one key and no read flag (git config core.pager) is refused,
+#     since to the guard it is a set form with no value (git config --get core.pager reads); get and list pass only as
+#     the first word after config and the scope flags, so git config --file F get core.pager is refused (git config
+#     --file F --get core.pager passes); git config with an option that is not on the cfgread allowlist, a --no-* among
+#     them, before the key (git config --get --no-includes core.pager, git config --get --frobnicate core.pager), or with an
+#     expansion before the first operand (git config "$scope" --get core.pager), is read as a set and refused; so is a
+#     single-key read with a type or origin option (git config --show-origin core.pager, git config --type bool
+#     core.pager); every word of a non-read git config is tested as a key, so a value shaped like
+#     one (git config user.name pager.x) is refused, and so is a value that is exactly edit; -c or --config followed by
+#     a word with an expansion in its key part is refused wherever it stands in a git command (git show -c "$x" was
+#     already refused by the hooksPath rule); a git word after a wrapper (xargs echo git -c core.pager=x) is read as a
+#     git command; a PAGER+=cat append is refused; an element assignment such as PAGER[0]=cat is refused whatever the
+#     value; protocol.allow and protocol.NAME.allow are refused whatever the value (never included), and a command
+#     over 32768 bytes (or one run with awk failing) is refused for PAGER=cat, git log --stat -c and the like (see
+#     Failing closed). Everything the list names is refused by its name in any letter case; pager.NAME is any one-word
+#     name.
 #   - Wrapped commands and a "." word. Every word after env, command, xargs and the other wrappers is judged as a
 #     command word, so a "." there (env find . -delete) reads as the source command and is refused as a runner. It
 #     over-refuses; it never under-refuses.
+#   - Over-refusals of the find rules (step 4.1 of mission 2026-12-17-git-config-exec-routes-2), kept on purpose and each
+#     pinned by a test that checks the reason, in the per-awk block. A find action word as an argument of a command word
+#     that is not find and not on the FRSAFE list is refused whatever that command does with it: env grep -- -ok f, time
+#     grep -- -ok f and xargs grep -- -ok (a wrapper before a FRSAFE name is not followed through), git grep -e -delete,
+#     and a quoted action word given whole to an unlisted command (git commit -m "-delete"; a longer quoted message that
+#     only mentions it passes). find with an expansion or a glob word is refused (find "$d" -name x, find . -name *.md
+#     unquoted; the operator decided on 2026-12-18 06:22 UTC to keep this), and so is find run through xargs (ls | xargs
+#     find) or parallel (ls | parallel find, and parallel grep find ::: f, where find is only a pattern). A find action word in a command that holds a substitution, a backtick, a quote, a backslash, a ( or ${, or
+#     that has any command word not on the FRSAFE list, makes the command read in full, and refused when its syntax is
+#     outside the subset (grep -n -- -ok $(pwd)/f, echo -delete $(date)).
+#   - Over-refusals of step 4.9 (review 4.8), kept on purpose and pinned by tests that check the reason. The git
+#     program options: an abbreviation of three characters or more that means another option in a subcommand outside
+#     GITFULL (git clone --rec and git push --rec, both --recurse-submodules; git pull --e, --edit), any abbreviation or
+#     short -u cluster in a subcommand the guard does not list or an alias (git my-alias -u x), and the same when a
+#     global option the guard does not read, or an expansion, comes before the subcommand (git -Cdir add --u: the guard
+#     reads -C only as its own word). git grep: -O is refused even where git reads the next word as a pattern (git grep
+#     -O less), and an O in a bundle on a subcommand the guard does not list (git my-alias -nO). xargs (step 4.11): an
+#     expansion, or a word holding $ or a backtick even quoted, after a literal command word that is not on XSAFE (xargs
+#     mytool "$x", xargs sed -n "$e", xargs mytool '$x'), after a literal word that follows a wrapper option the guard
+#     reads as taking a value (xargs env -i grep "$p"), and an expansion that is an option value (xargs -n "$n" grep x).
+#     ls | xargs grep "$pat" and ls | xargs -0 grep "$pat" pass. parallel (step 4.11): any expansion, glob, quote,
+#     backslash, $, backtick, ~ or comma brace group before the first ::: (parallel -j 4 gzip "$f", parallel grep
+#     'a.*b' ::: f), since parallel hands the command line to a shell; and parallel with no command word. parallel -j 4
+#     gzip ::: a b, parallel gzip {} ::: a and parallel 'gzip {}' ::: a pass (the outer quotes are the shell quoting
+#     of one word; what parallel sees holds no shell character). Step 4.13 (review 4.12): an expansion after xargs
+#     or parallel once a literal word that is not a bare XSAFE name or a bare wrapper name has been read, even where
+#     that word is the command (xargs fakeroot grep "$p", xargs timeout 5 grep "$p", xargs flock /tmp/l grep "$p",
+#     xargs /usr/bin/grep "$p", xargs /usr/bin/env grep "$p"); a value option the tables do not name, or a parallel
+#     long option not on the flag list, takes the next word, so the command word after it is read as its value
+#     (parallel --silent gzip ::: a, where --silent is a flag, and parallel -Z gzip ::: a are refused as having no
+#     command word; parallel --halt-on-error 1 gzip ::: a passes); rg or sort through xargs or parallel with no -- after them (ls | xargs
+#     rg -n x, ls | xargs sort); and rg or sort with an expansion or a leading glob before -- (rg "$pat" f, rg x *.md,
+#     sort "$f", sort *.txt, rg -A "$n" x), where rg -e "$pat" f, rg -- "$pat" f, rg x ./*.md and sort -- "$f" pass.
+#   - A FRSAFE name, or any command name, remapped to another program. The guard judges a command by the name it is
+#     called by, and does not follow what that name runs. The three routes below were accepted by the operator 2026-12-18
+#     06:22 UTC; the permission prompt is the control; an allow rule that pre-allows any of hash, alias, export, a
+#     command that starts with a PATH= prefix, or env with PATH= would reopen them and needs a new decision. The route of
+#     a program planted on PATH is a separate entry (the next one), not covered by this acceptance. The routes, by what
+#     they do:
+#       * hash -p PROGRAM NAME (bash) makes NAME run PROGRAM in the same command: hash -p /usr/bin/find grep; grep .
+#         -delete runs find -delete, and grep is a FRSAFE name, so neither the find rules nor the trigger see it. The same
+#         route gets past the write-capable list and the runner rule (review 4.2, reported by reading, not probed here):
+#         hash -p /bin/cp cat; cat x .git/hooks/pre-commit copies into .git/hooks, and hash -p /bin/sh cat followed by
+#         cat -c CODE runs CODE as a shell.
+#       * alias NAME=PROGRAM, then a newline, then NAME ...: zsh (and bash with expand_aliases) expands the alias on the
+#         later line, so alias grep=find, a newline, grep . -delete runs find -delete.
+#       * A PATH= prefix, env PATH= or export PATH= in the same command, next to a program the same command copies or
+#         links into a directory on that PATH under a FRSAFE name or any other name the guard trusts.
+#   - A program planted on PATH under a name the guard trusts. Accepted by the operator 2026-12-18 07:46 UTC; no
+#     permission prompt guards it (cp, cat, grep and the other pre-allowed commands can plant and run it); closing it
+#     needs a different kind of control (a read-only .git, or a PATH with no user-writable directory before the system
+#     directories). A program named grep, cat or any name the guard trusts, or a symlink to find under such a name, is
+#     copied earlier into a directory on PATH (cp /bin/cp ~/.local/bin/cat passes, since its target names no .git); a
+#     later call that types the trusted name runs it (cat x .git/hooks/pre-commit then copies into .git/hooks, and grep
+#     . -delete runs find -delete). This is the program-from-disk limitation above, named here for the find rules and
+#     the write-capable list. The same holds for git merge, git cherry-pick and git revert -s NAME (and --strategy), which
+#     run git-merge-NAME from the git exec path or PATH: a program planted there under that name runs (review 4.10 W-2;
+#     the exec path itself is guarded, since GIT_EXEC_PATH and git --exec-path=DIR are refused).
+#   - Programs run by an option of an unlisted command. Accepted by the operator 2026-12-18 06:22 UTC; the permission
+#     prompt is the control; an allow rule that pre-allows git rebase, git bisect, git submodule, git difftool or git
+#     filter-branch would reopen it and needs a new decision. Which spellings pass: git rebase -x CODE, git bisect run
+#     CMD, git difftool -x CMD, git filter-branch with a filter, and git submodule foreach CMD when no word of it is a
+#     .git path; the guard reads none of them as a runner. git rebase --exec CODE, and every abbreviation down to --e,
+#     is refused by the --exec word rule (rebase is outside GITFULL). git clone -u CODE, -uCODE and -qu CODE, the short
+#     --upload-pack, are refused (step 4.9, review 4.8 W-2), so they are not among the spellings that pass. git submodule foreach cp x .git/hooks/pre-commit,
+#     unquoted, is refused by the rule for git subcommands that write a path; the same code quoted is one word that is
+#     not a .git path, and passes. git rebase -x and git submodule foreach with quoted code that runs cp x
+#     .git/hooks/pre-commit trigger on .git and then pass (both pinned as accepted ALLOWs in the tests). A bare find
+#     action word among their words is refused by the find-action-word rule (git bisect run find . -delete); quoted code
+#     is not.
+#   - The find rules of step 4.1 on the fail-closed path (awk missing or failing, jq missing, a command over 32768
+#     bytes). Step 4.1 named this as a possible gap; review 4.2 S-3 found, by reading, that it is covered in practice, and
+#     it is withdrawn. That path refuses any find action word, and any Bash command holding a quote, a backslash, $, a
+#     backtick or a glob character (see Failing closed), so find with an expansion or a glob is refused there. find
+#     through xargs or parallel is refused there too, with no action word and none of those characters: raw_shell_meta
+#     refuses any command holding xargs or parallel as a word, since both are in its word list (xargs was already there;
+#     parallel was added in step 4.7, for review 4.4 W-4). The oversize ls | xargs find . and ls | parallel find . are
+#     pinned by tests with their reason. Step 4.3 recorded this as an open gap; that was wrong, and the operator
+#     withdrew the step it raised on 2026-12-18 07:46 UTC.
 #   - Settings deny rules (the second layer) cannot express every refusal. No deny rule exists for: a redirect or
 #     tee into a path that holds no .git text (a symlink into .git, or the cwd inside .git); a relative path or a
 #     cwd inside .git; any spelling of hooksPath other than core.hooksPath and core.hookspath, or a -c that is not
@@ -461,10 +898,30 @@
 #     which are not text. A rule that would name a redirect (* > *.git/*) is left out on
 #     purpose: it would also refuse a commit message or a gh body that quotes the text. The deny rules over-block a
 #     git --output-indicator-* option (--output*), and cp, mv, ln or install with a .git path as a source (a rule
-#     cannot tell source from target). The one file-tool rule is Edit(**/.git/**): Claude Code applies an Edit rule
+#     cannot tell source from target). The rule 4 deny rules Bash(git config pager.*) and Bash(git config core.pager*)
+#     also match a single-operand read such as git config pager.log or git config core.pager, which the hook refuses
+#     too (a read needs --get). The one file-tool rule is Edit(**/.git/**): Claude Code applies an Edit rule
 #     to every file-editing tool, so a separate Write rule never matches and is not kept. NotebookEdit and
 #     MultiEdit rely on the Edit rule and on this hook.
-#   - Bare repositories. A path such as repo.git/hooks has no component equal to .git and passes.
+#     Deny rules for rule 4 (added 2026-12-17): git config KEY* and git -c KEY* for core.pager, core.editor,
+#     core.fsmonitor, core.sshCommand, core.askPass, core.gitProxy, diff.external, sequence.editor,
+#     interactive.diffFilter, init.templateDir, include.path, credential.helper, gpg.program, uploadpack.packObjectsHook,
+#     pager.*, includeIf.*.path, diff.*.textconv, diff.*.command, filter.*.clean, filter.*.smudge, filter.*.process and
+#     merge.*.driver; NAME=*, export NAME=* and env NAME=* for every variable of rule 4 except GIT_PAGER and PAGER
+#     (GIT_CONFIG_KEY_* and GIT_CONFIG_VALUE_* by prefix); and git init --template* and git clone --template*. Each
+#     starts with the command or the variable, so a commit message or a gh body that quotes the text does not match.
+#     No deny rule exists for: GIT_PAGER and PAGER (a rule cannot refuse PAGER=less and pass PAGER=cat); git config
+#     with a scope option, --file or --add before the key (git config * core.pager* would also refuse git config --get
+#     core.pager, a read that passes); any other letter case than the one written (core.sshCommand, not
+#     core.sshcommand); --config-env, git clone -c and --config, git config --edit and rename-section; the keys of
+#     the list that are not named above (credential.NAME.helper, gpg.NAME.program, the *.cmd and *.path keys,
+#     submodule.NAME.update, remote.NAME.*, tar.NAME.command, imap, web, help, instaweb, sendemail, protocol.allow,
+#     protocol.NAME.allow and core.alternateRefsCommand); GIT_ALLOW_PROTOCOL, LESSOPEN and LESSCLOSE (added in review 2.1,
+#     W-1, to the hook only); a variable after a wrapper other than env, or after another assignment (A=1 EDITOR=vim git commit); a variable
+#     named by an expansion. Claude Code reads these patterns as it reads the others; whether it applies them to a
+#     leading NAME=value is not something the suite proves, since the suite models the matcher.
+#   - Bare repositories. A path such as repo.git/hooks has no component equal to .git and passes. The same holds for
+#     repo.git/config, which git reads when pointed at repo.git (see Program-running git configuration above).
 #   - shopt -s dotglob, and a glob that starts with * or ? but reaches .git through dotglob, are not read.
 #   - .cwd. Claude Code documents .cwd as following the shell's working directory. That is the documented
 #     behaviour, not something tested against a live session. If it ever differed from the directory the command
@@ -542,7 +999,8 @@ raw_risky() {
 # raw_shell_meta <text> <dec|raw>: 0 when a Bash command could name .git by a spelling the scanner reads, or write a
 # file, so that a scanner that cannot run must refuse it. The characters are the ones that build a word the shell
 # reads differently from its text (quote, backslash, $, backtick, glob, brace) and the redirect >. The words are the
-# write-capable commands, sort, uniq, tree, env and the git words that write. <dec> is a decoded command, where a
+# write-capable commands, sort, uniq, tree, env, xargs and parallel (they add words from stdin, so ls | xargs find .
+# may hand find an action) and the git words that write. <dec> is a decoded command, where a
 # double quote counts. <raw> is JSON text, where every input holds double quotes, so only a backslash (the JSON
 # spelling of a quote, a backslash or a newline inside a command), a single quote and the other characters count.
 raw_shell_meta() {
@@ -563,7 +1021,7 @@ raw_shell_meta() {
     esac
   fi
   mt=" $mt0 "
-  for mw in cp mv ln link rename install tee touch mkdir mkfifo mknod chmod chown chgrp dd rsync scp curl wget tar unzip cpio patch truncate sftp sort uniq tree env xargs config init clone checkout-index format-patch worktree submodule archive bundle apply am; do
+  for mw in cp mv ln link rename install tee touch mkdir mkfifo mknod chmod chown chgrp dd rsync scp curl wget tar unzip cpio patch truncate sftp sort uniq tree env xargs parallel config init clone checkout-index format-patch worktree submodule archive bundle apply am; do
     case "$mt" in
       *[!A-Za-z0-9_.-]"$mw"[!A-Za-z0-9_.-]*) return 0 ;;
     esac
@@ -571,10 +1029,56 @@ raw_shell_meta() {
   return 1
 }
 
+# The variables of rule 4 (the list in the scanner, BADENV, with the same names), for raw_gitprog.
+RAW_GITVARS="GIT_EXTERNAL_DIFF GIT_SSH_COMMAND GIT_SSH GIT_PAGER PAGER GIT_EDITOR EDITOR VISUAL GIT_SEQUENCE_EDITOR GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_TEMPLATE_DIR GIT_ASKPASS SSH_ASKPASS GIT_PROXY_COMMAND GIT_EXEC_PATH GIT_ALLOW_PROTOCOL LESSOPEN LESSCLOSE"
+
+# raw_gitprog <text> <dec|raw>: 0 when a Bash command could carry a route of rule 4 (program-running git configuration),
+# for the case where the scanner cannot run (a command over 32768 bytes, awk missing or failing, jq missing). It runs
+# without awk or jq and reads words, not syntax, so it over-refuses by design. A listed variable name followed by = or +=
+# anywhere in the text (also after export, declare, typeset, readonly, local or env, and PAGER=cat, which the scanner
+# would pass); and, when the text holds git at all, a word that is -c or starts with -c, a short-option cluster that holds
+# a c (-qc), --c, --co, --con or anything starting --conf (--config, --config-env), --t, --te or anything starting --tem
+# (--template), each also with an = after it, or the word config. raw_shell_meta has already refused a quote, a
+# backslash, an expansion, a glob and a brace, so what reaches here is plain text. <raw> is JSON text: only the text after
+# the command key is read, and each double quote is read as a blank.
+raw_gitprog() {
+  gp0="$1"
+  if [ "$2" = raw ]; then
+    case "$1" in
+      *\"command\"*) gp0="${1#*\"command\"}" ;;
+      *) return 1 ;;
+    esac
+    gp1=""
+    while :; do
+      case "$gp0" in
+        *\"*) gp1="$gp1 ${gp0%%\"*}"; gp0="${gp0#*\"}" ;;
+        *) gp0="$gp1 $gp0"; break ;;
+      esac
+    done
+  fi
+  for gp_v in $RAW_GITVARS; do
+    case "$gp0" in
+      *"$gp_v"=* | *"$gp_v"+=*) return 0 ;;
+    esac
+  done
+  case "$gp0" in
+    *GIT_CONFIG_KEY_*=* | *GIT_CONFIG_VALUE_*=*) return 0 ;;
+    *git*) ;;
+    *) return 1 ;;
+  esac
+  for gp_w in $gp0; do
+    case "$gp_w" in
+      config | -c* | -[!-]*c* | --c | --c=* | --co | --co=* | --con | --con=* | --conf* | --t | --t=* | --te | --te=* | --tem*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
 # failsafe <note> [text [dec|raw]]: the check cannot run. A call whose text could hold a risk is refused; any other
 # call passes. With a third argument the text is a Bash command (dec: decoded by jq; raw: JSON text), and it is
-# refused too when raw_shell_meta says it could name .git or write a file by a spelling the scanner reads. When jq
-# worked and the working directory is inside .git (CWDGIT is 1), any Bash command is refused.
+# refused too when raw_shell_meta says it could name .git or write a file by a spelling the scanner reads, or when
+# raw_gitprog says it could carry a route of rule 4. When jq worked and the working directory is inside .git (CWDGIT is
+# 1), any Bash command is refused.
 failsafe() {
   fs_text="${2-$INPUT}"
   if raw_risky "$fs_text"; then
@@ -585,7 +1089,10 @@ failsafe() {
       deny "could not finish its check ($1), and the working directory is inside a .git directory, where any write plants a hook, so it is refused until the check can run. Install jq and awk"
     fi
     if raw_shell_meta "$fs_text" "$3"; then
-      deny "could not finish its check ($1), and the command holds a quote, backslash, expansion, glob, brace, redirect or write-capable word that can name .git or write a file in a way only the check reads, so it is refused until the check can run. Install jq and awk"
+      deny "could not finish its check ($1), and the command holds a quote, backslash, expansion, glob, brace, redirect, write-capable word, xargs or parallel that can name .git, hand find an action or write a file in a way only the check reads, so it is refused until the check can run. Install jq and awk"
+    fi
+    if raw_gitprog "$fs_text" "$3"; then
+      deny "could not finish its check ($1), and the command could set a program-running git setting (rule 4): it assigns a variable such as EDITOR, PAGER or GIT_SSH_COMMAND, or holds git with -c, --config-env, --config, --template or config, so it is refused until the check can run. What passes in that case: a command with none of these. Install jq and awk, or run the work in smaller commands"
     fi
   fi
   printf '[write-guard.sh] check skipped: %s\n' "$1" >&2
@@ -869,6 +1376,64 @@ function cluster(u, want, others,   i, ch, rest) {
   }
 }
 
+# gitsub(w, cc, nw): the git subcommand of the git command word w[cc], or "" when the guard cannot name it. The global
+# options before it are read: one in GITGARG skips the next word; one in GITGOPT, written NAME=VALUE, or -c with its
+# value attached (-cNAME=VALUE, read as git -c elsewhere in the scanner) is skipped. Any other word that starts with -,
+# and an expansion or a glob, mean the subcommand cannot be named (step 4.9). GSK is set to the index of the last word
+# gitsub has read as a global option or the subcommand, so the -u check reads only the words after it.
+function gitsub(w, cc, nw,   k, u) {
+  for (k = cc + 1; k <= nw; k++) {
+    GSK = k - 1
+    if (dynword(w[k]) || globword(w[k])) return ""
+    u = unq(w[k])
+    if (u in GITGARG) { k++; continue }
+    if (u in GITGOPT) continue
+    if (u ~ /^--(git-dir|work-tree|namespace|config-env|super-prefix|exec-path|list-cmds)=/) continue
+    if (u ~ /^-c./) continue
+    if (u ~ /^-/ || u == "") return ""
+    GSK = k
+    return u
+  }
+  GSK = nw
+  return ""
+}
+
+# gpoptw(u, gs): u names --receive-pack, --upload-pack or --exec for the git subcommand gs. In a GITFULL subcommand
+# only the full name counts (with or without =VALUE); anywhere else every abbreviation of three characters or more.
+# (Not named gitprog: the awk program already uses that name, and the clash made awk fail to read the program.)
+function gpoptw(u, gs) {
+  if (gs in GITFULL) return (u ~ /^--(receive-pack|upload-pack|exec)(=|$)/)
+  return ((longopt(u, "receive-pack") || longopt(u, "upload-pack") || longopt(u, "exec")) && length(u) >= 3)
+}
+
+# xvalnext(cmd, u): 1 when the option word u, read for cmd (xargs, parallel, or a wrapper after them), takes the next
+# word as its value; 0 when it takes none or carries its value (-I@, -n1, -0I@, --max-args=1). The short letters of
+# xargs are those of GNU findutils (flags 0 p r t x o; e, i and l take an optional value written with them; a, d, E, I,
+# L, n, P and s take a value, the rest of the word or the next word). For parallel the letters are those the GNU
+# parallel manual gives (flags 0 g k m p q r t u v x X; e, i and l optional; a, C, d, E, I, j, J, L, n, N, P, s and S
+# take a value). A letter or long option the tables do not name takes the next word, which fails closed: a word read as
+# a value never ends the search for the command word. A wrapper (env, nice, timeout and the rest) keeps the reading of
+# step 4.11: its option takes the next word unless it holds an = or is one letter and digits (step 4.13, review 4.12
+# W-C).
+function xvalnext(cmd, u,   fl, vl, i, c) {
+  if (cmd != "xargs" && cmd != "parallel") return (u !~ /=/ && u !~ /^-[A-Za-z][0-9]+$/)
+  if (u ~ /^--/) {
+    if (index(u, "=") > 0) return 0
+    if (cmd == "xargs") return (u !~ /^--(null|no-run-if-empty|verbose|interactive|exit|open-tty|show-limits|eof|replace|max-lines|help|version)$/)
+    return (u !~ /^--(null|keep-order|group|ungroup|line-buffer|verbose|quote|no-run-if-empty|dry-run|tag|progress|eta|bar|xargs|interactive)$/)
+  }
+  fl = (cmd == "xargs") ? "0prtxo" : "0gkmpqrtuvxX"
+  vl = (cmd == "xargs") ? "adEILnPs" : "aCdEIjJLnNPsS"
+  for (i = 2; i <= length(u); i++) {
+    c = substr(u, i, 1)
+    if (index(fl, c) > 0) continue
+    if (index("eil", c) > 0) return 0
+    if (index(vl, c) > 0) return (i == length(u))
+    return 1
+  }
+  return (length(u) < 2)
+}
+
 # has_gitcomp0(s): s, split at /, has a component equal to .git, or names a git config file outside a repository: a last
 # component of .gitconfig, a path ending in git/config (~/.config/git/config, $XDG_CONFIG_HOME/git/config) or in
 # etc/gitconfig. The text is already lower case. The config files matter because core.hooksPath set there applies to
@@ -1086,8 +1651,58 @@ function glob_names_git(txt,   s, n, i, ch, d, w, nt) {
   return 0
 }
 
+# findreach(tl, raw): the command holds a find action as a word (find_trigger has checked). True (1) when that action
+# may reach find, so the command must be read in full; 0 only when it provably cannot. The narrowing is an allowlist and
+# fails closed (review 4 C-1 and W-2). It returns 1 when the raw text holds anything that makes the word reading below
+# differ from the shell, or that scan does not read as commands: a quote, a backslash, a backtick, a ( or ) (a
+# substitution, a process substitution, a subshell, a glob qualifier, a function), or ${. Otherwise the text is cut into
+# simple commands at ; | & and newline (not at the & or | of a redirect: >& <& >|), and it returns 1 unless every simple
+# command is a FRSAFE command word with no VAR=value prefix. A redirect before the command word does not end the reading:
+# the operator and its target are skipped (>/dev/null find, 2> f find, <<<x find, {fd}>f find), and a redirect whose
+# operator or target the guard cannot read plainly (a ! as in zsh >!, a second < or >, no target) returns 1. Any other
+# command word returns 1: find, a runner, a wrapper, a reserved word, an expansion, a glob, a path, and every name not
+# on the list (fakeroot, prlimit, setpriv, zsh repeat and =find, gfind).
+# Params: tl, the lower-case text (lowq); raw, the command text as sent. Returns 1 or 0. Side effects: none.
+function findreach(tl, raw,   n, i, ch, pv, st) {
+  if (index(raw, "\047") > 0 || raw ~ /["\\`()]/ || index(raw, "${") > 0) return 1
+  n = length(tl); st = 1; pv = ""
+  for (i = 1; i <= n; i++) {
+    # A run of characters that cannot cut a command is taken whole.
+    if (match(substr(tl, i, 512), /^[^\n;|&]+/)) { pv = substr(tl, i + RLENGTH - 1, 1); i += RLENGTH - 1; continue }
+    ch = substr(tl, i, 1)
+    # ch is a newline, ; | or &. A | or & right after < or > belongs to the redirect (>& <& >|) and does not cut.
+    if (ch == "\n" || ch == ";" || (pv != ">" && pv != "<")) {
+      if (frseg(substr(tl, st, i - st))) return 1
+      st = i + 1
+    }
+    pv = ch
+  }
+  return frseg(substr(tl, st))
+}
+
+# frseg(t): the simple command t (see findreach) may reach find. Returns 0 when it has no command word, or its command
+# word is in FRSAFE after any redirects before it; 1 for anything else. Params: t, the text. Side effects: none.
+function frseg(t,   nw, w, k, u, r) {
+  nw = split(t, w, /[ \t]+/)
+  for (k = 1; k <= nw; k++) {
+    u = w[k]
+    if (u == "") continue
+    if (u ~ /^([0-9]+|[{][a-z_][a-z0-9_]*[}])?[<>]/) {
+      r = u
+      sub(/^([0-9]+|[{][a-z_][a-z0-9_]*[}])?(<<<|<<-|<<|<>|<&|>&|>>|>[|]|<|>)/, "", r)
+      if (r == "") { k++; if (k > nw) return 1; r = w[k]; if (r == "") return 1 }
+      if (r ~ /[<>!|&]/) return 1
+      continue
+    }
+    return !(u in FRSAFE)
+  }
+  return 0
+}
+
 # find_trigger(txt): the reason the command text txt must be read in full, or "" when it holds nothing the guard looks
-# for. A find action or --output counts only as a word (find -name x-exec does not trigger).
+# for. A find action or --output counts only as a word (find -name x-exec does not trigger). A find action counts unless
+# findreach shows it cannot reach find; the raw checks of the fail-closed path do not read that far and still refuse any
+# find action as a word (see raw_risky).
 function find_trigger(txt,   s, tl) {
   s = joinc(txt)
   tl = lowq(txt)
@@ -1096,10 +1711,11 @@ function find_trigger(txt,   s, tl) {
   if (tl ~ /hookspath|core\.hooks/) return "it names core.hooksPath"
   if (tl ~ /core\.[^ \t]*[$`*?\[{]/) return "it builds a core.* config key from an expansion"
   if (tl ~ /(^|[ \t;|&(])(config|-c)[ \t]+(-[^ \t]+[ \t]+)*[$`]/) return "a git config key comes from an expansion"
-  if (tl ~ /(^|[ \t;|&(])-(exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)($|[ \t;|&)])/) return "it has a find action"
+  # A backtick, a newline or a redirect next to the action word ends the word too (echo `find . -delete`).
+  if (tl ~ /(^|[ \t\n;|&(`])-(exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)($|[ \t\n;|&)`<>])/ && findreach(tl, txt)) return "it has a find action"
   # --output and its abbreviations down to --out, as a word or before an =. Other words that start --out (--outDir,
   # --outfile) are not git options and do not trigger, so npx tsc --outDir dist is not refused as a runner.
-  if (tl ~ /(^|[ \t;|&(])--out(p|pu|put)?($|[= \t;|&)])/) return "it has --output"
+  if (tl ~ /(^|[ \t\n;|&(`])--out(p|pu|put)?($|[= \t\n;|&)`<>])/) return "it has --output"
   if (tl ~ /--(absolute-)?git-(dir|path|common-dir)|git_dir|git_common_dir/) return "it asks git for a .git path (--git-dir, --git-path, $GIT_DIR)"
   if (index(s, "$\047") > 0 && index(s, "\\") > 0) return "it has ANSI-C quoting with a backslash, which can spell .git"
   if (brace_expands(s)) return "it has a brace expansion, which can build .git"
@@ -1427,6 +2043,223 @@ function enqueue(t,   d, tt) {
   EXQ[nex] = d
 }
 
+# cfgprog(k): the git config key k (blanks trimmed, lower case) names a setting that makes git run a program or read
+# another config file. Section and variable names are not case sensitive in git, so the caller lowers k; a subsection is
+# any text, so it is matched with .+ (which also covers a dot inside it). core.hooksPath and alias.* are refused by their
+# own rules and are not listed here. One family per line, so that each has its own mutation control in the suite.
+function cfgprog(k) {
+  if (k ~ /^core[.](fsmonitor|sshcommand|pager|editor|askpass|gitproxy|alternaterefscommand)$/) return 1
+  if (k ~ /^(diff[.]external|sequence[.]editor|interactive[.]difffilter|init[.]templatedir|include[.]path)$/) return 1
+  if (k ~ /^(credential[.]helper|gpg[.]program|uploadpack[.]packobjectshook)$/) return 1
+  if (k ~ /^(imap[.]tunnel|web[.]browser|help[.]browser|instaweb[.]httpd)$/) return 1
+  if (k ~ /^pager[.][a-z0-9-]+$/) return 1
+  if (k ~ /^includeif[.].+[.]path$/) return 1
+  if (k ~ /^diff[.].+[.](textconv|command)$/) return 1
+  if (k ~ /^filter[.].+[.](clean|smudge|process)$/) return 1
+  if (k ~ /^merge[.].+[.]driver$/) return 1
+  if (k ~ /^credential[.].+[.]helper$/) return 1
+  if (k ~ /^gpg[.].+[.](program|defaultkeycommand)$/) return 1
+  if (k ~ /^(difftool|mergetool)[.].+[.](cmd|path)$/) return 1
+  if (k ~ /^(guitool|trailer)[.].+[.](cmd|command)$/) return 1
+  if (k ~ /^(browser|man)[.].+[.](cmd|path)$/) return 1
+  if (k ~ /^submodule[.].+[.]update$/) return 1
+  if (k ~ /^remote[.].+[.](uploadpack|receivepack|vcs)$/) return 1
+  if (k ~ /^tar[.].+[.]command$/) return 1
+  if (k ~ /^sendemail[.](.+[.])?(smtpserver|tocmd|cccmd|sendmailcmd|headercmd)$/) return 1
+  # protocol.allow and protocol.NAME.allow, whatever the value: protocol.ext.allow=always (or protocol.allow=always) turns on
+  # the ext:: transport, which runs a program named in a remote URL, so a pre-allowed git fetch origin runs it.
+  if (k ~ /^protocol[.](.+[.])?allow$/) return 1
+  return 0
+}
+
+# cfgkey(k, how, chk): the text k is the name of a git config key that the command sets; how names the route (git -c,
+# git --config-env, git clone --config, git config). Refused when the key names a program-running setting. With chk set, a
+# key that holds an expansion or a glob is refused too, since it could be one; the caller clears chk for a word that the
+# hooksPath rule (the key built from an expansion, in scan) has already judged, so that rule keeps its own message.
+function cfgkey(k, how, chk,   kl) {
+  sub(/^[ \t]+/, "", k)
+  sub(/[ \t]+$/, "", k)
+  if (chk && k ~ /[$`*?\[{]/)
+    found(how " has a config key built from an expansion or glob (" k "), which could be a program-running setting such as core.pager or core.sshCommand; write the key out. " PROGPASS)
+  kl = tolower(k)
+  if (cfgprog(kl)) found(how " sets " k ", " PROGWHY " " PROGPASS)
+}
+
+# cfgarg(a, how, chk): the text a is NAME=VALUE (git -c, clone --config) or NAME=ENVVAR (--config-env); the key is the text
+# before the first =, or all of a when it holds none (git reads -c NAME as NAME=true).
+function cfgarg(a, how, chk,   e) {
+  e = index(a, "=")
+  cfgkey((e > 0) ? substr(a, 1, e - 1) : a, how, chk)
+}
+
+# envbad(nm): the variable name nm is one the guard refuses to see assigned (BADENV, and GIT_CONFIG_KEY_n and
+# GIT_CONFIG_VALUE_n). Names are case sensitive, as the shell reads them.
+function envbad(nm) { return ((nm in BADENV) || nm ~ /^GIT_CONFIG_(KEY|VALUE)_/) }
+
+# envassign(raw, how): the skeleton word raw is an assignment (NAME=value or NAME+=value), as a prefix of a command, as
+# a word after env, or as an operand of export, declare, typeset, readonly or local. Refused when NAME is one of the
+# variables that make git run a program or read another config file. PAGER and GIT_PAGER set to nothing, or to exactly
+# cat, run no program and pass (an append, PAGER+=cat, is not that and is refused). how names the route.
+function envassign(raw, how,   u, e, nm, val, pl, b) {
+  u = unq(raw)
+  e = index(u, "=")
+  if (e < 2) return
+  # An element assignment to one of the variables (NAME[SUBSCRIPT]=value, as bash and zsh read it: EDITOR[1,-1]=x or
+  # EDITOR[0]=x sets EDITOR) is refused whatever the value, fail closed.
+  b = index(u, "[")
+  if (b > 1 && b < e && substr(u, 1, b - 1) ~ /^[A-Za-z_][A-Za-z0-9_]*$/ && envbad(substr(u, 1, b - 1)))
+    found("assigning " substr(u, 1, b - 1) " by an array subscript (" how "), a variable that makes git run a program or read another config file outside every guard (" ENVLIST "). What passes: GIT_PAGER and PAGER set to nothing or to cat, unset NAME, env -u NAME, and other variables; the operator sets these variables")
+  nm = substr(u, 1, e - 1)
+  pl = 0
+  if (substr(nm, length(nm)) == "+") { pl = 1; nm = substr(nm, 1, length(nm) - 1) }
+  if (!envbad(nm)) return
+  val = substr(u, e + 1)
+  if (!pl && (nm == "PAGER" || nm == "GIT_PAGER") && (val == "" || val == "cat")) return
+  found("assigning " nm " (" how "), a variable that makes git run a program or read another config file outside every guard (" ENVLIST "). What passes: GIT_PAGER and PAGER set to nothing or to cat, unset NAME, env -u NAME, and other variables; the operator sets these variables")
+}
+
+# envops(name, w, cc, nw): the operands of env, or of export, declare, typeset, readonly or local, are read for an
+# assignment (envassign). For env they stop at the first word that is not an option or an assignment (the command), and
+# the options that take the next word as their argument (-u NAME, -C DIR, -S STRING and the long forms) skip it, so env
+# -u EDITOR git log passes. For the other builtins every word that is not an option is an operand. A name built from an
+# expansion (export "$v=x") is not read; see the header.
+function envops(name, w, cc, nw,   k, u) {
+  for (k = cc + 1; k <= nw; k++) {
+    u = unq(w[k])
+    if (u ~ /^-/) {
+      if (name == "env" && (u ~ /^-[A-Za-z]*[uCS]$/ || u == "--unset" || u == "--chdir" || u == "--split-string")) k++
+      continue
+    }
+    if (name == "env" && index(u, "=") == 0) break
+    envassign(w[k], "an operand of " name)
+  }
+}
+
+# cfgread(w, c1, nw): the words after the config word w[c1], up to the last word w[nw], read as git config reads them.
+# True only when the command is a read or a removal, which sets nothing: an option --get, --get-all, --get-regexp,
+# --get-urlmatch, --get-color, --get-colorbool, --list, -l, --unset, --unset-all or --remove-section, or the subcommand get,
+# list, unset or remove-section as the first word after the scope flags. Legacy git config parses options only up to its
+# first operand (PARSE_OPT_STOP_AT_NON_OPTION), so a read flag after the key is a value or a value pattern and counts for
+# nothing (git config --global core.fsmonitor /tmp/x --get sets core.fsmonitor), and so does a flag after --. Before the
+# first operand only an allowlist of options is accepted: the read flags above in their full spelling, the scopes
+# (--global, --system, --local, --worktree), --fixed-value, --show-origin, --show-scope, --null, -z, --name-only,
+# --includes and the type shorthands (--bool, --int, --bool-or-int, --path, --expiry-date), and the options that take the
+# next word as their argument (-f F, --file F, --blob B, --type T, --default D, --comment C, --value V), which skip it so
+# F is not taken for the first operand. Any other option word before the first operand ends the read (the command is
+# read as a set): every --no-* (git before 2.46 declares its actions with OPT_BIT, so --get --no-get clears the action
+# again and git config --get --no-get core.fsmonitor /tmp/x sets the key), an abbreviation, a cluster (-lz), and an
+# unknown option (--file=F, --blob=B, --type=T, --default=D, --comment=C and --value=V in full spelling are on the list). Two different read flags before the first operand also end the read. An expansion or glob counts
+# as an operand. So the command is judged by its keys, as a set.
+function cfgread(w, c1, nw,   k, u, act) {
+  for (k = c1 + 1; k <= nw; k++) {
+    u = unq(w[k])
+    if (u ~ /^--(global|system|local|worktree)$/) continue
+    if (u == "get" || u == "list" || u == "unset" || u == "remove-section") return 1
+    break
+  }
+  act = ""
+  for (k = c1 + 1; k <= nw; k++) {
+    u = unq(w[k])
+    if (u == "--") return 0
+    if (dynword(w[k]) || globword(w[k])) return 0
+    if (u !~ /^-./) break
+    if (u ~ /^--(get|get-all|get-regexp|get-urlmatch|get-color|get-colorbool|list|unset|unset-all|remove-section)$/ || u == "-l") {
+      if (u == "-l") u = "--list"
+      if (act != "" && act != u) return 0
+      act = u
+      continue
+    }
+    if (u ~ /^--(global|system|local|worktree|fixed-value|show-origin|show-scope|null|name-only|includes|bool|int|bool-or-int|path|expiry-date)$/ || u == "-z") continue
+    if (u ~ /^--(file|blob|type|default|comment|value)=/) continue
+    if (u == "-f" || u == "--file" || u == "--blob" || u == "--type" || u == "--default" || u == "--comment" || u == "--value") { k++; continue }
+    # Any other option word could cancel the action or set the key.
+    return 0
+  }
+  return (act != "")
+}
+
+# gitprog(w, cc, nw, skipw): one git command, the command word at w[cc] and the last word at w[nw]. Refuses the routes
+# that make git run a program or read another config file (see the header, rule 4):
+#   - a config key named by git -c NAME=VALUE (also -cNAME=VALUE, in a cluster as -qc, and the word after), by
+#     --config-env=NAME=VAR, or by git clone --config NAME=VALUE, when cfgprog knows the key; every such word is read,
+#     wherever it stands among the words;
+#   - git config in any form that is not a read (--get, --get-all, --get-regexp, --list, -l, get, list, and the removals
+#     --unset, --unset-all, --remove-section, unset and remove-section pass) with a word that names such a key, in any
+#     scope and with --add, --replace-all, --file or set; git config --edit, -e and edit; git config --rename-section, which
+#     can turn a key that runs nothing into one that does;
+#   - git init and git clone with --template, or an abbreviation of it that git accepts (three characters or more).
+# skipw is the index of the word the hooksPath rule has already judged for an expansion in its key (0 for none).
+# Side effect: found() ends the scan on a refusal.
+function gitprog(w, cc, nw, skipw,   k, u, l, e, sc, scw, scdyn, c1, fnd, last) {
+  for (k = cc + 1; k <= nw; k++) {
+    u = unq(w[k])
+    if (u ~ /^--config-env=/) { cfgarg(substr(u, 14), "git --config-env", (k != skipw)); continue }
+    if (u == "--config-env") { if (k < nw) cfgarg(unq(w[k + 1]), "git --config-env", (k + 1 != skipw)); continue }
+    if (longopt(u, "config") && length(u) >= 3) {
+      e = index(u, "=")
+      if (e > 0) cfgarg(substr(u, e + 1), "git clone --config", 1)
+      else if (k < nw) cfgarg(unq(w[k + 1]), "git clone --config", 1)
+      continue
+    }
+    cluster(u, "c", "")
+    if (CA_FOUND) {
+      if (CA_NEXT) { if (k < nw) cfgarg(unq(w[k + 1]), "git -c", (k + 1 != skipw)) }
+      else cfgarg(CA_VAL, "git -c", (k != skipw))
+    }
+  }
+  # The subcommand is the first word that is not a global option or the argument of one.
+  sc = 0
+  for (k = cc + 1; k <= nw; k++) {
+    u = unq(w[k])
+    if (u == "") continue
+    if (u ~ /^-/) {
+      if (u == "-C" || u == "-c" || u == "--git-dir" || u == "--work-tree" || u == "--namespace" || u == "--super-prefix" || u == "--config-env" || u == "--attr-source") k++
+      continue
+    }
+    sc = k
+    break
+  }
+  if (sc == 0) return
+  scw = unq(w[sc])
+  scdyn = (dynword(w[sc]) || globword(w[sc]))
+  # git init and git clone copy hooks and config from a template directory into the new repository.
+  if (scw == "init" || scw == "clone" || scdyn) {
+    for (k = sc + 1; k <= nw; k++) {
+      u = unq(w[k])
+      if (u == "--") break
+      if (longopt(u, "template") && length(u) >= 3)
+        found("git " (scdyn ? "with a subcommand built from an expansion" : scw) " " u " copies hooks and config from a template directory into the new repository, and git then runs them. What passes: git init and git clone without --template; the operator sets a template directory")
+    }
+  }
+  # git config: the first word config (or the subcommand, when an expansion could be it) starts its arguments.
+  c1 = 0
+  for (k = cc + 1; k <= nw; k++) if (unq(w[k]) == "config") { c1 = k; break }
+  if (c1 == 0 && scdyn) c1 = sc
+  if (c1 == 0) return
+  if (cfgread(w, c1, nw)) return
+  # A key is the first operand and a value the second, so an expansion is read as a possible key unless it is the first
+  # operand (judged by the hooksPath rule in scan) or the last one.
+  fnd = 0; last = 0
+  for (k = c1 + 1; k <= nw; k++) {
+    if (unq(w[k]) !~ /^-/) { if (!fnd) fnd = k; last = k }
+  }
+  for (k = c1 + 1; k <= nw; k++) {
+    u = unq(w[k])
+    l = tolower(u)
+    cluster(u, "e", "f")
+    if (l == "edit" || CA_FOUND || (longopt(l, "edit") && length(l) >= 3))
+      found("git config --edit, -e and edit open an editor that can write any key, the program-running ones included. What passes: git config --get, --get-all, --get-regexp, --list, get and list, and git config with a key that runs no program; the operator edits git config")
+    if (l == "rename-section" || (longopt(l, "rename-section") && length(l) >= 4))
+      found("git config rename-section moves the keys of one section into another, so it can turn keys that run nothing into program-running ones (core.pager, filter.NAME.clean and the like). What passes: git config --get, --list, get and list, and git config with a key that runs no program; the operator renames sections")
+    if (u ~ /^-/) continue
+    sub(/^[ \t]+/, "", l)
+    sub(/[ \t]+$/, "", l)
+    if (cfgprog(l)) found("git config names " u " (a set form: any scope, --add, --replace-all, --file or set), " PROGWHY " " PROGPASS)
+    if (k != fnd && k < last && (dynword(w[k]) || globword(w[k])))
+      found("git config has an expansion or glob before its last operand (" u "), which could be a key or file that sets a program-running setting; write the key out. " PROGPASS)
+  }
+}
+
 # rawredirs(): a second pass for a command that holds syntax the scanner does not read, in a command that names no .git.
 # It ignores quoting altogether and records the word after every > as a write target, so a quote opened inside a
 # here-document cannot hide a redirect from the symlink check.
@@ -1445,7 +2278,7 @@ function rawredirs(   s, m) {
 
 # scan(c): reads the command text c: words, single and double quotes, and nothing else (see the header), then judges
 # every simple command. State is global: wrote, cdgit, runner_seen, dyn_cmd, the target and cd lists, unread.
-function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, nw, j, cc, cend, name, name0, kw, rd, sub_cfg, sub_c, gsub_w, e, last, lastraw, nn, v, i3, u2, dbl, aop, nsub, subparts, nop, oarg, dy, aarg, an) {
+function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, nw, j, cc, cend, name, name0, kw, rd, sub_cfg, sub_c, gsub_w, e, last, lastraw, nn, v, i3, u2, dbl, aop, nsub, subparts, nop, oarg, dy, aarg, an, c0, inarr) {
   gsub(/[\001-\006]/, "?", c)
   n = length(c)
   sk = ""; st = 0; qt = ""
@@ -1586,7 +2419,10 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
     while (j <= nw && w[j] == "") j++
     if (j > nw) continue
     while (j <= nw) {
-      if (w[j] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) { j++; continue }
+      # NAME[SUBSCRIPT]=value is judged for the variables of rule 4 (envassign), and then read as before: its [ makes it a glob
+      # command word, which the setter rule counts.
+      if (w[j] ~ /^[A-Za-z_][A-Za-z0-9_]*\[/) envassign(w[j], "a VAR[subscript]=value prefix or assignment")
+      if (w[j] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) { envassign(w[j], "a VAR=value prefix or assignment"); j++; continue }
       if (w[j] == "function") { j += 2; continue }
       if (w[j] in KEYW) { j++; continue }
       break
@@ -1680,7 +2516,7 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
       # anywhere after the leading - or + counts, fail closed (an o or A before it, which takes the rest of the word as a
       # name, is not read apart; set -ATx is refused too).
       if (name == "shopt" || name == "setopt" || name == "unsetopt" || name == "set") {
-        oarg = 0; aarg = ""
+        oarg = 0; aarg = ""; inarr = 0
         for (k = cc + 1; k <= nw; k++) {
           u = unq(w[k])
           dy = (dynword(w[k]) || globword(w[k]))
@@ -1695,20 +2531,29 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
           # zsh set -A NAME (or +A NAME) assigns the words after NAME to the array NAME. NAME is the rest of the cluster
           # after the A (set -Aoptions) or, when nothing follows the A, the next word (set -A options). With NAME options
           # the words turn options on by name (set -A options cdablevars on), so options or an expansion there counts,
-          # fail closed. The words after NAME are the values of the array, not options, and reading stops there.
+          # fail closed. Reading does not stop at NAME: under zsh KSH_ARRAYS, set -A NAME does not end option parsing, so
+          # set -A a -T turns cdablevars on, whether or not ksh_arrays is visible in the command (review 2.12; the operator
+          # decided to fail closed). inarr is 1 once NAME has been read: every later word that starts with - or + is read as
+          # an option cluster as before, and a plain word, -- or - among the values is skipped and the reading goes on. An
+          # expansion or a glob among the values (set -A a "$@", set -A a -T$x, set -A a +T*) may be -T under KSH_ARRAYS,
+          # so it counts, fail closed (review 4 C-2 and C-3, on the operator decision of 2026-12-17 13:43 UTC).
           if (aarg != "") {
+            if (u ~ /^[-+].*T/) cdvopt("set " aarg " " u)
             if (dy || u ~ /^options($|\[)/) cdvopt("an assignment to the zsh options array (set " aarg " " u ")")
-            break
+            aarg = ""; inarr = 1
+            continue
           }
+          if (inarr && dy) { cdvopt("set -A with an array value that is an expansion or a glob (" u ")"); continue }
           if (dy) { cdvopt("set " u); continue }
-          if (u == "--" || u == "-" || u !~ /^[-+]/) break
+          if (u == "--" || u == "-" || u !~ /^[-+]/) { if (inarr) continue; break }
           if (u ~ /^[-+].*T/) cdvopt("set " u)
           if (u ~ /^[-+][^Ao]*A/) {
             an = u
             sub(/^[-+][^Ao]*A/, "", an)
             if (an == "") { aarg = u; continue }
             if (an ~ /^options($|\[)/) cdvopt("an assignment to the zsh options array (set " u ")")
-            break
+            inarr = 1
+            continue
           }
           if (u ~ /^[-+].*o$/) oarg = 1
         }
@@ -1732,10 +2577,81 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
         }
       }
 
+      # Variables that make git run a program or read another config file, assigned as an operand of env, or of export,
+      # declare, typeset, readonly or local (a VAR=value prefix is read where the prefixes are skipped, above).
+      if (name == "env" || name == "export" || name == "declare" || name == "typeset" || name == "readonly" || name == "local") envops(name, w, cc, nw)
+
       if (name == "find") {
         for (k = cc + 1; k <= nw; k++)
           if (unq(w[k]) ~ /^-(exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)$/)
             found("find " unq(w[k]) " runs a program or writes or deletes files; find without -exec, -execdir, -ok, -okdir, -delete, -fprint, -fprint0, -fprintf and -fls is allowed")
+        # A word the guard cannot read may become an action (a=-delete; find . $a), and xargs adds words from stdin
+        # (echo -delete | xargs find /tmp). Both fail closed (step 4.1 of mission 2026-12-17-git-config-exec-routes-2).
+        for (k = j; k < cc; k++)
+          if (base(unq(w[k])) == "xargs")
+            found("find run through xargs takes more words from stdin, and one may be -exec, -delete or another find action; run find with its words written out, or pipe the names to a reader such as grep or wc")
+        for (k = cc + 1; k <= nw; k++)
+          if (dynword(w[k]) || globword(w[k]))
+            found("find with an expansion or a glob (" unq(w[k]) ") may expand to -exec, -delete or another find action, which the guard cannot read; write the path and the expression out in full, and quote a -name pattern so the shell does not expand it")
+      }
+      # parallel runs its words as a command and adds words from stdin, as xargs does, so find named in any word after
+      # it (find, /usr/bin/find, or find inside a quoted word) fails closed (review 4.4 W-4).
+      if (name == "parallel")
+        for (k = cc + 1; k <= nw; k++)
+          if (unq(w[k]) ~ /(^|[^A-Za-z0-9_.-])find($|[^A-Za-z0-9_.-])/)
+            found("find run through parallel takes more words from stdin, and one may be -exec, -delete or another find action; run find with its words written out, or pipe the names to a reader such as grep or wc")
+      # xargs and parallel run a command that takes more words from stdin. An expansion or a glob that may become that
+      # command (F=find; ls | xargs $F . with a file named -delete) is refused (step 4.9, review 4.8 W-3; step 4.11,
+      # review 4.10 W-1). The search for the command word ends only at a bare XSAFE name (no slash: commands that run
+      # nothing from their words, such as grep, cat, gzip, cp) standing where a command word must stand: the first
+      # literal word after xargs or parallel, or the first one after a bare WRAP name (env, nice, timeout and the rest),
+      # each after its options and their values. Any other literal word (an unlisted command, a wrapper the guard does
+      # not list, a path, or the operand of a wrapper, such as timeout 5 or flock FILE) clears xpos for good: what
+      # follows it may be its operands (flock /tmp/file CMD, chroot DIR CMD, setarch ARCH CMD), so no later word ends
+      # the search, whatever its name (step 4.13, review 4.12 W-A and S-E). An option word is read by xvalnext: a value
+      # written with it (-I@, -n1, -d,, --max-args=1) takes no next word, and an option the tables do not name takes
+      # the next word as its value; an option word is never read as a value. Within the search a word with $ or a
+      # backtick, quoted or not, is refused too (env -S with ${F} in it). After the command word, words are its
+      # arguments (ls | xargs grep "$pat" passes). rg and sort read options that run a program (--pre, --hostname-bin,
+      # --compress-program), and xargs and parallel add words from stdin, so rg or sort in the search is refused unless
+      # a -- follows it (before the first ::: for parallel; step 4.13, review 4.12 W-B).
+      # parallel runs its command line through a shell, so every word before the first ::: or :::: is read whole: an
+      # expansion, a glob, a quote, a backslash, a $, a backtick, a ~ or a brace group with a comma in it is refused
+      # (parallel -j 4 gzip "$f" included: the value of f is shell code to parallel). This narrows what reaches that
+      # shell; it does not read it (see Known limitations, Runner code given inline). parallel with no literal command
+      # word (cat cmds | parallel, parallel < cmds, parallel ::: a, parallel :::: f, parallel -a f) runs its input as
+      # commands and is refused.
+      if (name == "xargs" || name == "parallel") {
+        xopt = 0; xcur = name; xdone = 0; xcmd = 0; xpos = 1
+        for (k = cc + 1; k <= nw; k++) {
+          u = unq(w[k])
+          if (name == "parallel" && u ~ /^::::?\+?$/) break
+          if (name == "parallel" && (dynword(w[k]) || globword(w[k]) || u ~ /[$`\\"*?[~]/ || index(u, XSQ) > 0 || u ~ /[{][^}]*,/))
+            found("parallel runs its command line through a shell, so " unq(w[k]) " may become shell code or a command such as find; write the command out with no expansion, glob, quote or backslash, and give values after :::")
+          if (xdone) continue
+          if (dynword(w[k]) || globword(w[k]) || u ~ /[$`]/)
+            found("an expansion or a glob (" unq(w[k]) ") after " name " may become the command " name " runs, such as find, which takes more words from stdin; write the command word out in full")
+          if (u == "--") { xopt = 0; continue }
+          if (u ~ /^-/) { xopt = xvalnext(xcur, u); continue }
+          if (xopt) { xopt = 0; continue }
+          if (u in WRAP) { xcur = u; continue }
+          if (u ~ /=/) continue
+          xcmd = 1
+          if (base(u) == "rg" || base(u) == "sort") {
+            xdd = 0
+            for (xk = k + 1; xk <= nw; xk++) {
+              xv = unq(w[xk])
+              if (name == "parallel" && xv ~ /^::::?\+?$/) break
+              if (xv == "--") { xdd = 1; break }
+            }
+            if (!xdd)
+              found(u " run through " name " takes more words from stdin, and one may be an option that runs a program (rg --pre, --hostname-bin, sort --compress-program); put -- after the words you write (ls | xargs rg -n x --)")
+          }
+          if (xpos && (u in XSAFE)) { if (name == "xargs") break; xdone = 1; continue }
+          xpos = 0
+        }
+        if (name == "parallel" && !xcmd)
+          found("parallel with no command word runs its input lines (stdin, -a, ::: or :::: values) as shell commands, which the guard cannot read; write the command out, then give its values after :::")
       }
 
       # sort -o FILE, tree -o FILE: the output file is written. uniq IN OUT: the second file is written.
@@ -1781,6 +2697,25 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
             found("sort " u " runs a program; sort without --compress-program is allowed")
         }
       }
+      # rg and sort read their options anywhere among their words, up to --. An expansion there may hold one of those
+      # options (o=--pre=./x; rg "$o" pat), and a glob that starts with *, ? or [ may match a file named after one (a
+      # file named --pre=sh in the folder, then rg pat *, runs sh on every file). Both are refused before --, except as
+      # the value of an option that takes the next word whatever it holds: for rg -e, --regexp, -f, --file, -g and
+      # --glob; for sort -k, --key, -t, --field-separator, -o, --output, -S, --buffer-size, -T and
+      # --temporary-directory (step 4.13, review 4.12 W-B). rg -e "$pat" f, rg -- "$pat" f, rg x ./*.md and sort -- "$f"
+      # pass.
+      if (name == "rg" || name == "sort") {
+        xvn = 0
+        for (k = cc + 1; k <= nw; k++) {
+          u = unq(w[k])
+          if (xvn) { xvn = 0; continue }
+          if (u == "--") break
+          if (dynword(w[k]) || w[k] ~ /^[*?\[]/)
+            found(name " with an expansion or a glob (" u ") before -- may get an option that runs a program (rg --pre, --hostname-bin, sort --compress-program); give a pattern with -e, or put -- before the expanded words (rg -e \"$pat\" f, rg -- \"$pat\" f, sort -- \"$f\"), and start a glob with ./")
+          if (name == "rg") xvn = (u ~ /^(-e|--regexp|-f|--file|-g|--glob)$/)
+          else xvn = (u ~ /^(-k|--key|-t|--field-separator|-o|--output|-S|--buffer-size|-T|--temporary-directory)$/)
+        }
+      }
       if (name == "curl") {
         u = (cc + 1 <= nw) ? unq(w[cc + 1]) : ""
         if (u != "-q" && u != "--disable")
@@ -1794,19 +2729,52 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
       }
 
       if (name == "git") {
-        sub_cfg = 0; sub_c = 0; gsub_w = ""; rd = 0
+        sub_cfg = 0; sub_c = 0; gsub_w = ""; rd = 0; c0 = 0
+        # The subcommand decides how --receive-pack, --upload-pack and --exec are read (step 4.9, review 4.8 W-1, W-2).
+        gsn = gitsub(w, cc, nw)
+        # Short -u is --upload-pack on git clone (git 2.43; ls-remote is read the same way to fail closed), and may be on
+        # a subcommand the guard does not know (an alias). It is read in every short spelling: -u CODE, -uCODE, -qu CODE.
+        gsu = (gsn == "clone" || gsn == "ls-remote" || !((gsn in GITFULL) || (gsn in GITFLOOR)))
+        # On clone, -o, -b, -c and -j take a value, so a u after one of them in a cluster is that value, not -u.
+        gsoth = (gsn == "clone") ? "objc" : ""
+        # git grep -O[CMD] and --open-files-in-pager[=CMD] run CMD (or the pager) through a shell with the matching
+        # files as arguments. Read on grep and on any subcommand in neither list (an alias may be grep), in every
+        # spelling: -O, -OCMD, -nO in a bundle, and the long option down to --op (step 4.11, review 4.10 W-2). On grep,
+        # -e, -f, -A, -B, -C and -m take a value, so an O after one of them in a bundle is that value.
+        gso = (gsn == "grep" || !((gsn in GITFULL) || (gsn in GITFLOOR)))
+        gsooth = (gsn == "grep") ? "efABCm" : ""
         for (k = cc + 1; k <= nw; k++) {
           u = unq(w[k])
-          # git push, fetch and pull --receive-pack, --exec and --upload-pack name a program that git runs.
-          if ((longopt(u, "receive-pack") && length(u) >= 6) || (longopt(u, "upload-pack") && length(u) >= 6) || (longopt(u, "exec") && length(u) >= 5))
+          # --receive-pack, --exec and --upload-pack name a program that git runs (push, fetch, pull, clone, ls-remote,
+          # archive, send-pack, fetch-pack, and rebase --exec). The short git rebase -x is not read here (see Known
+          # limitations). gpoptw reads every abbreviation of three characters or more (--r, --rec, --u, --upl, --e,
+          # --ex, --exe) outside the GITFULL subcommands, which fails closed whatever git itself accepts, and only the
+          # full name in a GITFULL subcommand (git add --u, git commit --e pass).
+          if (gpoptw(u, gsn))
             found("git " u " names a program that git runs; git push, fetch and pull without --receive-pack, --exec and --upload-pack are allowed")
+          if (gsu && k > GSK) {
+            cluster(u, "u", gsoth)
+            if (CA_FOUND)
+              found("git " (gsn == "" ? "(a subcommand the guard cannot name)" : gsn) " " u " may name the upload-pack program that git runs (-u is --upload-pack on git clone); git clone without -u is allowed")
+          }
+          if (gso && k > GSK) {
+            cluster(u, "O", gsooth)
+            if (CA_FOUND || (longopt(u, "open-files-in-pager") && length(u) >= 4))
+              found("git " (gsn == "" ? "(a subcommand the guard cannot name)" : gsn) " " u " opens the matching files with a program that git runs through a shell (git grep -O, --open-files-in-pager); git grep without -O is allowed")
+          }
+          # git --exec-path=DIR puts DIR at the front of PATH for every program git starts, as GIT_EXEC_PATH does (rule 4).
+          # Bare --exec-path only prints the path and exits (step 4.11, review 4.10 W-3).
+          if (u ~ /^--exec-path=/)
+            found("git " u " makes git run its programs from that directory, as GIT_EXEC_PATH does; git without --exec-path=DIR is allowed")
           if (u == "--output" || u ~ /^--output=/ || (longopt(u, "output") && length(u) >= 5))
             found("git " u " writes its output to a file; git log, git diff and git show without --output are allowed")
-          if (u == "config") sub_cfg = k
+          if (u == "config") { sub_cfg = k; if (c0 == 0) c0 = k }
           if (u ~ /^-c/ && u !~ /^-C/ || u ~ /^--config-env/) sub_c = k
           if (gsub_w == "" && (u in GITW)) gsub_w = u
-          if (u ~ /^(--get|--list|-l$|--show-origin)/) rd = 1
         }
+        # rd: git config is a read or a removal (cfgread: a read flag counts only where git reads it as an option, so a
+        # flag after the key, as in git config alias.x VALUE --get, is a value and sets the key).
+        if (c0 > 0) rd = cfgread(w, c0, nw)
         # core.hooksPath. A git config, -c or --config-env that names hooksPath, in any letter case.
         if (hp && (sub_cfg || sub_c))
           found("git config, git -c or --config-env that names core.hooksPath would point git at a directory of hooks, which run on commit, checkout, merge and push")
@@ -1851,6 +2819,8 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
             else if (u !~ /^-/) addpath(u)
           }
         }
+        # Program-running config keys (git -c, --config-env, git config, git clone --config) and --template (rule 4).
+        gitprog(w, cc, nw, (sub_c ? kw : 0))
       }
 
       if (name in WRITE) {
@@ -1919,6 +2889,16 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
         }
       }
     }
+    # A find action word as an argument of a command word that is not find and not in FRSAFE (review 4 W-2). The guard
+    # cannot tell whether that command runs find with its words: fakeroot find . -delete, prlimit, setpriv, zsh repeat 1
+    # find and =find, gfind, git bisect run find, and any wrapper. find itself was judged above, so a find whose actions
+    # reach here has none. Fail closed: an allowlist, not a list of wrappers.
+    # The command word must be the bare name (./grep or /tmp/x/grep may be any program).
+    if (!(unq(w[j]) in FRSAFE) && name0 != "find") {
+      for (k = j + 1; k <= nw; k++)
+        if (unq(w[k]) ~ /^-(exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)$/)
+          found("a find action word (" unq(w[k]) ") is an argument of " name0 ", which may run find with it (a wrapper such as fakeroot, prlimit or zsh repeat, or a find under another name); the guard cannot tell. What passes: find without -exec, -execdir, -ok, -okdir, -delete, -fprint, -fprint0, -fprintf and -fls, and a find action word as an argument of grep, egrep, fgrep, rg, echo, cat, head, tail, wc or ls")
+    }
   }
 }
 
@@ -1931,10 +2911,7 @@ BEGIN {
   # itself bounded if it is run on its own.
   if (length(CMDTXT) > 32768) found("the command is over 32768 bytes, which is more than the guard will read; put the text in a file")
   nglob = 0; nsr = 0; wtot = 0
-  trig = find_trigger(CMDTXT)
   CWDGIT = (ENVIRON["CWDGIT"] == "1")
-  # A call made from inside a .git directory is read in full, as if it had named .git.
-  if (trig == "" && CWDGIT) trig = "its working directory is inside a .git directory"
   tl0 = lowq(CMDTXT)
   hp = (tl0 ~ /hookspath|core\.hooks/)
 
@@ -1953,9 +2930,40 @@ BEGIN {
   # WRAP: command words that run the next command word. Every later word in the segment is judged as a command word.
   split("env command xargs nohup nice time exec builtin setsid stdbuf ionice timeout sudo doas busybox", a, " ")
   for (k in a) WRAP[a[k]] = 1
+  # XSAFE: command words that run nothing from their words. After xargs or parallel, the search for the command word
+  # (see scan) ends at one of these, as a bare name where a command word must stand; any other literal word keeps it
+  # going (step 4.11, review 4.10 W-1; step 4.13, review 4.12 W-A). Their own writes are judged by their own rules (cp,
+  # mv, uniq and the rest). rg and sort are not on it: rg --pre and --hostname-bin, and sort --compress-program, run a
+  # program (step 4.13, review 4.12 W-B).
+  split("grep egrep fgrep echo cat head tail wc ls cp mv rm gzip gunzip bzip2 bunzip2 xz unxz zstd touch mkdir rmdir chmod chown stat file du basename dirname realpath readlink printf uniq cut tr diff cmp md5sum sha1sum sha256sum", a, " ")
+  for (k in a) XSAFE[a[k]] = 1
+  # XSQ: the single-quote character, built here so the program text holds none.
+  XSQ = sprintf("%c", 39)
   # GITW: git subcommands that write a path they are given.
   split("init clone checkout-index archive format-patch bundle worktree submodule apply am", a, " ")
   for (k in a) GITW[a[k]] = 1
+  # GITFULL: git subcommands that take none of --receive-pack, --upload-pack and --exec (by reading; each was not checked
+  # one by one against the git 2.43 source), and hold no nested git command in their words (so not rebase, bisect,
+  # submodule, difftool, mergetool or filter-branch), so only a word that names one of those options in full is refused
+  # there (step 4.9, review 4.8 W-1). Two of them do run a program, read by other rules or named: git grep -O and
+  # --open-files-in-pager run a command through a shell, and are refused by their own rule (step 4.11, review 4.10 W-2);
+  # git merge, cherry-pick and revert -s NAME run git-merge-NAME from the exec path or PATH, a program found on disk
+  # (Known limitations, A program planted on PATH). Every other subcommand, one the guard does not know, an alias, and a
+  # subcommand it cannot name keep the floor of three characters (--e, --ex, --r, --u, --upl).
+  split("add commit branch status checkout switch restore reset grep log diff show tag merge mv rm stash blame describe rev-parse ls-files cat-file shortlog reflog cherry-pick revert config init clean", a, " ")
+  for (k in a) GITFULL[a[k]] = 1
+  # GITFLOOR: the subcommands that take those options (push --receive-pack and --exec, send-pack the same, fetch-pack
+  # --upload-pack and --exec, fetch and pull --upload-pack, clone --upload-pack and -u, ls-remote --upload-pack and
+  # --exec, archive --exec, rebase --exec). Known, so a short -u there is not read as --upload-pack, except on clone and
+  # ls-remote.
+  split("push send-pack fetch-pack fetch pull clone ls-remote archive rebase", a, " ")
+  for (k in a) GITFLOOR[a[k]] = 1
+  # GITGARG: git global options that take the next word as their value. GITGOPT: git global options that take none.
+  # A global option in neither list means gitsub cannot name the subcommand.
+  split("-C -c --git-dir --work-tree --namespace --config-env --super-prefix", a, " ")
+  for (k in a) GITGARG[a[k]] = 1
+  split("-p --paginate -P --no-pager --bare --no-replace-objects --literal-pathspecs --glob-pathspecs --noglob-pathspecs --icase-pathspecs --no-optional-locks --exec-path --html-path --man-path --info-path", a, " ")
+  for (k in a) GITGOPT[a[k]] = 1
   # The setters of rule 2 (see the end of BEGIN), by kind. NSET: builtins that set a variable named by an operand or an
   # option argument (bash and zsh), unless litset finds every word plain. CSET: builtins that run code the guard does not
   # read, or load it (source, ., trap, enable -f, compgen -C and -F, zmodload; zmodload is read as a name setter too, see
@@ -1972,15 +2980,32 @@ BEGIN {
   LITOPT["read"] = "rse"; LITOPT["export"] = ""; LITOPT["unset"] = "fv"
   LITOPT["local"] = "aAgrx"; LITOPT["declare"] = "aAgrx"; LITOPT["typeset"] = "aAgrx"; LITOPT["readonly"] = "aAgrx"
   LITARG = "adinNptu"
+  # BADENV: the variables that make git run a program or read another config file (rule 4). GIT_CONFIG_KEY_n and
+  # GIT_CONFIG_VALUE_n are matched by prefix in envbad. ENVLIST is the same list, for the refusal text; PROGWHY and
+  # PROGPASS are the text of a refused config key.
+  split("GIT_EXTERNAL_DIFF GIT_SSH_COMMAND GIT_SSH GIT_PAGER PAGER GIT_EDITOR EDITOR VISUAL GIT_SEQUENCE_EDITOR GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_TEMPLATE_DIR GIT_ASKPASS SSH_ASKPASS GIT_PROXY_COMMAND GIT_EXEC_PATH GIT_ALLOW_PROTOCOL LESSOPEN LESSCLOSE", a, " ")
+  for (k in a) BADENV[a[k]] = 1
+  ENVLIST = "GIT_EXTERNAL_DIFF, GIT_SSH_COMMAND, GIT_SSH, GIT_PAGER, PAGER, GIT_EDITOR, EDITOR, VISUAL, GIT_SEQUENCE_EDITOR, GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM, GIT_CONFIG, GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT, GIT_CONFIG_KEY_n, GIT_CONFIG_VALUE_n, GIT_TEMPLATE_DIR, GIT_ASKPASS, SSH_ASKPASS, GIT_PROXY_COMMAND, GIT_EXEC_PATH, GIT_ALLOW_PROTOCOL, LESSOPEN, LESSCLOSE"
+  PROGWHY = "a git setting that makes git run a program, or read another config file, outside every guard, through a git command the permission rules allow (core.pager, pager.*, core.editor, sequence.editor, core.fsmonitor, core.sshCommand, core.askPass, core.gitProxy, diff.external, diff.*.textconv, diff.*.command, filter.*.clean, filter.*.smudge, filter.*.process, merge.*.driver, credential.helper, gpg.program, include.path, includeIf.*.path, init.templateDir, uploadpack.packObjectsHook, interactive.diffFilter, protocol.allow, protocol.NAME.allow, and the others named in the header)."
+  PROGPASS = "What passes: git config --get, --get-all, --get-regexp, --list, get and list, git with --no-pager, and every key that runs no program; the operator sets these keys"
   split("then do else if elif while until !", a, " ")
   for (k in a) KEYW[a[k]] = 1
   split("for select case done fi esac [ [[", a, " ")
   for (k in a) SKIPW[a[k]] = 1
+  # FRSAFE: command words that never run another program from their words, so a find action word among their arguments
+  # cannot reach find (findreach, and the find-action-word rule in scan). An allowlist: a name not here fails closed.
+  split("grep egrep fgrep rg echo cat head tail wc ls", a, " ")
+  for (k in a) FRSAFE[a[k]] = 1
 
   wrote = 0; nq = 0; np = 0; ns = 0; ncd = 0; nex = 0; nrt = 0
   unread = 0; runner_seen = 0; cdgit = 0; dyn_cmd = 0
   hnamed = 0; tseen = 0; cdseen = 0; nsetter = 0; nname = 0; tres = 0; cdenv = 0; cdrel = 0
   swhy = ""; nwhy = ""; rwhy = ""; cvwhy = ""; crwhy = ""; cdvwhy = ""
+
+  # The trigger is worked out here and not at the top of BEGIN: findreach reads the FRSAFE list set above.
+  trig = find_trigger(CMDTXT)
+  # A call made from inside a .git directory is read in full, as if it had named .git.
+  if (trig == "" && CWDGIT) trig = "its working directory is inside a .git directory"
 
   scan(CMDTXT)
   for (qi = 1; qi <= nex; qi++) scan(EXQ[qi])
@@ -2114,7 +3139,8 @@ CWDGIT=0
 in_git "$CWD" && CWDGIT=1
 # Work is bounded so that no command text can run the guard past its time limit (a call whose hook times out is not
 # stopped unless the entry says onFailure block). A command over 32768 bytes is not scanned; it takes the fail-closed
-# path, which refuses it when it could name .git, hooksPath or a protected target, and lets plain text through.
+# path, which refuses it when it could name .git, hooksPath or a protected target, or could carry a route of rule 4
+# (raw_gitprog), and lets plain text through.
 if [ "${#CMD}" -gt 32768 ]; then
   failsafe "the command is over 32768 bytes, which is more than the guard will read" "$CMD" dec
 fi

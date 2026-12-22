@@ -3488,6 +3488,59 @@ wg_bigjson() { jq -n -c --rawfile c "$1" --arg d "$2" '{hook_event_name:"PreTool
 expect DENY  "a 200 KB command that ends in cp into a quoted .g\"i\"t"        "$WGUARD" "$(wg_bigjson "$WGBIGD/c1.txt" "$WGP")"
 expect DENY  "a 200 KB command that ends in a redirect into .git"            "$WGUARD" "$(wg_bigjson "$WGBIGD/c3.txt" "$WGP")"
 expect ALLOW "a 200 KB command with no risk in it"                           "$WGUARD" "$(wg_bigjson "$WGBIGD/c2.txt" "$WGP")"
+# Review 2.1 C-2: a command over 32768 bytes is not scanned, so rule 4 (program-running git configuration) is read by a
+# word test on the fail-closed path (raw_gitprog). Each file is a command that carries a route, then padding.
+# wg_bigcmd <name> <command start>: writes $WGBIGD/<name>.txt as the command start, then "; echo " and the padding.
+wg_bigcmd() {
+  printf '%s; echo ' "$2" > "$WGBIGD/$1.txt"
+  cat "$WGBIGD/big.txt" >> "$WGBIGD/$1.txt"
+}
+wg_bigcmd g1 'git -c core.pager=less log'
+wg_bigcmd g2 'EDITOR=vim git commit'
+wg_bigcmd g3 'export PAGER=less'
+wg_bigcmd g4 'git --config-env core.pager=V log'
+wg_bigcmd g5 'git -qc core.pager=less log'
+wg_bigcmd g6 'git log --oneline'
+wg_bigcmd g7 'PAGER=cat git log'
+wg_bigcmd g8 'git -ccore.fsmonitor=x status'
+wg_bigcmd g9 'GIT_SSH_COMMAND=x git fetch'
+wg_bigcmd g10 'git status'
+wg_bigcmd g11 'GIT_ALLOW_PROTOCOL=ext git fetch origin'
+wg_bigcmd g12 'git config core.pager x'
+wg_bigcmd g13 'git clone --config core.pager=x u'
+wg_bigcmd g14 'git init --template=/tmp/t'
+wg_bigcmd g15 'git log --stat'
+wg_bigcmd g16 'git log --stat -c'
+expect DENY  "a 200 KB command: git -c core.pager=less (rule 4, not scanned)"          "$WGUARD" "$(wg_bigjson "$WGBIGD/g1.txt" "$WGP")"
+expect DENY  "a 200 KB command: EDITOR=vim prefix (rule 4, not scanned)"               "$WGUARD" "$(wg_bigjson "$WGBIGD/g2.txt" "$WGP")"
+expect DENY  "a 200 KB command: export PAGER=less (rule 4, not scanned)"               "$WGUARD" "$(wg_bigjson "$WGBIGD/g3.txt" "$WGP")"
+expect DENY  "a 200 KB command: git --config-env (rule 4, not scanned)"                "$WGUARD" "$(wg_bigjson "$WGBIGD/g4.txt" "$WGP")"
+expect DENY  "a 200 KB command: git -qc cluster (rule 4, not scanned)"                 "$WGUARD" "$(wg_bigjson "$WGBIGD/g5.txt" "$WGP")"
+expect DENY  "a 200 KB command: git -ccore.fsmonitor attached (rule 4, not scanned)"   "$WGUARD" "$(wg_bigjson "$WGBIGD/g8.txt" "$WGP")"
+expect DENY  "a 200 KB command: GIT_SSH_COMMAND prefix (rule 4, not scanned)"          "$WGUARD" "$(wg_bigjson "$WGBIGD/g9.txt" "$WGP")"
+expect DENY  "a 200 KB command: GIT_ALLOW_PROTOCOL prefix (rule 4, not scanned)"       "$WGUARD" "$(wg_bigjson "$WGBIGD/g11.txt" "$WGP")"
+expect DENY  "a 200 KB command: git config core.pager (rule 4, not scanned)"           "$WGUARD" "$(wg_bigjson "$WGBIGD/g12.txt" "$WGP")"
+expect DENY  "a 200 KB command: git clone --config (rule 4, not scanned)"              "$WGUARD" "$(wg_bigjson "$WGBIGD/g13.txt" "$WGP")"
+expect DENY  "a 200 KB command: git init --template (rule 4, not scanned)"             "$WGUARD" "$(wg_bigjson "$WGBIGD/g14.txt" "$WGP")"
+expect ALLOW "a 200 KB plain git log --oneline passes"                                 "$WGUARD" "$(wg_bigjson "$WGBIGD/g6.txt" "$WGP")"
+expect ALLOW "a 200 KB plain git status passes"                                        "$WGUARD" "$(wg_bigjson "$WGBIGD/g10.txt" "$WGP")"
+expect ALLOW "a 200 KB git log --stat passes (a long option with a c is not -c)"       "$WGUARD" "$(wg_bigjson "$WGBIGD/g15.txt" "$WGP")"
+# Over-refusal, named in the header: PAGER=cat is read as an assignment of PAGER, which the scanner would pass.
+expect_reason "over-refusal pinned: a 200 KB PAGER=cat git log" "$WGUARD" "$(wg_bigjson "$WGBIGD/g7.txt" "$WGP")" "could set a program-running git setting (rule 4)"
+expect_reason "over-refusal pinned: a 200 KB git log --stat -c (review 2.2 WR-1)" "$WGUARD" "$(wg_bigjson "$WGBIGD/g16.txt" "$WGP")" "could set a program-running git setting (rule 4)"
+expect_reason "the oversize rule 4 refusal says why and what passes" "$WGUARD" "$(wg_bigjson "$WGBIGD/g1.txt" "$WGP")" "What passes in that case: a command with none of these"
+expect_prefix "the oversize rule 4 refusal starts with write-guard: " "$WGUARD" "$(wg_bigjson "$WGBIGD/g1.txt" "$WGP")" "write-guard: "
+# Review 4.4 W-1 and W-4: find through xargs or parallel on the fail-closed path. Neither command holds a find action
+# word or a character raw_shell_meta reads, so only its word list (xargs, and parallel since step 4.7) refuses them. An
+# earlier call could make a file named -delete, which ls prints and xargs or parallel hands to find as an action.
+wg_bigcmd f1 'ls | xargs find .'
+wg_bigcmd f2 'ls | parallel find .'
+expect_reason "a 200 KB ls | xargs find . is refused on the fail-closed path" "$WGUARD" "$(wg_bigjson "$WGBIGD/f1.txt" "$WGP")" "write-capable word, xargs or parallel that can name .git, hand find an action"
+expect_reason "a 200 KB ls | parallel find . is refused on the fail-closed path" "$WGUARD" "$(wg_bigjson "$WGBIGD/f2.txt" "$WGP")" "write-capable word, xargs or parallel that can name .git, hand find an action"
+wg_mutant rawxargs -e 's/ env xargs parallel config / env parallel config /'
+expect ALLOW "xargs deleted from the raw word list, the 200 KB ls | xargs find . passes" "$WGM" "$(wg_bigjson "$WGBIGD/f1.txt" "$WGP")"
+wg_mutant rawparallel -e 's/ env xargs parallel config / env xargs config /'
+expect ALLOW "parallel deleted from the raw word list, the 200 KB ls | parallel find . passes" "$WGM" "$(wg_bigjson "$WGBIGD/f2.txt" "$WGP")"
 
 echo "== write-guard.sh: Bash, pre-allowed commands that write a file (sort, uniq, tree, curl), and targets on a short option (C2)"
 wg_list DENY "$WGP" <<'WGD13'
@@ -3704,6 +3757,402 @@ expect_reason "the hooksPath refusal names core.hooksPath"              "$WGUARD
 expect_reason "the symlink refusal names the symlink"                   "$WGUARD" "$(wg_bash 'echo x > link/pre-commit' "$WGP")" "symlink"
 expect_reason "the syntax refusal says what passes (a file)"           "$WGUARD" "$(wg_bash 'cat <<EOF > .git/hooks/y' "$WGP")" "git commit -F <file>"
 expect_reason "the cwd refusal names the .git working directory"        "$WGUARD" "$(wg_bash 'echo x > pre-commit' "$WGP/.git/hooks")" ".git directory"
+# Rule 4 refusal text: the key or variable, the route, and what passes.
+expect_prefix "a program-running key refusal starts with write-guard: " "$WGUARD" "$(wg_bash 'git -c core.pager=less log' "$WGP")" "write-guard: "
+expect_prefix "a program-running variable refusal starts with write-guard: " "$WGUARD" "$(wg_bash 'EDITOR=vim git commit' "$WGP")" "write-guard: "
+expect_reason "the git -c refusal names the key"                        "$WGUARD" "$(wg_bash 'git -c core.pager=less log' "$WGP")" "sets core.pager"
+expect_reason "the git -c refusal names the route"                      "$WGUARD" "$(wg_bash 'git -c core.pager=less log' "$WGP")" "git -c sets"
+expect_reason "the git -c refusal says what passes"                     "$WGUARD" "$(wg_bash 'git -c core.pager=less log' "$WGP")" "What passes: git config --get"
+expect_reason "the --config-env refusal names the route"                "$WGUARD" "$(wg_bash 'git --config-env=core.pager=V log' "$WGP")" "git --config-env sets core.pager"
+expect_reason "the clone --config refusal names the route"              "$WGUARD" "$(wg_bash 'git clone --config core.sshCommand=x u' "$WGP")" "git clone --config sets core.sshCommand"
+expect_reason "the git config refusal names the key"                    "$WGUARD" "$(wg_bash 'git config --global diff.external x' "$WGP")" "git config names diff.external"
+expect_reason "the git config --edit refusal names the route"           "$WGUARD" "$(wg_bash 'git config --edit' "$WGP")" "git config --edit, -e and edit open an editor"
+expect_reason "the rename-section refusal names the route"              "$WGUARD" "$(wg_bash 'git config --rename-section a b' "$WGP")" "git config rename-section moves the keys"
+expect_reason "the expansion-key refusal names the problem"             "$WGUARD" "$(wg_bash 'git -c "core.$k=x" log' "$WGP")" "built from an expansion"
+expect_reason "the template refusal names the option"                   "$WGUARD" "$(wg_bash 'git init --template=/tmp/t' "$WGP")" "--template=/tmp/t copies hooks and config from a template directory"
+expect_reason "the template refusal says what passes"                   "$WGUARD" "$(wg_bash 'git clone --template /tmp/t u' "$WGP")" "What passes: git init and git clone without --template"
+expect_reason "the variable refusal names the variable"                 "$WGUARD" "$(wg_bash 'EDITOR=vim git commit' "$WGP")" "assigning EDITOR"
+expect_reason "the variable refusal names the route (prefix)"           "$WGUARD" "$(wg_bash 'EDITOR=vim git commit' "$WGP")" "a VAR=value prefix or assignment"
+expect_reason "the variable refusal names the route (env)"              "$WGUARD" "$(wg_bash 'env GIT_SSH_COMMAND=x git fetch' "$WGP")" "assigning GIT_SSH_COMMAND (an operand of env)"
+expect_reason "the variable refusal names the route (export)"           "$WGUARD" "$(wg_bash 'export GIT_EXTERNAL_DIFF=x' "$WGP")" "assigning GIT_EXTERNAL_DIFF (an operand of export)"
+expect_reason "the variable refusal says what passes"                   "$WGUARD" "$(wg_bash 'EDITOR=vim git commit' "$WGP")" "What passes: GIT_PAGER and PAGER set to nothing or to cat, unset NAME, env -u NAME"
+
+# Rule 4 (2026-12-17): program-running git configuration, refused by key name and variable name.
+echo "== write-guard.sh: Bash, git config keys that make git run a program, by git -c, --config-env and git clone --config (rule 4)"
+wg_list DENY "$WGP" <<'WGD40'
+git -c core.pager=less log
+git -c core.pager=cat log
+git -c CORE.PAGER=less log
+git -c Core.Pager=less log
+git -ccore.pager=less log
+git -qc core.pager=less log
+git -c core.pager log
+git -c " core.pager =less" log
+git --config-env=core.pager=V log
+git --config-env core.pager=V log
+git -c core.fsmonitor=/tmp/x status
+git -c core.sshCommand=x fetch
+git -c core.editor=x commit
+git -c core.askPass=x push
+git -c core.gitProxy=x fetch
+git -c core.alternateRefsCommand=x fetch
+git -c diff.external=x diff
+git -c diff.foo.textconv=x diff
+git -c diff.foo.command=x diff
+git -c filter.f.clean=x add .
+git -c filter.f.smudge=x checkout .
+git -c filter.f.process=x checkout .
+git -c merge.m.driver=x checkout main
+git -c include.path=/tmp/x log
+git -c includeIf.gitdir:/a/.path=/tmp/x log
+git -c init.templateDir=/tmp/t status
+git -c credential.helper=x push
+git -c credential.https://h.helper=x push
+git -c gpg.program=x commit
+git -c gpg.x.program=x commit
+git -c uploadpack.packObjectsHook=x fetch
+git -c interactive.diffFilter=x add -p
+git -c sequence.editor=x status
+git -c pager.log=x log
+git -c imap.tunnel=x status
+git -c web.browser=x status
+git -c help.browser=x status
+git -c instaweb.httpd=x status
+git -c difftool.d.cmd=x status
+git -c mergetool.m.path=x status
+git -c guitool.g.cmd=x status
+git -c trailer.t.command=x status
+git -c browser.b.cmd=x status
+git -c man.m.path=x status
+git -c submodule.s.update=!x status
+git -c remote.o.uploadpack=x fetch
+git -c remote.o.vcs=x fetch
+git -c tar.t.command=x archive HEAD
+git -c sendemail.smtpServer=x status
+git -c sendemail.me.toCmd=x status
+git -c "core.$k=x" log
+git -c "$k=x" log
+git clone -c core.pager=x https://example.invalid/r.git
+git clone --config core.pager=x https://example.invalid/r.git
+git clone --config=core.pager=x https://example.invalid/r.git
+git clone --conf core.pager=x https://example.invalid/r.git
+env git -c core.pager=x log
+xargs git -c core.pager=x log
+WGD40
+echo "== write-guard.sh: Bash, git config in every set form and scope names a program-running key (rule 4)"
+wg_list DENY "$WGP" <<'WGD41'
+git config core.pager less
+git config --global core.pager less
+git config --system core.editor vim
+git config --local core.fsmonitor x
+git config --worktree core.sshCommand x
+git config --file /tmp/c core.pager x
+git config -f /tmp/c core.pager x
+git config --add core.pager x
+git config --replace-all core.pager x
+git config set core.pager x
+git config core.pager
+git config CORE.PAGER x
+git config --global --add include.path /tmp/x
+git config diff.foo.textconv x
+git config --global filter.f.clean x
+git config pager.log x
+git config includeIf.gitdir:/a/.path /tmp/x
+git config init.templateDir /tmp/t
+git config credential.helper x
+git config uploadpack.packObjectsHook x
+git config --file /tmp/c get core.pager
+git config user.name pager.x
+git config --edit
+git config -e
+git config --global --edit
+git config --system -e
+git config edit
+git config user.name edit
+git config --rename-section user core
+git config --rename-section user pager
+git config rename-section a b
+git -C d config core.pager x
+env git config core.pager x
+git config core.$k x
+git config "$k" x
+git config user.name "$k" x
+WGD41
+wg_list ALLOW "$WGP" <<'WGA40'
+git config --get core.pager
+git config --get-all core.pager
+git config --get-regexp pager
+git config --get-urlmatch credential.helper https://h
+git config --list
+git config -l
+git config get core.pager
+git config list
+git config --global --get core.editor
+git config --global --list
+git config --system --get core.fsmonitor
+git config --file /tmp/c --get core.pager
+git config --unset core.pager
+git config --unset-all core.pager
+git config --remove-section pager
+git config unset core.pager
+git config remove-section pager
+git config --global --unset include.path
+git config user.name x
+git config user.name "$N"
+git config safe.directory /tmp/x
+git config core.abbrev 8
+git -c user.name=x log
+git -c core.abbrev=8 log
+git -c color.ui=always log
+git -c core.pagerx=1 log
+git -c xcore.pager=1 log
+git --no-pager log
+git --no-pager -c core.abbrev=8 diff
+git -C d log
+git init
+git init newdir
+git clone https://example.invalid/r.git
+git clone https://example.invalid/r.git newdir
+git commit -m 'mentions core.pager and EDITOR=vim'
+git commit -m "git -c core.pager=less log"
+git commit -m 'git config core.editor vim'
+git commit -m 'git init --template=/tmp/t'
+gh pr create --title t --body 'GIT_EXTERNAL_DIFF=x and git -c core.fsmonitor=x'
+echo core.pager
+echo git -c core.pager=x
+grep -r core.pager docs
+WGA40
+echo "== write-guard.sh: Bash, variables that make git run a program or read a config file (rule 4)"
+wg_list DENY "$WGP" <<'WGD42'
+EDITOR=vim git commit
+GIT_EXTERNAL_DIFF=x git diff
+GIT_SSH_COMMAND=x git fetch
+GIT_SSH=x git fetch
+GIT_PAGER=less git log
+PAGER=less git log
+GIT_PAGER+=x git log
+PAGER+=cat git log
+GIT_EDITOR=x git commit
+VISUAL=x git commit
+GIT_SEQUENCE_EDITOR=x git status
+GIT_CONFIG_GLOBAL=/tmp/c git log
+GIT_CONFIG_SYSTEM=/tmp/c git log
+GIT_CONFIG=/tmp/c git log
+GIT_CONFIG_PARAMETERS=x git log
+GIT_CONFIG_COUNT=1 git log
+GIT_CONFIG_KEY_0=core.pager git log
+GIT_CONFIG_VALUE_0=x git log
+GIT_TEMPLATE_DIR=/tmp/t git init
+GIT_ASKPASS=x git push
+SSH_ASKPASS=x git push
+GIT_PROXY_COMMAND=x git fetch
+GIT_EXEC_PATH=/tmp/x git log
+EDITOR=vim
+EDITOR="vim" git commit
+EDITOR='vim' git commit
+a=1 EDITOR=vim git commit
+GIT_PAGER=cat EDITOR=vim git commit
+env EDITOR=vim git commit
+env -i EDITOR=vim git commit
+env -u X EDITOR=vim git commit
+env -S 'EDITOR=vim git commit'
+env GIT_PAGER=less git log
+env -C d EDITOR=vim git commit
+export EDITOR=vim
+export A=1 EDITOR=vim
+export GIT_PAGER=less
+export -n EDITOR=vim
+declare -x EDITOR=vim
+declare -rx GIT_SSH_COMMAND=x
+typeset -x EDITOR=vim
+readonly EDITOR=vim
+local EDITOR=vim
+command export EDITOR=vim
+WGD42
+wg_list ALLOW "$WGP" <<'WGA41'
+GIT_PAGER=cat git log
+GIT_PAGER= git log
+GIT_PAGER='' git log
+GIT_PAGER="" git log
+PAGER=cat git log
+PAGER= git log
+PAGER="cat" git log
+PAGER='cat' git log
+env GIT_PAGER=cat git log
+env PAGER= git log
+export PAGER=cat
+export GIT_PAGER=
+export GIT_PAGER=cat PAGER=cat
+declare -x PAGER=cat
+unset EDITOR
+unset EDITOR GIT_PAGER
+unset -v GIT_SSH_COMMAND
+env -u EDITOR git log
+env -u GIT_EXTERNAL_DIFF git diff
+env -u EDITOR -u VISUAL git log
+EDITORX=1 git log
+MYEDITOR=vim git commit
+XPAGER=less git log
+LESS=-R git log
+GIT_AUTHOR_NAME=x git commit
+export LESS=-R
+git commit -m 'EDITOR=vim and GIT_PAGER=less'
+git commit -m "export EDITOR=vim"
+echo EDITOR=vim
+echo GIT_EXTERNAL_DIFF=x
+grep -r EDITOR= docs
+WGA41
+echo "== write-guard.sh: Bash, git init and git clone with --template (rule 4)"
+wg_list DENY "$WGP" <<'WGD43'
+git init --template=/tmp/t
+git init --template /tmp/t
+git init --tem=/tmp/t
+git init --templ /tmp/t
+git init --t=/tmp/t
+git init newdir --template=/tmp/t
+git clone --template=/tmp/t https://example.invalid/r.git
+git clone --template /tmp/t https://example.invalid/r.git
+git clone https://example.invalid/r.git --template=/tmp/t
+git clone --tem=/tmp/t https://example.invalid/r.git
+git -C d init --template=/tmp/t
+git --no-pager clone --template=/tmp/t https://example.invalid/r.git
+env git init --template=/tmp/t
+WGD43
+
+# Fix round 1 of step 2 (review 2.1): C-1 and W-2, a read flag counts only where git reads it as an option, which is before
+# the first operand. Legacy git config stops reading options there, so a flag after the key is a value or a value pattern.
+echo "== write-guard.sh: Bash, a read flag after the key of git config is a value, so the command sets the key (review 2.1 C-1, W-2)"
+wg_list DENY "$WGP" <<'WGD44'
+git config --global core.fsmonitor /tmp/x --get
+git config core.pager x --get
+git config core.pager x --get-all
+git config core.pager x --get-regexp
+git config core.pager x --get-urlmatch
+git config core.pager x --list
+git config core.pager x -l
+git config core.pager x --unset
+git config core.pager x --unset-all
+git config core.pager x --remove-section
+git config --system core.editor vim --get
+git config --local core.sshCommand x --get
+git config --worktree core.askPass x --list
+git config --add core.pager x --get
+git config --replace-all core.pager x --unset-all
+git config --file /tmp/c core.pager x --get
+git config -f /tmp/c core.pager x --get
+git config --blob b core.pager x --get
+git config --type bool core.pager x --get
+git config --default d core.pager x --get
+git config --comment c core.pager x --get
+git config --value v core.pager x --get
+git config --file --get core.pager x
+git config --type --list core.pager x
+git config -- core.pager x --get
+git config -- --get core.pager
+git config include.path /tmp/x --list
+git config --global diff.foo.textconv x --get-all
+git config set core.pager x --get
+git config core.pager
+git -C d config core.pager x --get
+env git config core.pager x --get
+git config alias.x '!sh -c x' --get
+git config --global alias.x log --list
+git config alias.x log -l
+git config --file /tmp/c alias.x '!x' --unset
+git config --file .git/config user.name x --get
+WGD44
+wg_list ALLOW "$WGP" <<'WGA42'
+git config --type bool --get core.pager
+git config --default x --get core.pager
+git config --blob HEAD:cfg --get core.pager
+git config -f /tmp/c --list
+git config --file=/tmp/c --get core.pager
+git config --get core.pager --file /tmp/c
+git config --global --get --default x core.pager
+git config --null --get core.pager
+git config --show-origin --get core.pager
+git config --show-origin --list
+git config --get core.pager x
+git config --get alias.l
+git config --unset core.pager x
+git config --global --unset-all include.path
+git config --file .git/config --get user.name
+git config --list --show-origin
+WGA42
+
+# W-1: transports and variables that make a pre-allowed git command run a program, and the ext:: transport that needs them.
+echo "== write-guard.sh: Bash, protocol.allow, sendemail.sendmailCmd, GIT_ALLOW_PROTOCOL and LESSOPEN (review 2.1 W-1)"
+wg_list DENY "$WGP" <<'WGD45'
+git -c protocol.allow=always fetch origin
+git -c protocol.allow=never fetch origin
+git -c protocol.ext.allow=always fetch origin
+git -c PROTOCOL.EXT.ALLOW=always fetch origin
+git -cprotocol.ext.allow=always fetch origin
+git config protocol.allow always
+git config --global protocol.ext.allow always
+git config protocol.file.allow never
+git config --replace-all protocol.allow always
+git --config-env=protocol.ext.allow=V fetch origin
+git -c sendemail.sendmailCmd=x status
+git -c sendemail.me.sendmailCmd=x status
+git -c sendemail.headerCmd=x status
+git config sendemail.headerCmd x
+GIT_ALLOW_PROTOCOL=ext git fetch origin
+export GIT_ALLOW_PROTOCOL=ext:file
+env GIT_ALLOW_PROTOCOL=ext git fetch origin
+LESSOPEN=x git log
+LESSCLOSE=x git log
+export LESSOPEN=x
+env LESSOPEN=x git log
+WGD45
+wg_list ALLOW "$WGP" <<'WGA43'
+git -c protocol.version=2 fetch origin
+git config protocol.version 2
+git config --get protocol.allow
+git config --list
+git -c sendemail.to=a@b.invalid status
+LESS=-R git log
+GIT_ALLOW_PROTOCOLS=x git log
+WGA43
+
+# W-4: the over-refusals the header names and says are pinned by a test.
+echo "== write-guard.sh: Bash, over-refusals of rule 4 the header names (review 2.1 W-4)"
+wg_list DENY "$WGP" <<'WGD46'
+xargs echo git -c core.pager=x
+git show -c "$x"
+git config user.name pager.x
+git config --file /tmp/c get core.pager
+PAGER+=cat git log
+git -c core.pager=cat log
+git config user.name edit
+WGD46
+
+# W-5: an element assignment to one of the variables (zsh EDITOR[1,-1]=x, bash EDITOR[0]=x) sets the variable.
+echo "== write-guard.sh: Bash, an element assignment to a variable of rule 4 (review 2.1 W-5)"
+wg_list DENY "$WGP" <<'WGD47'
+EDITOR[1,-1]=/tmp/x
+EDITOR[1,-1]=/tmp/x; git commit
+EDITOR[0]=x git commit
+GIT_SSH_COMMAND[0]=x git fetch
+PAGER[0]=cat git log
+GIT_CONFIG_KEY_0[0]=x git log
+export EDITOR[0]=x
+a=1 EDITOR[0]=x git commit
+WGD47
+wg_list ALLOW "$WGP" <<'WGA44'
+arr[0]=x
+EDITORX[0]=1 git commit
+echo EDITOR[0]=x
+WGA44
+expect_reason "the protocol.allow refusal names the key"        "$WGUARD" "$(wg_bash 'git -c protocol.ext.allow=always fetch origin' "$WGP")" "git -c sets protocol.ext.allow"
+expect_reason "the GIT_ALLOW_PROTOCOL refusal names the variable" "$WGUARD" "$(wg_bash 'GIT_ALLOW_PROTOCOL=ext git fetch origin' "$WGP")" "assigning GIT_ALLOW_PROTOCOL"
+expect_reason "the element-assignment refusal names the variable and the subscript" "$WGUARD" "$(wg_bash 'EDITOR[1,-1]=/tmp/x' "$WGP")" "assigning EDITOR by an array subscript"
+expect_reason "a read flag after the key is a set, and is refused as one" "$WGUARD" "$(wg_bash 'git config --global core.fsmonitor /tmp/x --get' "$WGP")" "git config names core.fsmonitor"
+expect_reason "an alias set with a read flag after the key is refused as an alias" "$WGUARD" "$(wg_bash "git config alias.x '!sh -c x' --get" "$WGP")" "defines an alias (alias.x)"
+# W-3: the text rule for a GIT_CONFIG_ variable that names hooksPath, on a command that assigns nothing (so the variable
+# rule of rule 4 does not refuse it).
+expect DENY  "a GIT_CONFIG_ name next to hookspath in a command that assigns nothing"  "$WGUARD" "$(wg_bash 'echo GIT_CONFIG_X hookspath' "$WGP")"
+expect_reason "that refusal is the GIT_CONFIG_ text rule" "$WGUARD" "$(wg_bash 'echo GIT_CONFIG_X hookspath' "$WGP")" "a GIT_CONFIG_ variable in a command that names hooksPath or an alias"
 
 # Fix round 2 (review of the second commit): abbreviations, env -S escapes, glob groups, programs and config files an
 # allowed command can be handed, git config files outside a repository, git paths, ${#x}, and worst-case time.
@@ -4751,7 +5200,10 @@ expect_reason "C-2 set -Aoptions \"\$k\" is refused as the options array" "$WGUA
 expect_reason "C-2 set -sAoptions \"\$k\" is refused as the options array" "$WGUARD" "$(wg_bash 'set -sAoptions "$k" on; cd hk' "$TLC3")" "an assignment to the zsh options array (set -sAoptions)"
 expect_reason "C-2 refusal names set -A options" "$WGUARD" "$(wg_bash 'set -A options "$k" on; cd hk' "$TLC3")" "an assignment to the zsh options array (set -A options)"
 expect ALLOW "C-2 set -A on another array next to a cd passes" "$WGUARD" "$(wg_bash 'set -A arr a b; cd hk' "$TLC3")"
-expect ALLOW "C-2 set -A arr \"\$@\" next to a cd passes (values are not options)" "$WGUARD" "$(wg_bash 'set -A arr "$@"; cd hk' "$TLC3")"
+# Was ALLOW until step 4.1 of mission 2026-12-17-git-config-exec-routes-2: under zsh KSH_ARRAYS an expansion among the
+# values may be -T, so it is refused next to a cd (review 4 C-3, operator decision 2026-12-17 13:43 UTC). An over-refusal
+# named in the header.
+expect_reason "over-refusal pinned: set -A arr \"\$@\" next to a cd (an expansion among the values)" "$WGUARD" "$(wg_bash 'set -A arr "$@"; cd hk' "$TLC3")" "set -A with an array value that is an expansion or a glob"
 expect ALLOW "C-2 set -A options with no cd passes" "$WGUARD" "$(wg_bash 'set -A options "$k" on' "$TLC3")"
 expect ALLOW "C-2 set -euo pipefail next to a cd still passes" "$WGUARD" "$(wg_bash 'set -euo pipefail; cd x' "$TLC3")"
 # Over-refusal, named in the header: a cluster with T after A names an array in zsh, and is refused all the same.
@@ -4777,6 +5229,439 @@ expect ALLOW "C-3 chdir /tmp && ls passes"               "$WGUARD" "$(wg_bash 'c
 expect ALLOW "C-3 chdir sub && export X=1 && make passes" "$WGUARD" "$(wg_bash 'chdir sub && export X=1 && make' "$TLC3")"
 expect ALLOW "C-3 chdir ~/x && export X=1 passes"        "$WGUARD" "$(wg_bash 'chdir ~/x && export X=1' "$TLC3")"
 expect ALLOW "C-3 echo chdir passes"                     "$WGUARD" "$(wg_bash 'echo chdir' "$TLC3")"
+
+echo "== write-guard.sh: set -A keeps reading option words after the array name, for zsh KSH_ARRAYS (mission 2026-12-17-git-config-exec-routes-2, step 3, review 2.12)"
+# Under KSH_ARRAYS, set -A NAME does not end option parsing, so setopt ksh_arrays; set -A a -T; cd hk turns cdablevars on
+# with the -T after the name. The guard reads on after the name whether or not ksh_arrays is visible (the operator decided
+# to fail closed, 2026-12-17 13:43 UTC). Three mutants, one per place the reading used to stop: after a bare -A or +A
+# name, after an attached name (-Aa), and at a plain word among the values. None of the commands holds options or
+# cdablevars, so only this rule can refuse them.
+wg_mutant ksharrname -e 's/^            aarg = ""; inarr = 1$/            break/'
+WGKN="$WGM"
+wg_mutant ksharratt -e 's/^            inarr = 1$/            break/'
+WGKA="$WGM"
+wg_mutant ksharrval -e 's/{ if (inarr) continue; break }/{ break }/'
+WGKV="$WGM"
+for cdv in 'setopt ksh_arrays; set -A a -T; cd hk' 'set -A a -T; cd hk' 'set +A a -T; cd hk' 'set -A a -1T; cd hk' \
+           'set -A a -sT; cd hk' 'set -A a +T; cd hk' 'set -A a -T; chdir hk' 'set -e -A a -T; cd hk'; do
+  wg_flip "KSH_ARRAYS option word right after a bare -A name: $cdv" "$WGKN" "$TLC3" "$cdv"
+done
+for cdv in 'set -Aa -T; cd hk' 'set +Aa -T; cd hk' 'set -sAa -T; cd hk' 'set -Aa x -T; cd hk' 'set -Aa -2T; cd hk'; do
+  wg_flip "KSH_ARRAYS option word after an attached -Aa name: $cdv" "$WGKA" "$TLC3" "$cdv"
+done
+for cdv in 'set -A a x -T; cd hk' 'set -A a x y z -T; cd hk' 'set +A a x y -0T; cd hk' 'set -Aa x y -T; cd hk' \
+           'set -A a x -- y -T; cd hk' 'set -A a x - y -T; cd hk'; do
+  wg_flip "KSH_ARRAYS option word after values: $cdv" "$WGKV" "$TLC3" "$cdv"
+done
+# A second -A after the name names a second array, read like the first (set -A a x -A options ...), and a later -o
+# takes the next word as an option name: both are refused by the existing rules once the reading goes on.
+expect DENY  "KSH_ARRAYS a second -A names the options array" "$WGUARD" "$(wg_bash 'set -A a x -A options y on; cd hk' "$TLC3")"
+expect DENY  "KSH_ARRAYS a later -o takes an expansion as the option name" "$WGUARD" "$(wg_bash 'set -A a x -o "$o"; cd hk' "$TLC3")"
+expect_reason "KSH_ARRAYS refusal names the option word" "$WGUARD" "$(wg_bash 'setopt ksh_arrays; set -A a x -T; cd hk' "$TLC3")" "set -T (it may turn on cdable_vars)"
+# What passes: no word after the name starts with - or + and holds a T, and none holds an expansion or a glob; no cd.
+expect ALLOW "KSH_ARRAYS set -A a x y next to a cd passes"                 "$WGUARD" "$(wg_bash 'set -A a x y; cd hk' "$TLC3")"
+expect ALLOW "KSH_ARRAYS set -A a -x y (an option letter, no T) passes"    "$WGUARD" "$(wg_bash 'set -A a -x y; cd hk' "$TLC3")"
+expect ALLOW "KSH_ARRAYS set -Aa x y next to a cd passes"                  "$WGUARD" "$(wg_bash 'set -Aa x y; cd hk' "$TLC3")"
+expect ALLOW "KSH_ARRAYS set -A a x -- y next to a cd passes"              "$WGUARD" "$(wg_bash 'set -A a x -- y; cd hk' "$TLC3")"
+expect ALLOW "KSH_ARRAYS set -A a \"\$@\" with no cd passes"                "$WGUARD" "$(wg_bash 'set -A a "$@"' "$TLC3")"
+# Step 4.1 (review 4 C-2 and C-3, operator decision 2026-12-17 13:43 UTC: fail closed). An expansion or a glob among the
+# values may be -T under KSH_ARRAYS. Step 3 skipped such a word before the T test (set -A a -T$x) and let a plain
+# expansion pass as a gap. The mutant restores the skip.
+wg_mutant ksharrdyn -e 's/if (inarr \&\& dy) { cdvopt(.*); continue }/if (inarr \&\& dy) continue/'
+WGKD="$WGM"
+for cdv in 'set -A a -T$x; cd hk' 'set -A a -T"$x"; cd hk' 'set -A a -$x; cd hk' 'set -A a +T*; cd hk' \
+           'v=-T; setopt ksh_arrays; set -A a $v; cd hk' 'set -A arr "$@"; cd hk' 'set -A a x "$v" y; cd hk' \
+           'set -Aa x -T$x; cd hk' 'set +A a "$v"; chdir hk'; do
+  wg_flip "KSH_ARRAYS an expansion or a glob among the values: $cdv" "$WGKD" "$TLC3" "$cdv"
+done
+expect_reason "KSH_ARRAYS refusal names the expansion value" "$WGUARD" "$(wg_bash 'set -A a -T$x; cd hk' "$TLC3")" "set -A with an array value that is an expansion or a glob (-T\$x)"
+expect ALLOW "KSH_ARRAYS set -A a -T with no cd passes"                    "$WGUARD" "$(wg_bash 'setopt ksh_arrays; set -A a -T' "$TLC3")"
+expect ALLOW "KSH_ARRAYS set -- -T (no -A: the loop still stops at --) next to a cd passes" "$WGUARD" "$(wg_bash 'set -- -T; cd hk' "$TLC3")"
+# Over-refusal, named in the header: in zsh without KSH_ARRAYS, -T after the name is only a value, and is refused all the same.
+expect_reason "over-refusal pinned: set -A a -T x next to a cd (-T is a value without KSH_ARRAYS)" "$WGUARD" "$(wg_bash 'set -A a -T x; cd hk' "$TLC3")" "set -T (it may turn on cdable_vars)"
+expect_reason "over-refusal pinned: set -A a -Test x next to a cd" "$WGUARD" "$(wg_bash 'set -A a -Test x; cd hk' "$TLC3")" "set -Test (it may turn on cdable_vars)"
+
+echo "== write-guard.sh: a find action word is read only where it can reach find (mission 2026-12-17-git-config-exec-routes-2, step 3)"
+# Before, any find action word in the text made the command trigger a full read, so grep -n -- -ok file # note was refused
+# for its comment. Step 4.1 (review 4 C-1, W-1, W-2) rewrote findreach as an allowlist that fails closed: it narrows only
+# when the raw text holds no quote, backslash, backtick, ( ) or ${, and every simple command has a FRSAFE command word
+# (grep, egrep, fgrep, rg, echo, cat, head, tail, wc, ls) after any redirects. Mutants: the whole narrowing deleted (the
+# old reading), the syntax fallback deleted, and the FRSAFE test deleted (every command word counted safe).
+wg_mutant findreachall -e 's/ \&\& findreach(tl, txt)) return "it has a find action"/) return "it has a find action"/'
+WGFR="$WGM"
+wg_mutant findreachsyn -e 's/^  if (index(raw, .*return 1$/  if (0) return 1/'
+WGFRS="$WGM"
+wg_mutant findreachsafe -e 's/^    return !(u in FRSAFE)$/    return 0/'
+WGFRF="$WGM"
+# False refusals that stay gone: the find action word is only an argument of a FRSAFE command, in a command the guard
+# would refuse for its syntax if it read it in full.
+for fc in 'grep -n -- -ok file # note' 'echo -delete # note' 'cat <<EOF | grep -- -fprint0' 'grep -n -- -ok file 2>/dev/null # x' \
+          '2>/dev/null grep -n -- -ok file # x' '<notes.md grep -- -exec # x'; do
+  expect DENY  "findreach mutant (the old reading) refuses: $fc" "$WGFR" "$(wg_bash "$fc" "$WGP")"
+  expect ALLOW "a find action word in the arguments of a FRSAFE command passes: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+done
+# Refused again for their syntax since step 4.1 (as before step 3): a substitution, a backtick or a quote is text the
+# narrowing does not read, so the old reading applies. Over-refusals named in the header.
+for fc in 'grep -n -- -ok $(pwd)/file' 'grep -n -- -ok "$(pwd)/file"' 'grep -n -- -ok `pwd`/file' \
+          "grep 'find . -ok' notes.md \$(date)" 'rg -- -exec $(pwd)/x' 'echo -delete $(date)'; do
+  expect DENY  "a find action word next to a substitution is read in full again: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+done
+# Review 4 C-1: find inside a backtick or a double-quoted substitution, with a redirect or a reserved word before it. scan
+# does not read these as commands, so only the trigger refuses them; the syntax fallback is what keeps it.
+for fc in 'echo `>/dev/null find . -delete`' 'echo "$(>/dev/null find . -delete)"' \
+          'echo "$(<<<x find . -delete)"' 'echo "$(time >/dev/null find . -delete)"' 'echo "$(>/dev/null $f . -delete)"' \
+          'echo `find . -delete`' 'echo "$(find . -delete)"' 'echo `find . -delete`; ls'; do
+  wg_flip "findreach syntax fallback (review 4 C-1): $fc" "$WGFRS" "$WGP" "$fc"
+done
+# The action word now ends at a backtick, a newline, < or > too: before, -delete followed by a backtick was no action word,
+# so echo `find . -delete` never triggered (it passed under step 3 and before it). The mutant restores the old edge.
+wg_mutant findedge -e 's#(\$|\[ \\t\\n;|&).<>\])/ \&\& findreach#($|[ \\t;|\&)])/ \&\& findreach#'
+for fc in 'echo `find . -delete`' 'x=`find src -delete`'; do
+  wg_flip "find action word next to a backtick: $fc" "$WGM" "$WGP" "$fc"
+done
+# Refused as well, but not only by the fallback (an assignment word triggers, and scan reads an unquoted ( as a separator).
+for fc in 'x="$(2>/dev/null find . -exec CMD {} +)"' 'echo $(find . -delete)' 'cat <(find . -delete)'; do
+  expect DENY "find inside a substitution: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+done
+# Review 4 W-1: the command-word arm. Without the FRSAFE test, a runner or an expansion as the command word no longer
+# triggers, so the runner and the unread command word are not refused.
+for fc in 'grep -- -ok f | sed -n 1p' 'grep -- -ok f; make clean' 'echo find -delete | sh' 'grep -- -ok f | awk 1' \
+          '$f . -delete' 'f=find; $f . -delete' 'fin? . -delete' '>/dev/null $f . -delete'; do
+  wg_flip "findreach command-word arm: $fc" "$WGFRF" "$WGP" "$fc"
+done
+# A redirect before find is skipped, not read as the end of the command word: a plain command with one is refused by the
+# find rule, and with an unread command word by the trigger.
+for fc in '>/dev/null find . -delete' '2>/dev/null find . -exec ls +' '<<<x find . -delete' '2>&1 find . -delete' \
+          '>f find . -delete' '> f find . -fprint g' '{fd}>f find . -delete' '>|f find . -delete' 'ls; >/dev/null find . -ok ls +'; do
+  expect DENY "redirect before find: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+done
+expect_reason "redirect before find names the find action" "$WGUARD" "$(wg_bash '>/dev/null find . -delete' "$WGP")" "find -delete runs a program"
+# Review 4 W-2: a find action word as an argument of a command word that is not FRSAFE (a wrapper the guard does not list,
+# a find under another name, a command that runs a program from its words). The mutant deletes that scan rule.
+wg_mutant findargs -e 's/if (!(unq(w\[j\]) in FRSAFE) \&\& name0 != "find") {/if (0) {/'
+WGFA="$WGM"
+for fc in 'fakeroot find . -delete' 'prlimit find . -delete' 'setpriv find . -exec ls +' 'repeat 1 find . -delete' \
+          'gfind . -delete' '=find . -delete' 'git bisect run find . -delete' 'unbuffer find . -fprint f' \
+          'chrt 0 find . -okdir ls +' './grep . -delete' '/tmp/x/grep . -delete'; do
+  wg_flip "a find action word after a command that is not FRSAFE: $fc" "$WGFA" "$WGP" "$fc"
+done
+expect_reason "the refusal names the command word" "$WGUARD" "$(wg_bash 'fakeroot find . -delete' "$WGP")" "is an argument of fakeroot"
+# find with a word that is an expansion or a glob, and find through xargs (step 4.1): each may hand find an action.
+wg_mutant finddyn -e 's/^          if (dynword(w\[k\]) || globword(w\[k\]))$/          if (0)/'
+WGFD="$WGM"
+for fc in 'a=-delete; find . $a' 'find "$d" -name x' 'find . -name *.md' 'find . -name x "$@"' 'find $HOME -name x'; do
+  wg_flip "find with an expansion or a glob: $fc" "$WGFD" "$WGP" "$fc"
+done
+wg_mutant findxargs -e 's/if (base(unq(w\[k\])) == "xargs")/if (0)/'
+WGFX="$WGM"
+for fc in 'echo -delete | xargs find /tmp' 'ls | xargs find' 'xargs -0 find src < list'; do
+  wg_flip "find through xargs: $fc" "$WGFX" "$WGP" "$fc"
+done
+# Review 4.4 W-4: parallel adds words from stdin as xargs does, so find named in any word after parallel is refused.
+wg_mutant findparallel -e 's/if (name == "parallel")/if (0)/'
+WGFP="$WGM"
+for fc in 'ls | parallel find .' 'env parallel /usr/bin/find ::: .' 'parallel "find ." ::: x' 'parallel -j1 find ::: src'; do
+  wg_flip "find through parallel: $fc" "$WGFP" "$WGP" "$fc"
+done
+expect_reason "the parallel refusal says why" "$WGUARD" "$(wg_bash 'ls | parallel find .' "$WGP")" "find run through parallel takes more words from stdin"
+expect_reason "over-refusal pinned: find as a grep pattern under parallel" "$WGUARD" "$(wg_bash 'parallel grep find ::: f' "$WGP")" "find run through parallel"
+wg_list ALLOW "$WGP" <<'WGA62'
+parallel grep -n x ::: f
+parallel echo ::: finder
+ls | parallel wc -l
+WGA62
+# Review 4.4 W-2: which git rebase spellings pass. --exec and every abbreviation of three characters or more (--e, --ex,
+# --exe; step 4.7) is refused in any git subcommand by the word rule; the short -x is not read. The -x pass below is the accepted limitation (operator 2026-12-18 06:22 UTC, Programs run
+# by an option of an unlisted command): it is pinned as ALLOW so a change to it is seen, not as a wanted behaviour.
+wg_both ALLOW "$WGP" "git rebase -x 'cp x .git/hooks/pre-commit' HEAD~1"
+wg_both DENY  "$WGP" "git rebase --exec true HEAD~1"
+wg_both DENY  "$WGP" "git rebase --exe true HEAD~1"
+wg_both DENY  "$WGP" "git rebase --exec='cp x .git/hooks/pre-commit' HEAD~1"
+expect_reason "git rebase --exec names a program that git runs" "$WGUARD" "$(wg_bash 'git rebase --exec true HEAD~1' "$WGP")" "git --exec names a program that git runs"
+# Step 4.7: the floors were 5 characters for --exec and 6 for --receive-pack and --upload-pack, against the header rule
+# of three. The mutant puts the old floors back; the short abbreviations then pass.
+wg_mutant gitprogabbr -e 's/((longopt(u, "receive-pack") || longopt(u, "upload-pack") || longopt(u, "exec")) \&\& length(u) >= 3)/((longopt(u, "receive-pack") \&\& length(u) >= 6) || (longopt(u, "upload-pack") \&\& length(u) >= 6) || (longopt(u, "exec") \&\& length(u) >= 5))/'
+WGGA="$WGM"
+for fc in 'git rebase --ex true HEAD~1' 'git rebase --e true HEAD~1' 'git push --rec x origin' 'git push --r x origin' \
+          'git fetch --upl x origin' 'git fetch --u x origin'; do
+  wg_flip "a short abbreviation of a git program option: $fc" "$WGGA" "$WGP" "$fc"
+done
+expect_reason "git rebase --ex names a program that git runs" "$WGUARD" "$(wg_bash 'git rebase --ex true HEAD~1' "$WGP")" "git --ex names a program that git runs"
+# git submodule foreach with a .git path as a word of its own is refused by the rule for git subcommands that write a
+# path. The same code quoted is one word that is not a .git path, and passes: the accepted route (operator 2026-12-18
+# 06:22 UTC), pinned as ALLOW so a change to it is seen.
+wg_both DENY  "$WGP" "git submodule foreach cp x .git/hooks/pre-commit"
+expect_reason "git submodule foreach with an unquoted .git path names the rule" "$WGUARD" "$(wg_bash 'git submodule foreach cp x .git/hooks/pre-commit' "$WGP")" "git submodule with a .git path (.git/hooks/pre-commit)"
+wg_both ALLOW "$WGP" "git submodule foreach 'cp x .git/hooks/pre-commit'"
+# Step 4.9 (review 4.8 W-1): the floor of three characters applies outside the GITFULL subcommands only. In a GITFULL
+# subcommand the reviewer examples pass (pre-allowed commands, whose own options share the prefixes). The mutant applies
+# the floor everywhere, and each of them is refused again.
+wg_mutant gitfloorall -e 's/if (gs in GITFULL) return/if (0) return/'
+WGFA9="$WGM"
+for fc in 'git add --u' 'git add --up' 'git commit --e' 'git branch --u' 'git status --u' 'git checkout --rec main' \
+          'git grep --rec x' 'git -C sub add --u' 'git --no-pager log --e'; do
+  expect ALLOW "GITFULL subcommand, an abbreviation that is another option passes: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  expect DENY  "floor everywhere (mutant), the same call is refused: $fc"            "$WGFA9"  "$(wg_bash "$fc" "$WGP")"
+done
+# The full name is still refused in a GITFULL subcommand; the floor still applies in the others, in an alias and where
+# the subcommand cannot be named. git clone --rec is the over-refusal kept (--recurse-submodules).
+for fc in 'git add --exec x' 'git commit --upload-pack=x' 'git rebase --ex true HEAD~1' 'git push --rec x origin' \
+          'git my-alias --ex x' 'git -Cdir add --u' 'git $sub --ex x'; do
+  wg_both DENY "$WGP" "$fc"
+done
+expect_reason "over-refusal pinned: git clone --rec (--recurse-submodules)" "$WGUARD" "$(wg_bash 'git clone --rec u d' "$WGP")" "git --rec names a program that git runs"
+expect_reason "over-refusal pinned: git pull --e (--edit)" "$WGUARD" "$(wg_bash 'git pull --e' "$WGP")" "git --e names a program that git runs"
+expect_reason "over-refusal pinned: git -Cdir add --u (a global option the guard does not read)" "$WGUARD" "$(wg_bash 'git -Cdir add --u' "$WGP")" "git --u names a program that git runs"
+# Step 4.9 (review 4.8 W-2): short -u is --upload-pack on git clone, refused in every short spelling; ls-remote and a
+# subcommand in neither list are read the same way. The mutant deletes the -u check.
+wg_mutant gitcloneu -e 's/^          if (gsu \&\& k > GSK) {$/          if (0) {/'
+WGCU="$WGM"
+for fc in "git clone -u 'cp x .git/hooks/pre-commit;' ./repo d" 'git clone -ucat ./repo d' 'git clone -qu cat ./repo d' \
+          'git clone -quCAT ./repo d' 'git ls-remote -u cat origin' 'git my-alias -u cat ./repo d'; do
+  wg_flip "short -u as --upload-pack: $fc" "$WGCU" "$WGP" "$fc"
+done
+expect_reason "the clone -u refusal says why" "$WGUARD" "$(wg_bash 'git clone -ucat ./repo d' "$WGP")" "git clone -ucat may name the upload-pack program"
+expect_reason "over-refusal pinned: -u on an alias" "$WGUARD" "$(wg_bash 'git my-alias -u x' "$WGP")" "git my-alias -u may name the upload-pack program"
+expect_reason "-u where the subcommand cannot be named" "$WGUARD" "$(wg_bash 'git $sub -u x' "$WGP")" "(a subcommand the guard cannot name)"
+wg_list ALLOW "$WGP" <<'WGA63'
+git push -u origin task/x
+git add -u
+git stash -u
+git fetch -u origin
+git clone -b u-x ./repo d
+git clone -o upstream ./repo d
+git ls-files -u
+git -cuser.name=u my-alias x
+WGA63
+wg_both DENY "$WGP" 'git -cuser.name=u my-alias -u cat'
+# Step 4.9 (review 4.8 W-3): an expansion or a glob after xargs or parallel, before their command word, may become find.
+wg_mutant xpexp -e 's/if (name == "xargs" || name == "parallel") {/if (0) {/'
+WGXP="$WGM"
+for fc in 'F=find; ls | parallel $F .' 'F=find; ls | xargs $F .' 'ls | xargs -n 1 $F .' 'ls | xargs env $F .' \
+          'ls | xargs nice -n 5 $F .' 'ls | parallel -j 4 "$F" .' 'ls | xargs fin? .'; do
+  wg_flip "an expansion or a glob as the command word after xargs or parallel: $fc" "$WGXP" "$WGP" "$fc"
+done
+expect_reason "the xargs expansion refusal says why" "$WGUARD" "$(wg_bash 'F=find; ls | xargs $F .' "$WGP")" "after xargs may become the command xargs runs"
+expect_reason "over-refusal pinned: xargs -n \"\$n\" grep x" "$WGUARD" "$(wg_bash 'ls | xargs -n "$n" grep x' "$WGP")" "after xargs may become the command"
+wg_list ALLOW "$WGP" <<'WGA64'
+ls | xargs grep "$pat"
+ls | xargs -0 -- grep "$pat"
+ls | xargs -I {} cp {} "$dst"
+WGA64
+# Step 4.11 (review 4.10 W-1): the search for the command word after xargs or parallel ends only at an XSAFE word, so
+# a wrapper operand (timeout 5), wrapper option values and an unlisted wrapper do not end it. Mutant xpexp above deletes
+# the whole rule.
+for fc in 'F=find; ls | xargs timeout 5 $F .' 'ls | xargs timeout -s KILL 5 $F .' 'ls | xargs timeout -k 2 5 $F .' \
+          'ls | xargs fakeroot $F .' 'ls | xargs nice -n 5 timeout 5 $F .' 'ls | xargs stdbuf -o L $F .'; do
+  wg_flip "a wrapper operand or an unlisted wrapper does not end the search: $fc" "$WGXP" "$WGP" "$fc"
+done
+wg_both DENY "$WGP" "ls | xargs env -S '\${F} .'"
+wg_both DENY "$WGP" "ls | xargs mytool '\$x'"
+expect_reason "over-refusal pinned: xargs mytool \"\$x\" (mytool is not on XSAFE)" "$WGUARD" "$(wg_bash 'ls | xargs mytool "$x"' "$WGP")" "after xargs may become the command"
+expect_reason "over-refusal pinned: xargs env -i grep \"\$p\"" "$WGUARD" "$(wg_bash 'ls | xargs env -i grep "$p"' "$WGP")" "after xargs may become the command"
+# S-1: the xargs flags that take no value. The mutant reads every short flag letter as unknown (taking a value), and
+# xargs -0 grep "$pat" is refused again (step 4.13 moved the letters into xvalnext).
+wg_mutant xflag -e 's/if (index(fl, c) > 0) continue/if (0) continue/'
+WGXF="$WGM"
+for fc in 'ls | xargs -0 grep "$pat"' 'ls | xargs -0r grep "$pat"' 'ls | xargs -t grep "$pat"' 'ls | parallel -k gzip ::: a'; do
+  expect ALLOW "an xargs or parallel flag with no value: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  expect DENY  "flag table deleted (mutant), the same call is refused: $fc" "$WGXF" "$(wg_bash "$fc" "$WGP")"
+done
+# The long xargs flags. The mutant drops --null from the flag list.
+wg_mutant xflaglong -e 's/return (u !~ \/^--(null|no-run-if-empty|verbose|interactive|exit|open-tty|show-limits|eof/return (u !~ \/^--(nullx|no-run-if-empty|verbose|interactive|exit|open-tty|show-limits|eof/'
+WGXL="$WGM"
+expect ALLOW "an xargs long flag with no value: --null" "$WGUARD" "$(wg_bash 'ls | xargs --null grep "$pat"' "$WGP")"
+expect DENY  "--null off the flag list (mutant), the same call is refused" "$WGXL" "$(wg_bash 'ls | xargs --null grep "$pat"' "$WGP")"
+# Step 4.13 (review 4.12 W-C): a value written with its option (-I{}, -0I{}, -d,, -n1) takes no next word. The mutant
+# reads every value letter as taking the next word, and each of these is refused again.
+wg_mutant xattach -e 's/if (index(vl, c) > 0) return (i == length(u))/if (index(vl, c) > 0) return 1/'
+WGXA="$WGM"
+# The replace string here is @, not {}: the guard reads an unquoted { or } as a command break (see the step 4.13 report),
+# so a {} case would not reach this rule.
+for fc in 'find . -name x | xargs -I@ cp @ "$dst"' 'ls | xargs -0 -I@ mv @ "$dir"' 'ls | xargs -0I@ mv @ "$dir"' \
+          'ls | xargs -d, grep "$p"' 'ls | xargs -n1 grep "$p"' 'ls | xargs -P4 -n1 grep "$p"'; do
+  expect ALLOW "an option with its value attached: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  expect DENY  "attached value read as the next word (mutant), the same call is refused: $fc" "$WGXA" "$(wg_bash "$fc" "$WGP")"
+done
+# A value option with nothing attached still takes the next word, and an unknown option takes it too (fail closed).
+for fc in 'ls | xargs -I cat $F .' 'ls | xargs -d cat $F .' 'ls | xargs -Q cat $F .' 'ls | xargs --frob cat $F .'; do
+  wg_both DENY "$WGP" "$fc"
+done
+expect_reason "over-refusal pinned: parallel --silent (a flag not on the list) takes the command word" "$WGUARD" "$(wg_bash 'ls | parallel --silent gzip ::: a' "$WGP")" "parallel with no command word runs its input lines"
+expect_reason "over-refusal pinned: parallel -Z (a letter not in the tables) takes the command word" "$WGUARD" "$(wg_bash 'ls | parallel -Z gzip ::: a' "$WGP")" "parallel with no command word runs its input lines"
+# Step 4.13 (review 4.12 W-A, S-E): an XSAFE name ends the search only as a bare name where a command word must stand.
+# Mutant xsafeold puts the step 4.11 test back (the base name of any literal word); mutant xsafestop (S-A) ends the
+# search at every literal word.
+wg_mutant xsafeold -e 's/if (xpos \&\& (u in XSAFE))/if (base(u) in XSAFE)/'
+WGXO="$WGM"
+wg_mutant xsafestop -e 's/if (xpos \&\& (u in XSAFE))/if (1)/'
+WGXS="$WGM"
+for fc in 'F=find; cat f | xargs flock /tmp/file $F .' 'cat f | xargs flock cat $F .' 'cat f | xargs chroot /srv/cat $F .' \
+          'cat f | xargs setarch ls $F .' 'cat f | xargs sg wc $F .' 'cat f | xargs timeout 5 cat $F .' \
+          'cat f | xargs /tmp/x/cat $F .' 'cat f | xargs /tmp/x/file $F .' 'cat f | xargs envdir /e/ls $F .'; do
+  wg_flip "an operand or a path named like an XSAFE word does not end the search: $fc" "$WGXO" "$WGP" "$fc"
+  expect DENY  "every literal word ends the search (mutant xsafestop), refused only by the real guard: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  expect ALLOW "mutant xsafestop lets it pass: $fc" "$WGXS" "$(wg_bash "$fc" "$WGP")"
+done
+expect_reason "the flock operand refusal says why" "$WGUARD" "$(wg_bash 'F=find; cat f | xargs flock /tmp/file $F .' "$WGP")" "(\$F) after xargs may become the command"
+expect_reason "over-refusal pinned: xargs fakeroot grep \"\$p\"" "$WGUARD" "$(wg_bash 'ls | xargs fakeroot grep "$p"' "$WGP")" "after xargs may become the command"
+expect_reason "over-refusal pinned: xargs timeout 5 grep \"\$p\"" "$WGUARD" "$(wg_bash 'ls | xargs timeout 5 grep "$p"' "$WGP")" "after xargs may become the command"
+expect_reason "over-refusal pinned: xargs flock /tmp/l grep \"\$p\"" "$WGUARD" "$(wg_bash 'ls | xargs flock /tmp/l grep "$p"' "$WGP")" "after xargs may become the command"
+expect_reason "over-refusal pinned: xargs /usr/bin/grep \"\$p\"" "$WGUARD" "$(wg_bash 'ls | xargs /usr/bin/grep "$p"' "$WGP")" "after xargs may become the command"
+expect_reason "over-refusal pinned: xargs /usr/bin/env grep \"\$p\"" "$WGUARD" "$(wg_bash 'ls | xargs /usr/bin/env grep "$p"' "$WGP")" "after xargs may become the command"
+wg_list ALLOW "$WGP" <<'WGA68'
+ls | xargs nice cat "$x"
+ls | xargs nice -n 5 grep "$p"
+ls | xargs env A=b grep "$p"
+ls | xargs -- grep "$p"
+ls | xargs timeout 5 grep x
+WGA68
+# Step 4.13 (review 4.12 W-B): rg and sort through xargs or parallel need a -- after them, since stdin may add
+# --pre=sh or --compress-program=sh. The mutant deletes the rule.
+wg_mutant xrgsort -e 's/if (base(u) == "rg" || base(u) == "sort") {/if (0) {/'
+WGXR="$WGM"
+for fc in 'ls | xargs rg -n x' 'ls | xargs sort' 'ls | xargs nice rg x' 'ls | xargs /usr/bin/rg x' 'parallel rg x ::: a' \
+          'ls | xargs -I@ rg x @' 'parallel sort ::: a -- b'; do
+  wg_flip "rg or sort through xargs or parallel with no -- after it: $fc" "$WGXR" "$WGP" "$fc"
+done
+expect_reason "the rg through xargs refusal says why" "$WGUARD" "$(wg_bash 'ls | xargs rg -n x' "$WGP")" "rg run through xargs takes more words from stdin"
+wg_list ALLOW "$WGP" <<'WGA69'
+ls | xargs rg -n x --
+ls | xargs sort --
+ls | xargs -I@ rg x -- @
+parallel rg x -- ::: a
+ls | xargs grep sort
+WGA69
+# rg and sort with an expansion or a leading glob before --, outside the value of an option that takes any word. The
+# mutant deletes the rule.
+wg_mutant rgsortexp -e 's/if (name == "rg" || name == "sort") {/if (0) {/'
+WGRS="$WGM"
+for fc in 'o=--pre=./x; rg "$o" pat' 'rg x *' 'rg x ?.md' 'rg x [a-z]*' 'sort "$f"' 'sort *.txt' 'rg -A "$n" x' \
+          'o=--compress-program=sh; sort -S 1 "$o" big' 'rg -n x $files'; do
+  wg_flip "rg or sort with an expansion or a leading glob before --: $fc" "$WGRS" "$WGP" "$fc"
+done
+expect_reason "the rg expansion refusal says why" "$WGUARD" "$(wg_bash 'rg "$pat" f' "$WGP")" "rg with an expansion or a glob (\$pat) before --"
+expect_reason "over-refusal pinned: sort \"\$f\"" "$WGUARD" "$(wg_bash 'sort "$f"' "$WGP")" "sort with an expansion or a glob"
+expect_reason "over-refusal pinned: rg x *.md" "$WGUARD" "$(wg_bash 'rg x *.md' "$WGP")" "rg with an expansion or a glob"
+wg_list ALLOW "$WGP" <<'WGA70'
+rg -e "$pat" f
+rg -- "$pat" f
+rg x ./*.md
+rg -n x src/*.md
+rg -g "$g" x
+rg -f "$pf" src
+sort -- "$f"
+sort -k "$k" f
+sort -t "$sep" -k 2 f
+sort -o "$out" f
+WGA70
+# W-D: each branch of the parallel whole-line check, with its reason.
+for fc in "parallel echo \"it's\" ::: x" "parallel 'echo {a,b}' ::: x" "parallel 'echo \`id\`' ::: x" \
+          'parallel echo \" ::: x' "parallel 'echo \"x\"' ::: a" 'ls | parallel gzip fi\\nd' "parallel echo 'a~b' ::: x" \
+          "parallel 'echo \$x' ::: a" "parallel grep 'a*' ::: f"; do
+  expect_reason "parallel command line read whole, one branch: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")" "parallel runs its command line through a shell"
+done
+# parallel with no literal command word runs its input lines as commands.
+wg_mutant pnocmd -e 's/if (name == "parallel" \&\& !xcmd)/if (0)/'
+WGPN="$WGM"
+for fc in 'cat cmds | parallel' 'parallel < cmds' 'parallel ::: a b' 'parallel :::: f' 'parallel -a f' 'parallel -j 4 ::: a'; do
+  wg_flip "parallel with no command word: $fc" "$WGPN" "$WGP" "$fc"
+done
+expect_reason "the parallel no-command refusal says why" "$WGUARD" "$(wg_bash 'cat cmds | parallel' "$WGP")" "parallel with no command word runs its input lines"
+# parallel hands its command line to a shell: every word before ::: is read whole.
+wg_mutant pmeta -e 's/if (name == "parallel" \&\& (dynword(w\[k\]) || globword(w\[k\])/if (0 \&\& (dynword(w[k]) || globword(w[k])/'
+WGPM="$WGM"
+for fc in 'ls | parallel -j 4 gzip "$f"' "parallel grep 'a.*b' ::: f" 'ls | parallel gzip fi\\nd' "parallel echo 'a~b' ::: x"; do
+  wg_flip "parallel command line read whole: $fc" "$WGPM" "$WGP" "$fc"
+done
+wg_both DENY "$WGP" "ls | parallel '\$F . \$A'"
+expect_reason "over-refusal pinned: parallel -j 4 gzip \"\$f\"" "$WGUARD" "$(wg_bash 'ls | parallel -j 4 gzip "$f"' "$WGP")" "parallel runs its command line through a shell"
+expect_reason "over-refusal pinned: parallel -j4 gzip \"\$f\"" "$WGUARD" "$(wg_bash 'ls | parallel -j4 gzip "$f"' "$WGP")" "parallel runs its command line through a shell"
+wg_list ALLOW "$WGP" <<'WGA65'
+ls | parallel -j 4 gzip ::: a b
+parallel gzip {} ::: a
+parallel 'gzip {}' ::: a
+ls | parallel wc -l
+ls | parallel -j4 gzip ::: a
+ls | xargs -n1 grep "$p"
+WGA65
+# Step 4.11 (review 4.10 W-2): git grep -O and --open-files-in-pager run a command through a shell.
+wg_mutant grepO -e 's/if (CA_FOUND || (longopt(u, "open-files-in-pager")/if (0 \&\& CA_FOUND || 0 \&\& (longopt(u, "open-files-in-pager")/'
+WGGO="$WGM"
+for fc in 'git grep -O x' 'git grep -Oless x' 'git grep -nO x' 'git grep --open-files-in-pager=vim x' 'git grep --op x' \
+          'git -C sub grep -O x' 'git my-alias -O x'; do
+  wg_flip "git grep -O: $fc" "$WGGO" "$WGP" "$fc"
+done
+expect_reason "over-refusal pinned: git grep -O less (less is a pattern; -O is still refused)" "$WGUARD" "$(wg_bash 'git grep -O less' "$WGP")" "git grep -O opens the matching files"
+wg_list ALLOW "$WGP" <<'WGA66'
+git grep -o x
+git grep -n x
+git grep -eO x
+git grep -e O x
+git grep --only-matching x
+git log -O orderfile
+WGA66
+# Step 4.11 (review 4.10 W-3): git --exec-path=DIR. Bare --exec-path only prints the path and exits.
+wg_mutant execpath -e 's#if (u ~ /^--exec-path=/)#if (0)#'
+WGEP="$WGM"
+for fc in 'git --exec-path=/tmp/x status' 'git -C d --exec-path=/tmp/x log' 'env git --exec-path=x status'; do
+  wg_flip "git --exec-path=DIR: $fc" "$WGEP" "$WGP" "$fc"
+done
+wg_list ALLOW "$WGP" <<'WGA67'
+git --exec-path
+git --exec-path /tmp/x
+WGA67
+wg_list ALLOW "$WGP" <<'WGA61'
+find . -name '*.md'
+find src -type f -name "*.js"
+find . -maxdepth 2 -print
+ls | xargs grep -l x
+echo -delete > /dev/null
+2>/dev/null grep -n -- -ok file
+grep -- -ok f 2>&1
+WGA61
+wg_list ALLOW "$WGP" <<'WGA60'
+grep -n -- -ok file
+grep -n -- -ok file1 file2
+grep 'find . -ok' notes.md
+grep -rn -- -delete .
+grep -rn -- -exec src
+rg -- -exec
+rg -n -- -fprint0 src
+echo -delete
+echo find -delete
+git log --grep=-ok
+git commit -m 'document find -delete and -exec'
+cat notes.md | grep -- -ok
+ls | grep -- -okdir
+FOO=1 grep -- -ok f
+if grep -q -- -ok f; then echo yes; fi
+WGA60
+# What is still refused: find itself, directly, through a path, after each wrapper, and in a command with a runner.
+wg_list DENY "$WGP" <<'WGD60'
+find . -ok ls {} +
+/usr/bin/find . -delete
+./find . -exec ls +
+env find . -delete
+command find . -okdir ls +
+xargs find -fprint f
+sudo find . -fprintf f %p
+echo x | xargs find . -delete
+grep -n -- -ok f | sed -n 1p
+sh -c 'find . -delete'
+bash -c "find . -exec ls +"
+echo find . -delete | sh
+eval 'find . -delete'
+awk 'BEGIN { system("find . -delete") }'
+grep -- -ok f; make clean
+$f . -delete
+f=find; $f . -delete
+"$f" . -delete
+env $f . -delete
+$(echo find) src -delete
+fin? . -delete
+WGD60
+expect_reason "a runner next to a find action word names the runner rule" "$WGUARD" "$(wg_bash 'grep -n -- -ok f | sed -n 1p' "$WGP")" "because it has a find action"
 
 echo "== write-guard.sh: header claims checked by probe (step 2.9, review 2.8 W-1 and C-3)"
 # Accepted by the operator (2026-12-15, CDPATH; 2026-12-16, C-3). Pinned as ALLOW so the header and the code agree; a
@@ -4882,9 +5767,16 @@ wg_flip "find -fls"                           "$WGM" "$WGP" 'find . -fls out.txt
 wg_flip "find -exec"                          "$WGM" "$WGP" 'find . -exec ls +'
 # The wrapped forms name src, not ".": a "." after a wrapper is read as the source command, which the runner rule
 # would also refuse, so the control would not isolate the find rule.
-wg_flip "env find -delete (wrapped)"          "$WGM" "$WGP" 'env find src -delete'
-wg_flip "xargs find -fprint (wrapped)"        "$WGM" "$WGP" 'xargs find -fprint f'
-wg_flip "command find -fprint (wrapped)"      "$WGM" "$WGP" 'command find src -fprint f'
+# Since step 4.1 of mission 2026-12-17-git-config-exec-routes-2 a wrapped find with an action is refused by two more rules
+# as well: a find action word after a command word that is not FRSAFE (env, command) and find run through xargs. The
+# find rule deleted alone still refuses each; the control deletes all three.
+expect DENY  "find rule deleted alone, env find -delete is still refused (find action word after env)" "$WGM" "$(wg_bash 'env find src -delete' "$WGP")"
+expect DENY  "find rule deleted alone, xargs find -fprint is still refused (find through xargs)" "$WGM" "$(wg_bash 'xargs find -fprint f' "$WGP")"
+expect DENY  "find rule deleted alone, command find -fprint is still refused (find action word after command)" "$WGM" "$(wg_bash 'command find src -fprint f' "$WGP")"
+wg_mutant findwrap -e 's/found("find "/x = ("find "/' -e 's/if (!(unq(w\[j\]) in FRSAFE) \&\& name0 != "find") {/if (0) {/' -e 's/if (base(unq(w\[k\])) == "xargs")/if (0)/'
+wg_flip "env find -delete (wrapped; three rules deleted)"     "$WGM" "$WGP" 'env find src -delete'
+wg_flip "xargs find -fprint (wrapped; three rules deleted)"   "$WGM" "$WGP" 'xargs find -fprint f'
+wg_flip "command find -fprint (wrapped; three rules deleted)" "$WGM" "$WGP" 'command find src -fprint f'
 wg_mutant gitoutput -e 's/found("git " u " writes/x = ("git " u " writes/'
 wg_flip "git log --output="                   "$WGM" "$WGP" 'git log --output=x'
 wg_flip "git diff --output x"                 "$WGM" "$WGP" 'git diff --output x'
@@ -4998,10 +5890,208 @@ wg_flip "git -c alias.l=... with --output"    "$WGM" "$WGP" "git -c alias.l='log
 wg_flip "git -calias.x=..."                   "$WGM" "$WGP" 'git -calias.x=status x'
 wg_flip "git config alias.x"                  "$WGM" "$WGP" "git config alias.x '!sh x'"
 wg_flip "git --config-env=alias.l=V"          "$WGM" "$WGP" 'git --config-env=alias.l=V l'
-wg_mutant gitconfigvar -e 's#if (tl0 ~ /git_config/ && (hp || tl0 ~ /alias\\./))#if (0)#'
+# The second -e also deletes the variable-name rule (rule 4, envbad), which refuses the same GIT_CONFIG_ assignments by name.
+wg_mutant gitconfigvar -e 's#if (tl0 ~ /git_config/ && (hp || tl0 ~ /alias\\./))#if (0)#' -e 's#^function envbad(nm) { return ((nm in BADENV) || nm ~ /^GIT_CONFIG_(KEY|VALUE)_/) }#function envbad(nm) { return 0 }#'
 wg_flip "GIT_CONFIG_PARAMETERS naming hookspath" "$WGM" "$WGP" "GIT_CONFIG_PARAMETERS=\"'core.hookspath'='x'\" git status"
 wg_flip "GIT_CONFIG_KEY_0=core.hooksPath"     "$WGM" "$WGP" 'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=x git status'
 wg_flip "GIT_CONFIG_PARAMETERS naming an alias" "$WGM" "$WGP" "env GIT_CONFIG_PARAMETERS=\"'alias.l'='log'\" git l"
+# Review 2.1 W-3: every case above is an assignment, which the variable rule refuses on its own, so none of them checks the
+# text rule (a GIT_CONFIG_ name in a command that names hooksPath or an alias) by itself. These assign nothing, so only the
+# text rule refuses them, and the mutant (which deletes both rules) lets them through.
+wg_flip "the GIT_CONFIG_ text rule alone: a GIT_CONFIG_ name and hookspath, no assignment" "$WGM" "$WGP" 'echo GIT_CONFIG_X hookspath'
+wg_flip "the GIT_CONFIG_ text rule alone: a GIT_CONFIG_ name and an alias, no assignment"   "$WGM" "$WGP" 'echo GIT_CONFIG_X alias.l'
+# Rule 4 (program-running git configuration): one mutant per route and per key family, each deleting that one refusal in a
+# copy of the guard, and the same call then passes. The sed addresses name a text that is unique to the line.
+wg_mutant p4cfgall -e 's/^function cfgprog(k) {/& return 0/'
+wg_flip "rule 4: every key family deleted, git -c core.pager"       "$WGM" "$WGP" 'git -c core.pager=less log'
+wg_mutant p4core -e '/core\[\.\](fsmonitor/ s/return 1/return 0/'
+wg_flip "rule 4 key core.pager"                "$WGM" "$WGP" 'git -c core.pager=less log'
+wg_flip "rule 4 key core.fsmonitor"            "$WGM" "$WGP" 'git -c core.fsmonitor=x status'
+wg_flip "rule 4 key core.sshCommand"           "$WGM" "$WGP" 'git -c core.sshCommand=x fetch'
+wg_flip "rule 4 key core.editor"               "$WGM" "$WGP" 'git config core.editor vim'
+wg_flip "rule 4 key core.askPass"              "$WGM" "$WGP" 'git -c core.askPass=x push'
+wg_flip "rule 4 key core.gitProxy"             "$WGM" "$WGP" 'git -c core.gitProxy=x fetch'
+wg_flip "rule 4 key core.alternateRefsCommand" "$WGM" "$WGP" 'git -c core.alternateRefsCommand=x fetch'
+wg_mutant p4diffext -e '/diff\[\.\]external/ s/return 1/return 0/'
+wg_flip "rule 4 key diff.external"             "$WGM" "$WGP" 'git -c diff.external=x diff'
+wg_flip "rule 4 key sequence.editor"           "$WGM" "$WGP" 'git -c sequence.editor=x status'
+wg_flip "rule 4 key interactive.diffFilter"    "$WGM" "$WGP" 'git -c interactive.diffFilter=x add -p'
+wg_flip "rule 4 key init.templateDir"          "$WGM" "$WGP" 'git -c init.templateDir=/tmp/t status'
+wg_flip "rule 4 key include.path"              "$WGM" "$WGP" 'git -c include.path=/tmp/x log'
+wg_mutant p4credgpg -e '/uploadpack\[\.\]packobjectshook/ s/return 1/return 0/'
+wg_flip "rule 4 key credential.helper"         "$WGM" "$WGP" 'git -c credential.helper=x push'
+wg_flip "rule 4 key gpg.program"               "$WGM" "$WGP" 'git -c gpg.program=x commit'
+wg_flip "rule 4 key uploadpack.packObjectsHook" "$WGM" "$WGP" 'git -c uploadpack.packObjectsHook=x fetch'
+wg_mutant p4imap -e '/imap\[\.\]tunnel/ s/return 1/return 0/'
+wg_flip "rule 4 key imap.tunnel"               "$WGM" "$WGP" 'git -c imap.tunnel=x status'
+wg_flip "rule 4 key web.browser"               "$WGM" "$WGP" 'git -c web.browser=x status'
+wg_flip "rule 4 key help.browser"              "$WGM" "$WGP" 'git -c help.browser=x status'
+wg_flip "rule 4 key instaweb.httpd"            "$WGM" "$WGP" 'git -c instaweb.httpd=x status'
+wg_mutant p4pager -e '/pager\[/ s/return 1/return 0/'
+wg_flip "rule 4 key pager.NAME"                "$WGM" "$WGP" 'git -c pager.log=x log'
+wg_mutant p4includeif -e '/includeif\[/ s/return 1/return 0/'
+wg_flip "rule 4 key includeIf.COND.path"       "$WGM" "$WGP" 'git -c includeIf.gitdir:/a/.path=/tmp/x log'
+wg_mutant p4textconv -e '/textconv|command/ s/return 1/return 0/'
+wg_flip "rule 4 key diff.NAME.textconv"        "$WGM" "$WGP" 'git -c diff.foo.textconv=x diff'
+wg_flip "rule 4 key diff.NAME.command"         "$WGM" "$WGP" 'git -c diff.foo.command=x diff'
+wg_mutant p4filter -e '/clean|smudge|process/ s/return 1/return 0/'
+wg_flip "rule 4 key filter.NAME.clean"         "$WGM" "$WGP" 'git -c filter.f.clean=x add .'
+wg_flip "rule 4 key filter.NAME.smudge"        "$WGM" "$WGP" 'git -c filter.f.smudge=x checkout .'
+wg_flip "rule 4 key filter.NAME.process"       "$WGM" "$WGP" 'git -c filter.f.process=x checkout .'
+wg_mutant p4merge -e '/merge\[/ s/return 1/return 0/'
+wg_flip "rule 4 key merge.NAME.driver"         "$WGM" "$WGP" 'git -c merge.m.driver=x checkout main'
+wg_mutant p4credname -e '\#helper\$/) return#s/return 1/return 0/'
+wg_flip "rule 4 key credential.NAME.helper"    "$WGM" "$WGP" 'git -c credential.https://h.helper=x push'
+wg_mutant p4gpgname -e '\#defaultkeycommand)\$/) return#s/return 1/return 0/'
+wg_flip "rule 4 key gpg.NAME.program"          "$WGM" "$WGP" 'git -c gpg.x.program=x commit'
+wg_mutant p4tool -e '/(difftool|mergetool)/ s/return 1/return 0/'
+wg_flip "rule 4 key difftool.NAME.cmd"         "$WGM" "$WGP" 'git -c difftool.d.cmd=x status'
+wg_flip "rule 4 key mergetool.NAME.path"       "$WGM" "$WGP" 'git -c mergetool.m.path=x status'
+wg_mutant p4guitool -e '/(guitool|trailer)/ s/return 1/return 0/'
+wg_flip "rule 4 key guitool.NAME.cmd"          "$WGM" "$WGP" 'git -c guitool.g.cmd=x status'
+wg_flip "rule 4 key trailer.NAME.command"      "$WGM" "$WGP" 'git -c trailer.t.command=x status'
+wg_mutant p4browser -e '/(browser|man)\[/ s/return 1/return 0/'
+wg_flip "rule 4 key browser.NAME.cmd"          "$WGM" "$WGP" 'git -c browser.b.cmd=x status'
+wg_flip "rule 4 key man.NAME.path"             "$WGM" "$WGP" 'git -c man.m.path=x status'
+wg_mutant p4submodule -e '/submodule\[/ s/return 1/return 0/'
+wg_flip "rule 4 key submodule.NAME.update"     "$WGM" "$WGP" 'git -c submodule.s.update=!x status'
+wg_mutant p4remote -e '/remote\[/ s/return 1/return 0/'
+wg_flip "rule 4 key remote.NAME.uploadpack"    "$WGM" "$WGP" 'git -c remote.o.uploadpack=x fetch'
+wg_flip "rule 4 key remote.NAME.vcs"           "$WGM" "$WGP" 'git -c remote.o.vcs=x fetch'
+wg_mutant p4tar -e '/tar\[/ s/return 1/return 0/'
+wg_flip "rule 4 key tar.NAME.command"          "$WGM" "$WGP" 'git -c tar.t.command=x archive HEAD'
+wg_mutant p4sendemail -e '/sendemail/ s/return 1/return 0/'
+wg_flip "rule 4 key sendemail.smtpServer"      "$WGM" "$WGP" 'git -c sendemail.smtpServer=x status'
+wg_flip "rule 4 key sendemail.NAME.toCmd"      "$WGM" "$WGP" 'git -c sendemail.me.toCmd=x status'
+# The routes that carry a key.
+wg_mutant p4cnext -e '/"git -c", (k + 1 != skipw)/ s/cfgarg(unq(w\[k + 1\])/cfgarg("x"/'
+wg_flip "rule 4 route: git -c NAME=VALUE (the next word)" "$WGM" "$WGP" 'git -c core.pager=less log'
+wg_mutant p4cattached -e '/"git -c", (k != skipw)/ s/cfgarg(CA_VAL/cfgarg("x"/'
+wg_flip "rule 4 route: git -cNAME=VALUE (attached)"       "$WGM" "$WGP" 'git -ccore.pager=less log'
+wg_mutant p4cenveq -e '/cfgarg(substr(u, 14)/ s/cfgarg(substr(u, 14)/cfgarg("x"/'
+wg_flip "rule 4 route: git --config-env=NAME=VAR"         "$WGM" "$WGP" 'git --config-env=core.pager=V log'
+wg_mutant p4cenvsp -e '/"git --config-env", (k + 1 != skipw)/ s/cfgarg(unq(w\[k + 1\])/cfgarg("x"/'
+wg_flip "rule 4 route: git --config-env NAME=VAR"         "$WGM" "$WGP" 'git --config-env core.pager=V log'
+wg_mutant p4clone -e '/"git clone --config", 1)/ s/cfgarg(.*, "git clone --config"/cfgarg("x", "git clone --config"/'
+wg_flip "rule 4 route: git clone --config NAME=VALUE"     "$WGM" "$WGP" 'git clone --config core.pager=x https://example.invalid/r.git'
+wg_flip "rule 4 route: git clone --config=NAME=VALUE"     "$WGM" "$WGP" 'git clone --config=core.pager=x https://example.invalid/r.git'
+wg_mutant p4cexp -e '/if (chk && k/ s/(chk &&/(0 \&\&/'
+wg_flip "rule 4: a -c key built from an expansion"        "$WGM" "$WGP" 'git clone --config "core.$k=x" https://example.invalid/r.git'
+wg_mutant p4cfgset -e '/if (cfgprog(l)) found/ s/cfgprog(l)/0/'
+wg_flip "rule 4 route: git config KEY VALUE"              "$WGM" "$WGP" 'git config core.pager less'
+wg_flip "rule 4 route: git config --global KEY VALUE"     "$WGM" "$WGP" 'git config --global core.pager less'
+wg_flip "rule 4 route: git config --file F KEY VALUE"     "$WGM" "$WGP" 'git config --file /tmp/c core.pager x'
+wg_flip "rule 4 route: git config --add KEY VALUE"        "$WGM" "$WGP" 'git config --add include.path /tmp/x'
+wg_flip "rule 4 route: git config set KEY VALUE"          "$WGM" "$WGP" 'git config set core.pager x'
+wg_flip "rule 4 route: git config KEY (no value)"         "$WGM" "$WGP" 'git config core.pager'
+wg_mutant p4cfgexp -e '/if (k != fnd && k < last/ s/k < last/0/'
+wg_flip "rule 4: git config with an expansion before the last operand" "$WGM" "$WGP" 'git config user.name "$k" x'
+wg_mutant p4edit -e '/if (l == "edit"/ s/.*/    if (0)/'
+wg_flip "rule 4 route: git config --edit"                 "$WGM" "$WGP" 'git config --edit'
+wg_flip "rule 4 route: git config -e"                     "$WGM" "$WGP" 'git config -e'
+wg_flip "rule 4 route: git config edit"                   "$WGM" "$WGP" 'git config edit'
+wg_mutant p4rename -e '/if (l == "rename-section"/ s/.*/    if (0)/'
+wg_flip "rule 4 route: git config --rename-section"       "$WGM" "$WGP" 'git config --rename-section user core'
+wg_flip "rule 4 route: git config rename-section"         "$WGM" "$WGP" 'git config rename-section a b'
+wg_mutant p4tmpl -e '/longopt(u, "template")/ s/longopt(u, "template")/0/'
+wg_flip "rule 4 route: git init --template="              "$WGM" "$WGP" 'git init --template=/tmp/t'
+wg_flip "rule 4 route: git init --template DIR"           "$WGM" "$WGP" 'git init --template /tmp/t'
+wg_flip "rule 4 route: git clone --template="             "$WGM" "$WGP" 'git clone --template=/tmp/t https://example.invalid/r.git'
+wg_flip "rule 4 route: git init --tem= (abbreviation)"    "$WGM" "$WGP" 'git init --tem=/tmp/t'
+# The variables. One mutant makes every name acceptable (envbad), one drops the VAR=value prefix read, one drops the read of
+# the operands of env and of export, declare, typeset, readonly and local.
+wg_mutant p4envbad -e 's/function envbad(nm) { return (/function envbad(nm) { return 0 \&\& (/'
+for wgv in GIT_EXTERNAL_DIFF GIT_SSH_COMMAND GIT_SSH GIT_PAGER PAGER GIT_EDITOR EDITOR VISUAL GIT_SEQUENCE_EDITOR GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GIT_TEMPLATE_DIR GIT_ASKPASS SSH_ASKPASS GIT_PROXY_COMMAND GIT_EXEC_PATH GIT_ALLOW_PROTOCOL LESSOPEN LESSCLOSE; do
+  wg_flip "rule 4 variable $wgv"                          "$WGM" "$WGP" "$wgv=less git status"
+done
+wg_mutant p4envpre -e 's/envassign(w\[j\],/envassign("X=1",/'
+wg_flip "rule 4 route: a VAR=value prefix"                "$WGM" "$WGP" 'EDITOR=vim git commit'
+wg_flip "rule 4 route: a VAR=value standing alone"        "$WGM" "$WGP" 'EDITOR=vim'
+wg_flip "rule 4 route: a second prefix"                   "$WGM" "$WGP" 'a=1 GIT_SSH_COMMAND=x git fetch'
+wg_mutant p4envops -e '/if (name == "env" || name == "export"/ s/.*/    x = 0/'
+wg_flip "rule 4 route: env VAR=value"                     "$WGM" "$WGP" 'env EDITOR=vim git commit'
+wg_flip "rule 4 route: env -i VAR=value"                  "$WGM" "$WGP" 'env -i EDITOR=vim git commit'
+wg_flip "rule 4 route: export VAR=value"                  "$WGM" "$WGP" 'export EDITOR=vim'
+wg_flip "rule 4 route: declare -x VAR=value"              "$WGM" "$WGP" 'declare -x EDITOR=vim'
+wg_flip "rule 4 route: typeset -x VAR=value"              "$WGM" "$WGP" 'typeset -x EDITOR=vim'
+wg_flip "rule 4 route: readonly VAR=value"                "$WGM" "$WGP" 'readonly EDITOR=vim'
+wg_flip "rule 4 route: local VAR=value"                   "$WGM" "$WGP" 'local EDITOR=vim'
+wg_mutant p4pageok -e '/if (!pl && (nm == "PAGER"/ s/!pl &&/1 \&\&/'
+wg_flip "rule 4: PAGER+=cat is an append, not cat"        "$WGM" "$WGP" 'PAGER+=cat git log'
+# Review 2.1. W-1: protocol.allow and protocol.NAME.allow (their own line in cfgprog), and the two sendemail keys added to
+# the sendemail line: p4sendemail2 deletes the line (so the new keys are pinned under it), p4sendemail3 deletes only the two
+# new names from it.
+wg_mutant p4protocol -e '/protocol\[\.\]/ s/return 1/return 0/'
+wg_flip "review 2.1 W-1 key protocol.allow"               "$WGM" "$WGP" 'git -c protocol.allow=always fetch origin'
+wg_flip "review 2.1 W-1 key protocol.NAME.allow"          "$WGM" "$WGP" 'git -c protocol.ext.allow=always fetch origin'
+wg_flip "review 2.1 W-1 key protocol.allow by git config" "$WGM" "$WGP" 'git config --global protocol.ext.allow always'
+wg_mutant p4sendemail2 -e '/sendemail/ s/return 1/return 0/'
+wg_flip "review 2.1 W-1 key sendemail.sendmailCmd"        "$WGM" "$WGP" 'git -c sendemail.sendmailCmd=x status'
+wg_flip "review 2.1 W-1 key sendemail.NAME.headerCmd"     "$WGM" "$WGP" 'git -c sendemail.me.headerCmd=x status'
+wg_mutant p4sendemail3 -e '/sendemail/ s/|sendmailcmd|headercmd//'
+wg_flip "review 2.1 W-1 sendmailCmd and headerCmd named in the sendemail line (sendmailCmd)" "$WGM" "$WGP" 'git -c sendemail.sendmailCmd=x status'
+wg_flip "review 2.1 W-1 sendmailCmd and headerCmd named in the sendemail line (headerCmd)"   "$WGM" "$WGP" 'git config sendemail.headerCmd x'
+# W-1 variables: the p4envbad mutant above makes every name acceptable, and the loop over the names covers the new three.
+# W-5: an element assignment, NAME[SUBSCRIPT]=value, judged by envassign for the variables of rule 4.
+wg_mutant p4subscript -e '/by an array subscript/ s/found(/x = (/'
+wg_flip "review 2.1 W-5 zsh subscript EDITOR[1,-1]=x"     "$WGM" "$WGP" 'EDITOR[1,-1]=/tmp/x; git commit'
+wg_flip "review 2.1 W-5 bash element EDITOR[0]=x prefix"  "$WGM" "$WGP" 'EDITOR[0]=x git commit'
+wg_flip "review 2.1 W-5 element after export"             "$WGM" "$WGP" 'export EDITOR[0]=x'
+wg_flip "review 2.1 W-5 GIT_SSH_COMMAND[0]=x"             "$WGM" "$WGP" 'GIT_SSH_COMMAND[0]=x git fetch'
+# C-1 and W-2: a read flag counts only before the first operand of git config. Three mutants, one per part of cfgread: the
+# first-operand stop, the -- rule, and the skipped argument of -f, --file, --blob and the other options that take one.
+# (Since review 2.2 CR-1 the first-operand stop is a break; the mutant turns it into a continue, so a flag after the key counts.
+# The unknown-option rule would refuse a flag such as --add before the key in the mutant too, so no --add case is used here.)
+wg_mutant cfgreadpos -e 's#if (u !~ /^-\./) break#if (u !~ /^-\./) continue#'
+wg_flip "review 2.1 C-1 core.fsmonitor with --get after the key"  "$WGM" "$WGP" 'git config --global core.fsmonitor /tmp/x --get'
+wg_flip "review 2.1 C-1 core.pager with --list after the key"     "$WGM" "$WGP" 'git config core.pager x --list'
+wg_flip "review 2.1 C-1 core.pager with -l after the key"         "$WGM" "$WGP" 'git config core.pager x -l'
+wg_flip "review 2.1 C-1 core.pager with --unset after the key"    "$WGM" "$WGP" 'git config core.pager x --unset'
+wg_flip "review 2.1 C-1 include.path with --get-all after the key" "$WGM" "$WGP" 'git config --global include.path /tmp/x --get-all'
+wg_flip "review 2.1 C-1 --file F, the key, then --get"            "$WGM" "$WGP" 'git config --file /tmp/c core.pager x --get'
+wg_flip "review 2.1 C-1 --system scope, then --get-regexp"        "$WGM" "$WGP" 'git config --system core.editor vim --get-regexp'
+wg_flip "review 2.1 W-2 alias with --get after the key"           "$WGM" "$WGP" "git config alias.x '!sh -c x' --get"
+wg_flip "review 2.1 W-2 alias with --list after the key"          "$WGM" "$WGP" 'git config --global alias.x log --list'
+wg_flip "review 2.1 W-2 a .git path with --get after the key"     "$WGM" "$WGP" 'git config --file .git/config user.name x --get'
+# The -- rule: the mutant skips -- as a flag, so the read flag after it counts (without it, -- would be an unknown option
+# and end the read anyway).
+wg_mutant cfgreaddd -e 's#if (u == "--") return 0#if (u == "--") continue#'
+wg_flip "review 2.1 C-1 a read flag after -- is an operand"       "$WGM" "$WGP" 'git config -- --get core.pager'
+wg_mutant cfgreadarg -e '/u == "--blob"/ s/{ k++; continue }/{ continue }/'
+wg_flip "review 2.1 C-1 --file takes --get as its argument"       "$WGM" "$WGP" 'git config --file --get core.pager x'
+wg_flip "review 2.1 C-1 --type takes --list as its argument"      "$WGM" "$WGP" 'git config --type --list core.pager x'
+# Review 2.2 CR-1: a cancelled read flag, an abbreviation or an unknown option before the first operand ends the read. The
+# mutant lets an option that is not on the allowlist be skipped, as the code did before; every negation then reads as a read.
+wg_mutant cfgreadunk -e '/Any other option word could cancel/{n;s/return 0/continue/;}'
+for wgp2 in "--get --no-get" "--list --no-list" "-l --no-list" "--unset --no-unset" "--get-all --no-get-all" "--get-regexp --no-get-r" "--get --no-includes" "--get --frobnicate"; do
+  wg_flip "review 2.2 CR-1 rule 4: git config $wgp2 core.fsmonitor /tmp/x"     "$WGM" "$WGP" "git config $wgp2 core.fsmonitor /tmp/x"
+  wg_flip "review 2.2 CR-1 alias rule: git config $wgp2 alias.x"               "$WGM" "$WGP" "git config $wgp2 alias.x '!sh -c x'"
+  wg_flip "review 2.2 CR-1 .git path rule: git config --file .git/config $wgp2" "$WGM" "$WGP" "git config --file .git/config $wgp2 user.name x"
+done
+# Review 2.2 CR-1: two different read flags before the first operand end the read. The mutant deletes the comparison.
+wg_mutant cfgreadmix -e 's/if (act != "" && act != u) return 0/x = 0/'
+for wgp2 in "--get --list" "--list --unset" "--get --get-all" "-l --unset"; do
+  wg_flip "review 2.2 CR-1 rule 4: git config $wgp2 core.fsmonitor /tmp/x"     "$WGM" "$WGP" "git config $wgp2 core.fsmonitor /tmp/x"
+  wg_flip "review 2.2 CR-1 alias rule: git config $wgp2 alias.x"               "$WGM" "$WGP" "git config $wgp2 alias.x '!sh -c x'"
+  wg_flip "review 2.2 CR-1 .git path rule: git config --file .git/config $wgp2" "$WGM" "$WGP" "git config --file .git/config $wgp2 user.name x"
+done
+# Review 2.2 CR-1: the allowlist itself. The mutant makes every allowlisted option end the read, so a read that uses one is
+# refused in it and passes in the real guard.
+wg_mutant cfgreadallow -e 's/u == "-z") continue/u == "-z") return 0/'
+expect ALLOW "real guard: git config --show-origin --get core.pager passes"      "$WGUARD" "$(wg_bash 'git config --show-origin --get core.pager' "$WGP")"
+expect DENY  "allowlist deleted: git config --show-origin --get core.pager is refused" "$WGM" "$(wg_bash 'git config --show-origin --get core.pager' "$WGP")"
+expect ALLOW "real guard: git config --null --get-all core.pager passes"         "$WGUARD" "$(wg_bash 'git config --null --get-all core.pager' "$WGP")"
+expect DENY  "allowlist deleted: git config --null --get-all core.pager is refused" "$WGM" "$(wg_bash 'git config --null --get-all core.pager' "$WGP")"
+# C-2: the word test on the fail-closed path. The mutant deletes the call, so a command the scanner does not read passes.
+wg_mutant failgit -e 's/if raw_gitprog "\$fs_text" "\$3"; then/if false; then/'
+MUT_GP="$WGM"
+expect ALLOW "rule deleted, a 200 KB git -c core.pager=less passes"       "$MUT_GP" "$(wg_bigjson "$WGBIGD/g1.txt" "$WGP")"
+expect ALLOW "rule deleted, a 200 KB EDITOR=vim prefix passes"            "$MUT_GP" "$(wg_bigjson "$WGBIGD/g2.txt" "$WGP")"
+expect ALLOW "rule deleted, a 200 KB export PAGER=less passes"            "$MUT_GP" "$(wg_bigjson "$WGBIGD/g3.txt" "$WGP")"
+expect ALLOW "rule deleted, a 200 KB git --config-env passes"             "$MUT_GP" "$(wg_bigjson "$WGBIGD/g4.txt" "$WGP")"
+expect ALLOW "rule deleted, a 200 KB git -qc passes"                      "$MUT_GP" "$(wg_bigjson "$WGBIGD/g5.txt" "$WGP")"
+expect ALLOW "rule deleted, a 200 KB GIT_ALLOW_PROTOCOL prefix passes"    "$MUT_GP" "$(wg_bigjson "$WGBIGD/g11.txt" "$WGP")"
+expect ALLOW "rule deleted, a 200 KB PAGER=cat git log passes"            "$MUT_GP" "$(wg_bigjson "$WGBIGD/g7.txt" "$WGP")"
 # Syntax the scanner does not read, in a command that names no .git (W1). The mutant restores the old early exit.
 wg_mutant untrig -e 's#if (trig == "") { unread = 1; return }#if (trig == "") { print "OK"; exit }#'
 wg_flip "heredoc, redirect through a symlink" "$WGM" "$WGP" "cat > link/pre-commit <<'EOF'"
@@ -5141,7 +6231,8 @@ wg_mutant pathbound -e 's/^  if \[ "\${#ig}" -gt 4096 \]; then/  if false; then/
 wg_flip_file "Write to a path over 4096 bytes"         "$WGM" Write "$WGP/$(wg_rep a 5000)" "$WGP"
 wg_flip_file "Write to a path of 200 components"       "$WGM" Write "$WGP/$(wg_rep 'a/' 200)x" "$WGP"
 # W4: --output abbreviations trigger a full read (a runner with one is refused), other --out words do not.
-wg_mutant outtrig -e 's#if (tl ~ /(^|\[ \\t;|&(\])--out(p|pu|put)?(\$|\[= \\t;|&)\])/) return#if (0) return#'
+# Step 4.1 added a newline, a backtick and < > to the word edges (a . below stands for the backtick).
+wg_mutant outtrig -e 's#if (tl ~ /(^|\[ \\t\\n;|&(.\])--out(p|pu|put)?(\$|\[= \\t\\n;|&).<>\])/) return#if (0) return#'
 wg_flip "sh x --output y (a runner with the --output trigger)" "$WGM" "$WGP" 'sh x --output y'
 
 echo "== write-guard.sh: jq absent from PATH (fails closed for a call that could hold a risk)"
@@ -5181,6 +6272,13 @@ expect_raw ALLOW "no jq: control, the same Write path with a plain a in place of
 expect_raw ALLOW "no jq: a non-Bash tool with quotes in its content passes" "$WGUARD" '{"tool_name":"Write","tool_input":{"file_path":"/p/a.txt","content":"say \"hi\""}}'
 expect ALLOW "no jq: ls src passes with a note"         "$WGUARD" "$(wg_bash 'ls src' "$WGP")"
 expect ALLOW "no jq: git log --oneline passes"          "$WGUARD" "$(wg_bash 'git log --oneline' "$WGP")"
+# Review 2.1 C-2: without jq the command is read from the JSON text, and rule 4 by the word test (raw_gitprog).
+expect DENY  "no jq: git -c core.pager=less log (rule 4)"      "$WGUARD" "$(wg_bash 'git -c core.pager=less log' "$WGP")"
+expect DENY  "no jq: git --config-env core.pager=V log (rule 4)" "$WGUARD" "$(wg_bash 'git --config-env core.pager=V log' "$WGP")"
+expect DENY  "no jq: EDITOR=vim git commit (rule 4)"           "$WGUARD" "$(wg_bash 'EDITOR=vim git commit' "$WGP")"
+expect DENY  "no jq: export PAGER=less (rule 4)"               "$WGUARD" "$(wg_bash 'export PAGER=less' "$WGP")"
+expect DENY  "no jq: git status; git log -c, the -c is the last word before the JSON quote (read as a blank)" "$WGUARD" "$(wg_bash 'git status; git log -c' "$WGP")"
+expect ALLOW "no jq: git log --stat passes (rule 4 word test control)" "$WGUARD" "$(wg_bash 'git log --stat' "$WGP")"
 expect ALLOW "no jq: Write to .github/ci.yml passes (.github is not .git)" "$WGUARD" "$(wg_file Write "$WGP/.github/workflows/ci.yml" "$WGP")"
 expect ALLOW "no jq: Write to src/a.js passes"          "$WGUARD" "$(wg_file Write "$WGP/src/a.js" "$WGP")"
 # W1 (senior fix round 1): the git config files outside a repository are risky text for the no-jq test as well.
@@ -5210,6 +6308,9 @@ expect ALLOW "rule deleted, no jq: cp into .git/hooks passes"    "$MUT_FS" "$(wg
 expect ALLOW "rule deleted, no jq: find -delete passes"          "$MUT_FS" "$(wg_bash 'find . -delete' "$WGP")"
 expect ALLOW "rule deleted, no jq: git log --output= passes"     "$MUT_FS" "$(wg_bash 'git log --output=x' "$WGP")"
 expect ALLOW "rule deleted, no jq: Write to .git/hooks passes"   "$MUT_FS" "$(wg_file Write "$WGP/.git/hooks/pre-push" "$WGP")"
+expect ALLOW "rule 4 word test deleted, no jq: git -c core.pager=less log passes" "$MUT_GP" "$(wg_bash 'git -c core.pager=less log' "$WGP")"
+expect ALLOW "rule 4 word test deleted, no jq: EDITOR=vim git commit passes"      "$MUT_GP" "$(wg_bash 'EDITOR=vim git commit' "$WGP")"
+expect ALLOW "rule 4 word test deleted, no jq: git status; git log -c passes"     "$MUT_GP" "$(wg_bash 'git status; git log -c' "$WGP")"
 RUN_PATH=""
 
 echo "== write-guard.sh: awk absent or failing (fails closed for a call that could hold a risk)"
@@ -5234,6 +6335,39 @@ expect DENY  "failing awk: cp into .git/hooks"          "$WGUARD" "$(wg_bash 'cp
 expect DENY  "failing awk: find -delete"                "$WGUARD" "$(wg_bash 'find . -delete' "$WGP")"
 expect ALLOW "failing awk: ls src passes with a note"   "$WGUARD" "$(wg_bash 'ls src' "$WGP")"
 expect ALLOW "failing awk: git status passes with a note" "$WGUARD" "$(wg_bash 'git status' "$WGP")"
+# The fail-closed path is not narrowed (raw_risky, mission 2026-12-17-git-config-exec-routes-2, step 3): with awk failing, any
+# find action word still refuses, whichever word is the command word. Pinned so the header and the code agree.
+expect DENY  "failing awk: grep -n -- -ok file is still refused (the raw text test is not narrowed)" "$WGUARD" "$(wg_bash 'grep -n -- -ok file' "$WGP")"
+expect DENY  "failing awk: echo -delete is still refused (not narrowed)" "$WGUARD" "$(wg_bash 'echo -delete' "$WGP")"
+# Review 2.1 C-2: when awk fails, rule 4 is read by the word test (raw_gitprog), as for a command over 32768 bytes.
+expect DENY  "failing awk: git -c core.pager=less log (rule 4)"        "$WGUARD" "$(wg_bash 'git -c core.pager=less log' "$WGP")"
+expect DENY  "failing awk: git -ccore.fsmonitor=x status (rule 4)"     "$WGUARD" "$(wg_bash 'git -ccore.fsmonitor=x status' "$WGP")"
+expect DENY  "failing awk: git --config-env core.pager=V log (rule 4)" "$WGUARD" "$(wg_bash 'git --config-env core.pager=V log' "$WGP")"
+expect DENY  "failing awk: EDITOR=vim git commit (rule 4)"             "$WGUARD" "$(wg_bash 'EDITOR=vim git commit' "$WGP")"
+expect DENY  "failing awk: export PAGER=less (rule 4)"                 "$WGUARD" "$(wg_bash 'export PAGER=less' "$WGP")"
+expect DENY  "failing awk: GIT_SSH_COMMAND=x git fetch (rule 4)"       "$WGUARD" "$(wg_bash 'GIT_SSH_COMMAND=x git fetch' "$WGP")"
+expect DENY  "failing awk: LESSOPEN=x git log (rule 4)"                "$WGUARD" "$(wg_bash 'LESSOPEN=x git log' "$WGP")"
+expect_reason "over-refusal pinned: failing awk, PAGER=cat git log (review 2.2 WR-1)" "$WGUARD" "$(wg_bash 'PAGER=cat git log' "$WGP")" "could set a program-running git setting (rule 4)"
+# Review 2.2 WR-2: the variable list of the fail-closed path (RAW_GITVARS) and the scanner list (BADENV) must hold the same
+# names, and every name is refused on the fail-closed path. The names are read from the hook file itself.
+wg_envlists_same() {
+  wgr="$(sed -n 's/^RAW_GITVARS="\(.*\)"$/\1/p' "$1" | tr ' ' '\n' | sort)"
+  wgb="$(sed -n 's/^  split("\(GIT_EXTERNAL_DIFF [^"]*\)", a, " ")$/\1/p' "$1" | tr ' ' '\n' | sort)"
+  [ -n "$wgr" ] && [ "$wgr" = "$wgb" ]
+}
+if wg_envlists_same "$WGUARD"; then
+  PASS=$((PASS + 1))
+  printf 'ok    RAW_GITVARS and BADENV hold the same variable names (review 2.2 WR-2)\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL  RAW_GITVARS and BADENV differ, or one of them could not be read (review 2.2 WR-2)\n'
+fi
+for wgv in $(sed -n 's/^  split("\(GIT_EXTERNAL_DIFF [^"]*\)", a, " ")$/\1/p' "$WGUARD"); do
+  expect DENY  "failing awk: $wgv=x git log (fail-closed variable list, review 2.2 WR-2)" "$WGUARD" "$(wg_bash "$wgv=x git log" "$WGP")"
+done
+expect ALLOW "failing awk: git log --oneline passes with a note"       "$WGUARD" "$(wg_bash 'git log --oneline' "$WGP")"
+expect ALLOW "failing awk: git log --stat passes with a note"          "$WGUARD" "$(wg_bash 'git log --stat' "$WGP")"
+expect ALLOW "failing awk: git diff HEAD~1 passes with a note"         "$WGUARD" "$(wg_bash 'git diff HEAD~1' "$WGP")"
 # C1: when awk fails, a command that could name .git by any spelling the scanner reads is still refused.
 expect DENY  "failing awk: cp into a quoted .g\"i\"t"   "$WGUARD" "$(wg_bash 'cp evil.cfg .g"i"t/config' "$WGP")"
 expect DENY  "failing awk: cp into a single-quoted .g'i't" "$WGUARD" "$(wg_bash "cp evil.cfg .g'i't/config" "$WGP")"
@@ -5273,6 +6407,20 @@ expect ALLOW "strict rule deleted, failing awk: ls .[z-a]; cp into .gi[t] passes
 expect ALLOW "strict rule deleted, failing awk: a redirect through a symlink passes" "$WGM" "$(wg_bash 'echo x > link/pre-commit' "$WGP")"
 wg_mutant cwdfail -e 's/if \[ "\${CWDGIT:-0}" = 1 \]; then/if false; then/' -e 's/if raw_shell_meta "\$fs_text" "\$3"; then/if false; then/'
 expect ALLOW "cwd rule deleted, failing awk: cp with the cwd inside .git/hooks passes" "$WGM" "$(wg_bash 'cp evil pre-commit; ls .[z-a]' "$WGP/.git/hooks")"
+expect ALLOW "rule 4 word test deleted, failing awk: git -c core.pager=less log passes" "$MUT_GP" "$(wg_bash 'git -c core.pager=less log' "$WGP")"
+expect ALLOW "rule 4 word test deleted, failing awk: EDITOR=vim git commit passes"      "$MUT_GP" "$(wg_bash 'EDITOR=vim git commit' "$WGP")"
+expect ALLOW "rule 4 word test deleted, failing awk: export PAGER=less passes"          "$MUT_GP" "$(wg_bash 'export PAGER=less' "$WGP")"
+# Review 2.2 WR-2: a name dropped from RAW_GITVARS alone lets that variable through on the fail-closed path, and the list
+# check sees the two lists differ.
+wg_mutant rawvar -e '/^RAW_GITVARS=/ s/ LESSCLOSE"$/"/'
+expect ALLOW "RAW_GITVARS without LESSCLOSE, failing awk: LESSCLOSE=x git log passes" "$WGM" "$(wg_bash 'LESSCLOSE=x git log' "$WGP")"
+if wg_envlists_same "$WGM"; then
+  FAIL=$((FAIL + 1))
+  printf 'FAIL  RAW_GITVARS without LESSCLOSE: the list check did not see the difference\n'
+else
+  PASS=$((PASS + 1))
+  printf 'ok    RAW_GITVARS without LESSCLOSE: the list check sees the difference\n'
+fi
 RUN_PATH=""
 echo "== write-guard.sh: the scanner under each awk that is installed (gawk, mawk, busybox, the one-true-awk)"
 # wg_awk_run <label> <awk binary>: the guard runs with a PATH whose awk is the named binary. Skipped, with a message, when
@@ -5375,6 +6523,203 @@ wg_awk_run() {
   expect DENY  "[$wal] relative cd next to read -a with an expansion" "$WGUARD" "$(wg_bash 'cd src && read -a "$v"' "$WGP")"
   expect DENY  "[$wal] source next to a ~ target"               "$WGUARD" "$(wg_bash 'source ./env.sh; cp x ~/f' "$WGP")"
   expect DENY  "[$wal] \${x:1} next to a ~ target"              "$WGUARD" "$(wg_bash 'echo "${x:1}"; cp x ~/f' "$WGP")"
+  # Rule 4 (program-running git configuration), under each awk.
+  expect DENY  "[$wal] git -c core.pager=less"                  "$WGUARD" "$(wg_bash 'git -c core.pager=less log' "$WGP")"
+  expect DENY  "[$wal] git -c core.pager=cat (the value is not read)" "$WGUARD" "$(wg_bash 'git -c core.pager=cat log' "$WGP")"
+  expect DENY  "[$wal] git -c CORE.SSHCOMMAND (any letter case)" "$WGUARD" "$(wg_bash 'git -c CORE.SSHCOMMAND=x fetch' "$WGP")"
+  expect DENY  "[$wal] git -ccore.fsmonitor attached"           "$WGUARD" "$(wg_bash 'git -ccore.fsmonitor=x status' "$WGP")"
+  expect DENY  "[$wal] git --config-env=core.pager=V"           "$WGUARD" "$(wg_bash 'git --config-env=core.pager=V log' "$WGP")"
+  expect DENY  "[$wal] git clone --config core.pager=x"         "$WGUARD" "$(wg_bash 'git clone --config core.pager=x https://example.invalid/r.git' "$WGP")"
+  expect DENY  "[$wal] git config --global core.editor"         "$WGUARD" "$(wg_bash 'git config --global core.editor vim' "$WGP")"
+  expect DENY  "[$wal] git config --add include.path"           "$WGUARD" "$(wg_bash 'git config --add include.path /tmp/x' "$WGP")"
+  expect DENY  "[$wal] git config diff.foo.textconv"            "$WGUARD" "$(wg_bash 'git config diff.foo.textconv x' "$WGP")"
+  expect DENY  "[$wal] git config --edit"                       "$WGUARD" "$(wg_bash 'git config --global --edit' "$WGP")"
+  expect DENY  "[$wal] git config --rename-section"             "$WGUARD" "$(wg_bash 'git config --rename-section user core' "$WGP")"
+  expect DENY  "[$wal] git init --template="                    "$WGUARD" "$(wg_bash 'git init --template=/tmp/t' "$WGP")"
+  expect DENY  "[$wal] git clone --tem="                        "$WGUARD" "$(wg_bash 'git clone --tem=/tmp/t https://example.invalid/r.git' "$WGP")"
+  expect DENY  "[$wal] EDITOR=vim prefix"                       "$WGUARD" "$(wg_bash 'EDITOR=vim git commit' "$WGP")"
+  expect DENY  "[$wal] env GIT_SSH_COMMAND="                    "$WGUARD" "$(wg_bash 'env GIT_SSH_COMMAND=x git fetch' "$WGP")"
+  expect DENY  "[$wal] env -S with EDITOR="                     "$WGUARD" "$(wg_bash "env -S 'EDITOR=vim git commit'" "$WGP")"
+  expect DENY  "[$wal] export GIT_EXTERNAL_DIFF="               "$WGUARD" "$(wg_bash 'export GIT_EXTERNAL_DIFF=x' "$WGP")"
+  expect DENY  "[$wal] declare -x PAGER=less"                   "$WGUARD" "$(wg_bash 'declare -x PAGER=less' "$WGP")"
+  expect DENY  "[$wal] PAGER+=cat (an append)"                  "$WGUARD" "$(wg_bash 'PAGER+=cat git log' "$WGP")"
+  # Review 2.1: a read flag after the key, protocol.allow, GIT_ALLOW_PROTOCOL and an element assignment, under each awk.
+  expect DENY  "[$wal] git config --global core.fsmonitor /tmp/x --get" "$WGUARD" "$(wg_bash 'git config --global core.fsmonitor /tmp/x --get' "$WGP")"
+  expect DENY  "[$wal] git config alias.x VALUE --get"          "$WGUARD" "$(wg_bash "git config alias.x '!sh -c x' --get" "$WGP")"
+  expect DENY  "[$wal] git config -- --get core.pager"          "$WGUARD" "$(wg_bash 'git config -- --get core.pager' "$WGP")"
+  expect DENY  "[$wal] git config --file --get core.pager x"    "$WGUARD" "$(wg_bash 'git config --file --get core.pager x' "$WGP")"
+  expect DENY  "[$wal] git -c protocol.ext.allow=always fetch"  "$WGUARD" "$(wg_bash 'git -c protocol.ext.allow=always fetch origin' "$WGP")"
+  expect DENY  "[$wal] GIT_ALLOW_PROTOCOL=ext prefix"           "$WGUARD" "$(wg_bash 'GIT_ALLOW_PROTOCOL=ext git fetch origin' "$WGP")"
+  expect DENY  "[$wal] LESSOPEN=x prefix"                       "$WGUARD" "$(wg_bash 'LESSOPEN=x git log' "$WGP")"
+  expect DENY  "[$wal] EDITOR[1,-1]=x element assignment"       "$WGUARD" "$(wg_bash 'EDITOR[1,-1]=/tmp/x; git commit' "$WGP")"
+  expect ALLOW "[$wal] git config --type bool --get core.pager" "$WGUARD" "$(wg_bash 'git config --type bool --get core.pager' "$WGP")"
+  expect ALLOW "[$wal] git config --file F --get core.pager"    "$WGUARD" "$(wg_bash 'git config --file /tmp/c --get core.pager' "$WGP")"
+  expect ALLOW "[$wal] git config --get core.pager"             "$WGUARD" "$(wg_bash 'git config --get core.pager' "$WGP")"
+  expect ALLOW "[$wal] git config --list"                       "$WGUARD" "$(wg_bash 'git config --list' "$WGP")"
+  expect ALLOW "[$wal] git config get core.pager"               "$WGUARD" "$(wg_bash 'git config get core.pager' "$WGP")"
+  expect ALLOW "[$wal] git config --unset core.pager"           "$WGUARD" "$(wg_bash 'git config --unset core.pager' "$WGP")"
+  expect ALLOW "[$wal] git config user.name x"                  "$WGUARD" "$(wg_bash 'git config user.name x' "$WGP")"
+  expect ALLOW "[$wal] git -c core.abbrev=8 log"                "$WGUARD" "$(wg_bash 'git -c core.abbrev=8 log' "$WGP")"
+  expect ALLOW "[$wal] git --no-pager log"                      "$WGUARD" "$(wg_bash 'git --no-pager log' "$WGP")"
+  expect ALLOW "[$wal] git init"                                "$WGUARD" "$(wg_bash 'git init newdir' "$WGP")"
+  expect ALLOW "[$wal] GIT_PAGER=cat"                           "$WGUARD" "$(wg_bash 'GIT_PAGER=cat git log' "$WGP")"
+  expect ALLOW "[$wal] PAGER="                                  "$WGUARD" "$(wg_bash 'PAGER= git log' "$WGP")"
+  expect ALLOW "[$wal] PAGER=cat"                               "$WGUARD" "$(wg_bash 'PAGER=cat git log' "$WGP")"
+  expect ALLOW "[$wal] unset EDITOR"                            "$WGUARD" "$(wg_bash 'unset EDITOR' "$WGP")"
+  expect ALLOW "[$wal] env -u EDITOR"                           "$WGUARD" "$(wg_bash 'env -u EDITOR git log' "$WGP")"
+  expect ALLOW "[$wal] a commit message quoting a key"          "$WGUARD" "$(wg_bash "git commit -m 'git -c core.pager=less and EDITOR=vim'" "$WGP")"
+  # Review 2.2 CR-1: a read flag cancelled by a negation, a mix of two read flags, an abbreviation or an unknown option before
+  # the first operand ends the read, so the command is judged as a set: by rule 4, by the alias rule and by the .git path rule.
+  for wgp2 in "--get --no-get" "--list --no-list" "-l --no-list" "--unset --no-unset" "--get-all --no-get-all" "--get-regexp --no-get-r" "--get --no-includes" "--get --frobnicate" "--get --list" "--list --unset" "--get --get-all" "-l --unset"; do
+    expect DENY  "[$wal] git config $wgp2 core.fsmonitor /tmp/x (rule 4)"      "$WGUARD" "$(wg_bash "git config $wgp2 core.fsmonitor /tmp/x" "$WGP")"
+    expect DENY  "[$wal] git config $wgp2 alias.x (alias rule)"                "$WGUARD" "$(wg_bash "git config $wgp2 alias.x '!sh -c x'" "$WGP")"
+    expect DENY  "[$wal] git config --file .git/config $wgp2 (.git path rule)" "$WGUARD" "$(wg_bash "git config --file .git/config $wgp2 user.name x" "$WGP")"
+  done
+  expect DENY  "[$wal] git config --get --no-get core.pager (key only)"       "$WGUARD" "$(wg_bash 'git config --get --no-get core.pager' "$WGP")"
+  expect DENY  "[$wal] git config --global --get --no-get core.fsmonitor /tmp/x" "$WGUARD" "$(wg_bash 'git config --global --get --no-get core.fsmonitor /tmp/x' "$WGP")"
+  # The read forms on the allowlist still pass.
+  for wgo in "--global" "--system" "--local" "--worktree" "--show-origin" "--show-scope" "--null" "-z" "--name-only" "--includes" "--fixed-value" "--bool" "--int" "--bool-or-int" "--path" "--expiry-date" "--type bool" "--default x" "--comment c" "--blob HEAD:c" "-f /tmp/c" "--file /tmp/c" "--value v"; do
+    expect ALLOW "[$wal] git config $wgo --get core.pager"                     "$WGUARD" "$(wg_bash "git config $wgo --get core.pager" "$WGP")"
+  done
+  expect ALLOW "[$wal] git config --get --get core.pager (the same flag twice)" "$WGUARD" "$(wg_bash 'git config --get --get core.pager' "$WGP")"
+  expect ALLOW "[$wal] git config -l --list (the same action in two spellings)" "$WGUARD" "$(wg_bash 'git config -l --list' "$WGP")"
+  expect ALLOW "[$wal] git config --show-scope --show-origin --get-all core.pager" "$WGUARD" "$(wg_bash 'git config --show-scope --show-origin --get-all core.pager' "$WGP")"
+  expect ALLOW "[$wal] git config --name-only --get-regexp pager"             "$WGUARD" "$(wg_bash 'git config --name-only --get-regexp pager' "$WGP")"
+  expect ALLOW "[$wal] git config --global --unset core.pager"                "$WGUARD" "$(wg_bash 'git config --global --unset core.pager' "$WGP")"
+  # Review 2.2 SG-2, SG-3: a single-key read with a type or origin option, and an expansion before the first operand, are read
+  # as sets and refused (over-refusals, named in the header).
+  expect DENY  "[$wal] git config --show-origin core.pager (single-key read)" "$WGUARD" "$(wg_bash 'git config --show-origin core.pager' "$WGP")"
+  expect DENY  "[$wal] git config --type bool core.pager (single-key read)"   "$WGUARD" "$(wg_bash 'git config --type bool core.pager' "$WGP")"
+  expect DENY  "[$wal] git config \"\$scope\" --get core.pager"                 "$WGUARD" "$(wg_bash 'git config "$scope" --get core.pager' "$WGP")"
+  # The cases of step 2.11 (review 2.10: option clusters with digits, set -A and +A, chdir read as cd), which review 2.12 found
+  # in the default awk only, and the KSH_ARRAYS and find-narrowing cases of mission 2026-12-17-git-config-exec-routes-2 step 3.
+  # They run in TLC3 (its h and sub/h are symlinks into .git/hooks), as in the default-awk block. The mutation controls stay
+  # in the default-awk block; here the refusals and the passes are checked under each awk.
+  for cdv in 'setopt -0T; cd hk' 'set -1T; cd hk' 'unsetopt +2T; cd hk' "setopt -0m 'cd*'; cd hk" 'setopt -%T; cd hk' 'setopt -0T; chdir hk' \
+             'set -A options "$k" on; cd hk' 'set +A options "$k" on; cd hk' 'set -Aoptions autocd on; cd hk' 'set -sAoptions autocd on; cd hk' \
+             "set -A 'options' \"\$k\" on; cd hk" 'set -A opt\ions "$k" on; cd hk' 'set -e -A options "$k" on; cd hk' 'set -A options autocd on; chdir hk' \
+             'set -A "$n" "$k" on; cd hk' 'set -ATargets x; cd hk' \
+             'chdir .git/hooks && cp x pre-commit' 'command chdir .git/hooks && cp x pre-commit' 'builtin chdir .git/hooks && cp x pre-commit' \
+             'eval chdir ~bob && cp x y' 'v=PWD; read "$v" < f; chdir sub' 'source ./env.sh; chdir ~/x' 'source ./env.sh; chdir -' \
+             'HOME=/p/.git/hooks; chdir; cp x pre-commit' 'chdir ~bob && cp x y' 'setopt cdablevars; chdir hk' \
+             'setopt ksh_arrays; set -A a -T; cd hk' 'set -A a -T; cd hk' 'set +A a -T; cd hk' 'set -A a -1T; cd hk' 'set -A a -sT; cd hk' \
+             'set -Aa -T; cd hk' 'set -sAa -T; cd hk' 'set -Aa x -T; cd hk' 'set -A a x y z -T; cd hk' 'set +A a x y -0T; cd hk' \
+             'set -A a x -- y -T; cd hk' 'set -A a x -A options y on; cd hk' 'set -A a x -o "$o"; cd hk' \
+             'set -A a -T$x; cd hk' 'set -A a -T"$x"; cd hk' 'set -A a -$x; cd hk' 'set -A a +T*; cd hk' \
+             'v=-T; setopt ksh_arrays; set -A a $v; cd hk' 'set -A arr "$@"; cd hk' 'set -A a x "$v" y; cd hk'; do
+    expect DENY  "[$wal] cdable_vars: $cdv" "$WGUARD" "$(wg_bash "$cdv" "$TLC3")"
+  done
+  for cdv in 'setopt -0T' 'set -A options "$k" on' 'set -A arr a b; cd hk' 'set -A arr "$@"' 'set -euo pipefail; cd x' \
+             'chdir /tmp && ls' 'chdir sub && export X=1 && make' 'chdir ~/x && export X=1' 'echo chdir' \
+             'set -A a x y; cd hk' 'set -A a -x y; cd hk' 'set -Aa x y; cd hk' 'set -A a x -- y; cd hk' \
+             'setopt ksh_arrays; set -A a -T' 'set -- -T; cd hk' 'setopt autocd; cd x' 'set -e; cd x'; do
+    expect ALLOW "[$wal] cdable_vars passes: $cdv" "$WGUARD" "$(wg_bash "$cdv" "$TLC3")"
+  done
+  # The reasons pinned in the default-awk block for step 2.11 and step 4.1 (review 4 S-2), checked under each awk.
+  expect_reason "[$wal] refusal names setopt -0m" "$WGUARD" "$(wg_bash "setopt -0m 'cd*'; cd hk" "$TLC3")" "setopt -0m (option names read as patterns)"
+  expect_reason "[$wal] refusal names set -A with an expansion as the name" "$WGUARD" "$(wg_bash 'set -A "$n" "$k" on; cd hk' "$TLC3")" "an assignment to the zsh options array (set -A \$n)"
+  expect_reason "[$wal] refusal names set -Aoptions" "$WGUARD" "$(wg_bash 'set -Aoptions "$k" on; cd hk' "$TLC3")" "an assignment to the zsh options array (set -Aoptions)"
+  expect_reason "[$wal] refusal names set -A options" "$WGUARD" "$(wg_bash 'set -A options "$k" on; cd hk' "$TLC3")" "an assignment to the zsh options array (set -A options)"
+  expect_reason "[$wal] refusal names set -ATargets" "$WGUARD" "$(wg_bash 'set -ATargets x; cd hk' "$TLC3")" "set -ATargets (it may turn on cdable_vars)"
+  expect_reason "[$wal] refusal names the KSH_ARRAYS option word" "$WGUARD" "$(wg_bash 'setopt ksh_arrays; set -A a x -T; cd hk' "$TLC3")" "set -T (it may turn on cdable_vars)"
+  expect_reason "[$wal] refusal names the expansion value" "$WGUARD" "$(wg_bash 'set -A a -T$x; cd hk' "$TLC3")" "set -A with an array value that is an expansion or a glob (-T\$x)"
+  expect_reason "[$wal] refusal names the command word before a find action" "$WGUARD" "$(wg_bash 'fakeroot find . -delete' "$WGP")" "is an argument of fakeroot"
+  # Over-refusals of the find rules, named in the header (step 4.3 polish, review 4.2 W-2), pinned by reason.
+  expect_reason "[$wal] over-refusal pinned: env grep -- -ok f" "$WGUARD" "$(wg_bash 'env grep -- -ok f' "$WGP")" "(-ok) is an argument of env"
+  expect_reason "[$wal] over-refusal pinned: time grep -- -ok f" "$WGUARD" "$(wg_bash 'time grep -- -ok f' "$WGP")" "(-ok) is an argument of time"
+  expect_reason "[$wal] over-refusal pinned: xargs grep -- -ok" "$WGUARD" "$(wg_bash 'xargs grep -- -ok' "$WGP")" "(-ok) is an argument of xargs"
+  expect_reason "[$wal] over-refusal pinned: git grep -e -delete" "$WGUARD" "$(wg_bash 'git grep -e -delete' "$WGP")" "(-delete) is an argument of git"
+  expect_reason "[$wal] over-refusal pinned: git commit -m \"-delete\"" "$WGUARD" "$(wg_bash 'git commit -m "-delete"' "$WGP")" "(-delete) is an argument of git"
+  expect_reason "[$wal] over-refusal pinned: GREP -- -ok f (not the bare lower-case name)" "$WGUARD" "$(wg_bash 'GREP -- -ok f' "$WGP")" "(-ok) is an argument of GREP"
+  expect_reason "[$wal] over-refusal pinned: find \"\$d\" -name x" "$WGUARD" "$(wg_bash 'find "$d" -name x' "$WGP")" "find with an expansion or a glob"
+  expect_reason "[$wal] over-refusal pinned: find . -name *.md" "$WGUARD" "$(wg_bash 'find . -name *.md' "$WGP")" "find with an expansion or a glob (*.md)"
+  expect_reason "[$wal] over-refusal pinned: ls | xargs find" "$WGUARD" "$(wg_bash 'ls | xargs find' "$WGP")" "find run through xargs"
+  expect_reason "[$wal] over-refusal pinned: grep -n -- -ok \$(pwd)/f" "$WGUARD" "$(wg_bash 'grep -n -- -ok $(pwd)/f' "$WGP")" "(it has a find action) and uses syntax the guard does not read"
+  expect_reason "[$wal] over-refusal pinned: echo -delete \$(date)" "$WGUARD" "$(wg_bash 'echo -delete $(date)' "$WGP")" "(it has a find action) and uses syntax the guard does not read"
+  expect ALLOW "[$wal] a longer quoted message that only mentions -delete passes" "$WGUARD" "$(wg_bash 'git commit -m "remove find -delete"' "$WGP")"
+  # A find action word is narrowed only for FRSAFE command words in text findreach reads (step 4.1).
+  for fc in 'grep -n -- -ok file' 'grep -n -- -ok file # note' "grep 'find . -ok' notes.md" 'rg -- -exec x' \
+            'echo -delete' 'echo -delete # note' 'cat <<EOF | grep -- -fprint0' '2>/dev/null grep -n -- -ok file # x' \
+            'grep -- -ok f 2>&1' "find . -name '*.md'" 'ls | xargs grep -l x'; do
+    expect ALLOW "[$wal] find action word in the arguments of a FRSAFE command: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  done
+  for fc in 'find . -ok ls {} +' '/usr/bin/find . -delete' 'env find . -delete' 'command find . -okdir ls +' 'xargs find -fprint f' 'sudo find . -fprintf f %p' \
+            'grep -n -- -ok f | sed -n 1p' "sh -c 'find . -delete'" 'echo find . -delete | sh' 'eval "find . -delete"' '$f . -delete' 'f=find; $f . -delete' \
+            'env $f . -delete' 'fin? . -delete' 'grep -n -- -ok $(pwd)/file' 'echo -delete $(date)' \
+            'echo `>/dev/null find . -delete`' 'echo "$(>/dev/null find . -delete)"' 'x="$(2>/dev/null find . -exec CMD {} +)"' \
+            'echo "$(<<<x find . -delete)"' 'echo "$(time >/dev/null find . -delete)"' 'echo "$(>/dev/null $f . -delete)"' \
+            'echo `find . -delete`' 'echo "$(find . -delete)"' '>/dev/null find . -delete' '2>&1 find . -delete' '<<<x find . -delete' \
+            'fakeroot find . -delete' 'prlimit find . -delete' 'setpriv find . -exec ls +' 'repeat 1 find . -delete' 'gfind . -delete' \
+            '=find . -delete' 'git bisect run find . -delete' 'a=-delete; find . $a' 'find "$d" -name x' 'find . -name *.md' \
+            'echo -delete | xargs find /tmp' 'ls | xargs find'; do
+    expect DENY  "[$wal] find action that may reach find: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  done
+  # Step 4.7 (review 4.4 W-4): find through parallel, and the parallel commands that pass, under each awk. The mutant
+  # flips stay in the default-awk block.
+  for fc in 'ls | parallel find .' 'env parallel /usr/bin/find ::: .' 'parallel "find ." ::: x' 'parallel -j1 find ::: src'; do
+    expect DENY  "[$wal] find through parallel: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  done
+  expect_reason "[$wal] over-refusal pinned: find as a grep pattern under parallel" "$WGUARD" "$(wg_bash 'parallel grep find ::: f' "$WGP")" "find run through parallel"
+  for fc in 'parallel grep -n x ::: f' 'parallel echo ::: finder' 'ls | parallel wc -l'; do
+    expect ALLOW "[$wal] parallel with no find word: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  done
+  # Step 4.7: every abbreviation of three characters or more of the git program options, under each awk.
+  for fc in 'git rebase --ex true HEAD~1' 'git rebase --e true HEAD~1' 'git push --rec x origin' 'git fetch --upl x origin'; do
+    expect DENY  "[$wal] short abbreviation of a git program option: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  done
+  # Step 4.9 (review 4.8 W-1, W-2, W-3) under each awk. The mutation controls stay in the default-awk block.
+  for fc in 'git add --u' 'git add --up' 'git commit --e' 'git branch --u' 'git status --u' 'git checkout --rec main' \
+            'git grep --rec x' 'git -C sub add --u' 'git --no-pager log --e' 'git push -u origin task/x' 'git add -u' \
+            'git stash -u' 'git fetch -u origin' 'git clone -b u-x ./repo d' 'git clone -o upstream ./repo d' 'git ls-files -u' \
+            'git -cuser.name=u my-alias x' 'ls | xargs grep "$pat"' 'ls | xargs -0 -- grep "$pat"' 'ls | xargs -I {} cp {} "$dst"'; do
+    expect ALLOW "[$wal] step 4.9 passes: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  done
+  for fc in 'git add --exec x' 'git commit --upload-pack=x' 'git my-alias --ex x' 'git -Cdir add --u' 'git $sub --ex x' \
+            "git clone -u 'cp x .git/hooks/pre-commit;' ./repo d" 'git clone -ucat ./repo d' 'git clone -qu cat ./repo d' \
+            'git clone -quCAT ./repo d' 'git ls-remote -u cat origin' 'git my-alias -u cat ./repo d' 'git -cuser.name=u my-alias -u cat' \
+            'F=find; ls | parallel $F .' 'F=find; ls | xargs $F .' 'ls | xargs -n 1 $F .' 'ls | xargs env $F .' \
+            'ls | xargs nice -n 5 $F .' 'ls | parallel -j 4 "$F" .' 'ls | xargs fin? .'; do
+    expect DENY  "[$wal] step 4.9 refused: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  done
+  expect_reason "[$wal] over-refusal pinned: git clone --rec" "$WGUARD" "$(wg_bash 'git clone --rec u d' "$WGP")" "git --rec names a program that git runs"
+  expect_reason "[$wal] over-refusal pinned: -u on an alias" "$WGUARD" "$(wg_bash 'git my-alias -u x' "$WGP")" "git my-alias -u may name the upload-pack program"
+  # Step 4.11 (review 4.10 W-1, W-2, W-3, S-1, S-2) under each awk. The mutation controls stay in the default-awk block.
+  for fc in 'ls | xargs -0 grep "$pat"' 'ls | xargs -0r grep "$pat"' 'ls | xargs --null grep "$pat"' 'ls | xargs -t grep "$pat"' \
+            'ls | parallel -j 4 gzip ::: a b' 'parallel gzip {} ::: a' "parallel 'gzip {}' ::: a" 'git grep -o x' 'git grep -n x' \
+            'git grep -eO x' 'git grep -e O x' 'git grep --only-matching x' 'git log -O orderfile' 'git --exec-path' \
+            'git --exec-path /tmp/x' 'git clone -b u-x ./repo d' 'ls | parallel -j4 gzip ::: a' 'ls | xargs -n1 grep "$p"'; do
+    expect ALLOW "[$wal] step 4.11 passes: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  done
+  for fc in 'F=find; ls | xargs timeout 5 $F .' 'ls | xargs timeout -s KILL 5 $F .' 'ls | xargs timeout -k 2 5 $F .' \
+            'ls | xargs fakeroot $F .' 'ls | xargs nice -n 5 timeout 5 $F .' 'ls | xargs stdbuf -o L $F .' \
+            "ls | xargs env -S '\${F} .'" "ls | xargs mytool '\$x'" 'ls | xargs mytool "$x"' 'ls | xargs env -i grep "$p"' \
+            'cat cmds | parallel' 'parallel < cmds' 'parallel ::: a b' 'parallel :::: f' 'parallel -a f' 'parallel -j 4 ::: a' \
+            'ls | parallel -j 4 gzip "$f"' 'ls | parallel -j4 gzip "$f"' "parallel grep 'a.*b' ::: f" "parallel echo 'a~b' ::: x" \
+            "ls | parallel '\$F . \$A'" 'git grep -O x' 'git grep -Oless x' 'git grep -nO x' 'git grep --open-files-in-pager=vim x' \
+            'git grep --op x' 'git -C sub grep -O x' 'git my-alias -O x' 'git grep -O less' 'git --exec-path=/tmp/x status' \
+            'git -C d --exec-path=/tmp/x log' 'env git --exec-path=x status'; do
+    expect DENY  "[$wal] step 4.11 refused: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  done
+  # Step 4.13 (review 4.12 W-A, W-B, W-C, W-D, S-E) under each awk. The mutation controls stay in the default-awk block.
+  for fc in 'find . -name x | xargs -I@ cp @ "$dst"' 'ls | xargs -0 -I@ mv @ "$dir"' 'ls | xargs -0I@ mv @ "$dir"' \
+            'ls | xargs -d, grep "$p"' 'ls | xargs -P4 -n1 grep "$p"' 'ls | xargs --null grep "$pat"' 'ls | parallel -k gzip ::: a' \
+            'ls | xargs nice cat "$x"' 'ls | xargs nice -n 5 grep "$p"' 'ls | xargs env A=b grep "$p"' 'ls | xargs -- grep "$p"' \
+            'ls | xargs rg -n x --' 'ls | xargs sort --' 'ls | xargs -I@ rg x -- @' 'parallel rg x -- ::: a' 'ls | xargs grep sort' \
+            'rg -e "$pat" f' 'rg -- "$pat" f' 'rg x ./*.md' 'rg -n x src/*.md' 'rg -g "$g" x' 'sort -- "$f"' 'sort -k "$k" f'; do
+    expect ALLOW "[$wal] step 4.13 passes: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  done
+  for fc in 'F=find; cat f | xargs flock /tmp/file $F .' 'cat f | xargs flock cat $F .' 'cat f | xargs chroot /srv/cat $F .' \
+            'cat f | xargs setarch ls $F .' 'cat f | xargs sg wc $F .' 'cat f | xargs timeout 5 cat $F .' \
+            'cat f | xargs /tmp/x/cat $F .' 'cat f | xargs /tmp/x/file $F .' 'cat f | xargs envdir /e/ls $F .' \
+            'ls | xargs -I cat $F .' 'ls | xargs -d cat $F .' 'ls | xargs -Q cat $F .' 'ls | xargs --frob cat $F .' \
+            'ls | parallel --silent gzip ::: a' 'ls | parallel -Z gzip ::: a' 'ls | xargs fakeroot grep "$p"' \
+            'ls | xargs timeout 5 grep "$p"' 'ls | xargs /usr/bin/grep "$p"' 'ls | xargs rg -n x' 'ls | xargs sort' \
+            'ls | xargs nice rg x' 'parallel rg x ::: a' 'ls | xargs -I@ rg x @' 'parallel sort ::: a -- b' \
+            'o=--pre=./x; rg "$o" pat' 'rg x *' 'rg x ?.md' 'sort "$f"' 'sort *.txt' 'rg -A "$n" x' 'rg -n x $files' \
+            "parallel echo \"it's\" ::: x" "parallel 'echo {a,b}' ::: x" "parallel 'echo \`id\`' ::: x" 'parallel echo \" ::: x' \
+            "parallel 'echo \"x\"' ::: a" 'ls | parallel gzip fi\\nd' "parallel 'echo \$x' ::: a" "parallel grep 'a*' ::: f"; do
+    expect DENY  "[$wal] step 4.13 refused: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  done
   wg_timed_cases "$wal"
   RUN_PATH=""
 }
@@ -5390,12 +6735,15 @@ expect_raw DENY  "invalid JSON that names core.hooksPath" "$WGUARD" '{"tool_name
 echo "== write-guard.sh: settings.json registers the hook and holds the deny rules"
 SETTINGS="$HOOKS/../settings.json"
 expect_wg_setting() {
-  if jq -e "$2" "$SETTINGS" >/dev/null 2>&1; then
+  wgsl="$1"
+  shift
+  # "$@" is the jq filter, preceded by any --arg NAME VALUE pairs it uses.
+  if jq -e "$@" "$SETTINGS" >/dev/null 2>&1; then
     PASS=$((PASS + 1))
-    printf 'ok    settings: %s\n' "$1"
+    printf 'ok    settings: %s\n' "$wgsl"
   else
     FAIL=$((FAIL + 1))
-    printf 'FAIL  settings: %s\n' "$1"
+    printf 'FAIL  settings: %s\n' "$wgsl"
   fi
 }
 expect_wg_setting "write-guard.sh is registered under PreToolUse" \
@@ -5465,9 +6813,78 @@ expect_wg_setting "the write-guard hook entry says onFailure block" \
   '[.hooks.PreToolUse[] | select(any(.hooks[]; .command | test("write-guard\\.sh"))) | .hooks[] | select(.onFailure == "block")] | length == 1'
 expect_wg_setting "the write-guard hook entry keeps its 10 second timeout" \
   '[.hooks.PreToolUse[] | select(any(.hooks[]; .command | test("write-guard\\.sh"))) | .hooks[] | select(.timeout == 10)] | length == 1'
-# curl is allowed only as curl -q ..., the form the guard accepts (-q first keeps ~/.curlrc from being read).
-expect_wg_setting "the curl allow rules start with -q" \
-  '[.permissions.allow[] | select(startswith("Bash(curl"))] == ["Bash(curl -q -sI:*)", "Bash(curl -q -I:*)"]'
+# Step 4.15: the operator removed the allow rules for rg, sort, curl -q -sI and curl -q -I on 2026-12-19, so the
+# permission prompt is the control for the routes the guard does not close for them (the brace command break, and
+# options made by a glob or an expansion; see the write-guard header). This case replaced "the curl allow rules start
+# with -q", which asserted the two curl rules were present. An allow rule for rg, sort or curl reopens those routes.
+expect_wg_setting "no allow rule for rg, sort or curl (removed by the operator, 2026-12-19)" \
+  '[.permissions.allow[] | select(test("^Bash\\((rg|sort|curl)[ :)]"))] | length == 0'
+# Rule 4 deny rules (2026-12-17): each starts with the command or the variable, so quoted text does not match.
+WGRULES4='Bash(git config core.pager*)
+Bash(git -c core.pager*)
+Bash(git config core.editor*)
+Bash(git -c core.editor*)
+Bash(git config core.fsmonitor*)
+Bash(git -c core.fsmonitor*)
+Bash(git config core.sshCommand*)
+Bash(git -c core.sshCommand*)
+Bash(git config core.askPass*)
+Bash(git -c core.askPass*)
+Bash(git config core.gitProxy*)
+Bash(git -c core.gitProxy*)
+Bash(git config diff.external*)
+Bash(git -c diff.external*)
+Bash(git config sequence.editor*)
+Bash(git -c sequence.editor*)
+Bash(git config interactive.diffFilter*)
+Bash(git -c interactive.diffFilter*)
+Bash(git config init.templateDir*)
+Bash(git -c init.templateDir*)
+Bash(git config include.path*)
+Bash(git -c include.path*)
+Bash(git config credential.helper*)
+Bash(git -c credential.helper*)
+Bash(git config gpg.program*)
+Bash(git -c gpg.program*)
+Bash(git config uploadpack.packObjectsHook*)
+Bash(git -c uploadpack.packObjectsHook*)
+Bash(git config pager.*)
+Bash(git -c pager.*)
+Bash(git config includeIf.*.path*)
+Bash(git -c includeIf.*.path*)
+Bash(git config diff.*.textconv*)
+Bash(git -c diff.*.textconv*)
+Bash(git config diff.*.command*)
+Bash(git -c diff.*.command*)
+Bash(git config filter.*.clean*)
+Bash(git -c filter.*.clean*)
+Bash(git config filter.*.smudge*)
+Bash(git -c filter.*.smudge*)
+Bash(git config filter.*.process*)
+Bash(git -c filter.*.process*)
+Bash(git config merge.*.driver*)
+Bash(git -c merge.*.driver*)
+Bash(git init --template*)
+Bash(git clone --template*)'
+while IFS= read -r wgr; do
+  expect_wg_setting "deny rule present: $wgr" --arg r "$wgr" '[.permissions.deny[] | select(. == $r)] | length == 1'
+done <<WGRULES4_EOF
+$WGRULES4
+WGRULES4_EOF
+# The variables: NAME=*, export NAME=* and env NAME=* for every variable except GIT_PAGER and PAGER, and by prefix for the
+# GIT_CONFIG_KEY_ and GIT_CONFIG_VALUE_ names.
+for wgv in GIT_EXTERNAL_DIFF GIT_SSH_COMMAND GIT_SSH GIT_EDITOR EDITOR VISUAL GIT_SEQUENCE_EDITOR GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_TEMPLATE_DIR GIT_ASKPASS SSH_ASKPASS GIT_PROXY_COMMAND GIT_EXEC_PATH; do
+  expect_wg_setting "deny rules present for $wgv (prefix, export, env)" --arg v "$wgv" \
+    '[.permissions.deny[] | select(. == "Bash(" + $v + "=*)" or . == "Bash(export " + $v + "=*)" or . == "Bash(env " + $v + "=*)")] | length == 3'
+done
+for wgv in GIT_CONFIG_KEY_ GIT_CONFIG_VALUE_; do
+  expect_wg_setting "deny rules present for ${wgv}n (prefix, export, env)" --arg v "$wgv" \
+    '[.permissions.deny[] | select(. == "Bash(" + $v + "*)" or . == "Bash(export " + $v + "*)" or . == "Bash(env " + $v + "*)")] | length == 3'
+done
+expect_wg_setting "no deny rule for GIT_PAGER or PAGER (a rule cannot pass PAGER=cat and refuse PAGER=less)" \
+  '[.permissions.deny[] | select(test("^Bash\\((export |env )?(GIT_)?PAGER"))] | length == 0'
+expect_wg_setting "no allow rule names a program-running key, variable or --template" \
+  '[.permissions.allow[] | select(test("core\\.(pager|editor|fsmonitor|sshCommand)|EDITOR=|GIT_SSH|GIT_EXTERNAL_DIFF|--template"))] | length == 0'
 
 # wg_deny_hit <command>: succeeds when some Bash deny rule in settings.json matches the command. A rule is read the
 # way Claude Code reads it: Bash(prefix:*) matches the prefix as a command or word-bounded prefix, and any other rule
@@ -5500,7 +6917,13 @@ for wgc in 'find . -delete' 'find src -name x -exec ls +' 'find . -fprint out.tx
            'git log --output=x' 'git diff -p --output x' 'git show --output=x' \
            'git config core.hooksPath x' 'git config --global core.hookspath x' 'git -c core.hooksPath=x commit' \
            'cp x .git/hooks/pre-push' 'cp x a/.git/hooks/y' 'mv x .git/hooks/y' 'ln -s x .git/hooks/y' 'install -m 755 x .git/hooks/y' \
-           'chmod +x .git/hooks/pre-commit' 'touch .git/hooks/y' 'tee .git/hooks/y' 'mkdir -p .git/hooks'; do
+           'chmod +x .git/hooks/pre-commit' 'touch .git/hooks/y' 'tee .git/hooks/y' 'mkdir -p .git/hooks' \
+           'git config core.pager less' 'git -c core.pager=less log' 'git -c core.sshCommand=x fetch' 'git config core.fsmonitor x' \
+           'git config includeIf.gitdir:/a/.path /tmp/x' 'git config pager.log x' 'git -c diff.foo.textconv=x diff' \
+           'git config filter.f.clean x' 'git -c merge.m.driver=x checkout main' 'git -c include.path=/tmp/x log' \
+           'EDITOR=vim git commit' 'export EDITOR=vim' 'env GIT_SSH_COMMAND=x git fetch' 'GIT_EXTERNAL_DIFF=x git diff' \
+           'GIT_CONFIG_KEY_0=core.pager git log' 'env GIT_CONFIG_VALUE_0=x git log' 'VISUAL=x git commit' \
+           'git init --template=/tmp/t' 'git clone --template=/tmp/t https://example.invalid/r.git'; do
   if wg_deny_hit "$wgc"; then
     PASS=$((PASS + 1)); printf 'ok    deny rules match: %s\n' "$wgc"
   else
@@ -5552,6 +6975,26 @@ tee out.txt
 cat .git/HEAD
 ls .git/hooks
 echo x > .github/a
+git config --list
+git config --get core.pager
+git config --get-all core.pager
+git config get core.pager
+git config user.name x
+git -c user.name=x log --oneline
+git -c core.abbrev=8 log
+git --no-pager log
+git init newdir
+git clone https://example.invalid/r.git
+GIT_PAGER=cat git log
+PAGER=cat git log
+PAGER= git log
+env GIT_PAGER=cat git log
+unset EDITOR
+env -u EDITOR git log
+EDITORX=1 git log
+git commit -m 'mentions core.pager and EDITOR=vim'
+git commit -m 'git -c core.pager=less log'
+git commit -m 'git init --template=/tmp/t'
 WGROUTINE
 rm -rf "$WGROOT" "$WGNOJQ" "$WGNOAWK" "$WGFAILAWK"
 # --- end write-guard.sh ---

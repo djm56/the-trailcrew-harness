@@ -2,6 +2,7 @@
 # Read as data only. Anything not answered here is NOT assumed: the run stops and asks.
 
 # QA gate (see .claude/commands/qa.md). Leave QA_TARGET empty to forbid QA in headless runs.
+# While no settings file allows curl, headless QA stops at the reachability check (pre-flight item 1) whatever these values are. See INSTALL.md, QA in headless runs.
 QA_TARGET=
 QA_ENV_NAME=
 QA_ENV_NON_PRODUCTION=no          # yes only if you confirm the target is not production
