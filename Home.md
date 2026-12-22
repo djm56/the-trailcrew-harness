@@ -1,0 +1,44 @@
+# Kirsch
+
+Kirsch is an open-source, **terminal-native coding agent written in Go**. It works inside a Git repository, investigates your code, proposes small reviewable patches, and runs commands under a policy you control. By default every patch waits for your approval and nothing is written without it; you can choose a patch approval level to change that, and the default stays `ask`.
+
+**Current release:** v0.2.1 (22 December 2026) — a patch release on v0.2.0: the path check reads a relative word against the folder the command runs in, `kirsch trust` warns about a project `policy.deny` that is not a list of strings, plus documentation. v0.2.0 (17 December 2026) added more than one model (a model catalog, roles for each job, and `/model`), retries with a fallback endpoint, patch approval levels, command deny rules and wildcards, and project trust. See the [changelog](https://github.com/djm56/kirsch/blob/main/CHANGELOG.md), the [v0.2.1 release page](https://github.com/djm56/kirsch/releases/tag/v0.2.1) and the [v0.2.0 release page](https://github.com/djm56/kirsch/releases/tag/v0.2.0).
+
+## Links
+
+- **User documentation:** [maidens.co.za/kirsch/docs/](https://maidens.co.za/kirsch/docs/)
+- **Releases:** [github.com/djm56/kirsch/releases](https://github.com/djm56/kirsch/releases)
+- **Issues:** [github.com/djm56/kirsch/issues](https://github.com/djm56/kirsch/issues)
+
+## Quick start
+
+```bash
+go install github.com/djm56/kirsch/cmd/kirsch@latest
+kirsch doctor
+```
+
+Or download a release archive from the [releases page](https://github.com/djm56/kirsch/releases). The [install page](https://maidens.co.za/kirsch/docs/install/) has the full walkthrough including checksum verification.
+
+## What it does
+
+- Investigates code: reads, lists, searches files, shows diffs
+- Proposes small unified-diff patches — each waits for your approval by default, and the patch approval levels let you choose otherwise
+- Runs commands under a policy: a built-in allowlist, your own allow entries (exact or with wildcards), deny entries, session grants, or explicit approval; shells always ask
+- Keeps a durable, resumable local JSONL session log
+- Compacts long conversations to stay within the model's context window
+- Shows session token counts and cost in the status bar
+- Checks the install with `kirsch doctor`
+
+## This wiki
+
+| Page | Contents |
+|------|----------|
+| [Configuration](Configuration) | Where the config files live, layers and precedence, project trust, the tunable limits, worked examples |
+| [Command approvals](Command-approvals) | Allow entries and wildcards, deny entries, session grants, the path check, and what deny cannot do |
+| [Patch approval](Patch-approval) | The four patch levels, what always asks and what is always refused, `/patches`, and a safe setup |
+| [Development setup](Development-setup) | Requirements, build, test, run from source |
+| [Architecture](Architecture) | Package layout, dependency rules, design principles |
+| [Contributing](Contributing) | How to contribute, PR process, code standards |
+| [Release process](Release-process) | How to tag and publish a release |
+
+The three configuration pages describe v0.2.1: v0.2.0 plus the path-check change, which is marked "in v0.2.1". Each page carries a version note saying what a v0.1.5 build does with the newer keys.
