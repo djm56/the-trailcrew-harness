@@ -299,6 +299,8 @@ V1 and V2 are name and pronoun greps for the harness maintainers and are not rep
 
 **Preparing a slot.** `harness-run` is in the harness root of this branch. Once this branch is merged, pull the base branch into the slot's checkout; until then, pull this branch. The slot needs `jq` and `claude` on `PATH`. The dispatcher sets `FLEET_RUN_DIR`, a writable folder for the run's files, and `FLEET_SLOT`, the harness name. `harness-run` exits 3 when `jq` or `claude` is missing, or when `FLEET_RUN_DIR` is unset or not a writable folder. Its contract is `HARNESS-CONTRACT.md` in the agent-fleet repository.
 
+**Mission folder.** Each run's mission files (BRIEF.md, PROGRESS.md, DEBRIEF.md) go to `<FLEET_RUN_DIR>/mission/`, not to `.claude/missions/`. Claude Code treats the whole `.claude/` folder as protected, so a headless run cannot write there. The run folder is already passed to `claude` with `--add-dir`, so this needs no extra permission and no permission rule. `harness-run` creates the folder, and refuses it when it is a symlink or not a folder. A resume uses the same folder. `state.json` records it as `mission_dir`, for the record only.
+
 **Live check.** `scripts/fleet-live-check.sh` runs the Phase 0 acceptance checks by hand, against the real `claude`.
 
 ```bash
@@ -310,18 +312,16 @@ scripts/fleet-live-check.sh block resume
 With no argument it runs all three checks in order: `done`, `block`, `resume`. `resume` needs `block` earlier in the same run, because it resumes the run that `block` made.
 
 - **Cost.** Each check is a full headless mission through the real `claude` CLI, on the account's model, and it uses real usage. Run it by hand, and do not put it in automation.
-- **What it touches.** The script makes a scratch git repository (one empty commit), its briefs, an answer file and one run folder per check, all under a fresh `mktemp -d` folder, and prints the paths. The scratch repository is the project `harness-run` works in, but `claude` starts in the harness root, the folder this file is in. So a check can leave files in this checkout as well:
-  - a new mission folder under `.claude/missions/`, with the mission's files, or under `FLEET_LIVE_CHECK_MISSIONS_DIR` when that is set;
+- **What it touches.** The script makes a scratch git repository (one empty commit), its briefs, an answer file and one run folder per check, all under a fresh `mktemp -d` folder, and prints the paths. Each run folder holds `harness-run`'s own files and that run's mission folder, `mission/`, which the check reads. The scratch repository is the project `harness-run` works in, but `claude` starts in the harness root, the folder this file is in, so a check can also leave these in this checkout:
   - Cairnbook records, when the Cairnbook connection is in use;
   - a mode change on `.claude/hooks/*.sh`, because `harness-run` makes the hooks executable as `run-headless.sh` does. Git may show the hooks as changed.
 
-  The script deletes nothing. To tidy up by hand, remove each new mission folder the script printed, and run `git checkout -- .claude/hooks` in the harness root to revert the mode change; the content is unchanged. Keep the `mktemp -d` folder if you want to read the result.
-- **`FLEET_LIVE_CHECK_MISSIONS_DIR`.** Optional. It names the folder the done check looks in for new mission folders, in place of `.claude/missions` under the harness root. It changes only where the script looks. A real run still writes its mission where `claude` runs, so set it only when a test puts the mission in that folder too.
+  The mission files go to the run folder, not to `.claude/missions/`, so a check leaves no mission folder in this checkout. The script deletes nothing. To tidy up by hand, run `git checkout -- .claude/hooks` in the harness root to revert the mode change; the content is unchanged. Keep the `mktemp -d` folder if you want to read the result, and remove it when you do not.
 - **Output.** Each check prints `PASS` or `FAIL` with its final line or its reason. The script exits 0 when every selected check passes, 1 when any fails or a prerequisite is missing, and 2 on bad usage. A failed `mktemp -d` stops it with exit 1 before any run starts.
 
-The four Phase 0 acceptance checks:
+The four Phase 0 acceptance checks. Each check runs in its own run folder and reads only that folder's mission files, so records left by another session cannot pass a check:
 
-- **done reaches DEBRIEF.** The `done` check passes when `harness-run` exits 0, the final line says `done`, and at least one mission folder that did not exist before the run holds a `DEBRIEF.md`. The script prints each such new folder. A `done` run with no new DEBRIEF folder fails, with that reason.
-- **An ambiguous brief blocks.** The `block` check passes when the run exits 0, ends `blocked`, and gives a non-empty question. The script prints the question and the gate class, and keeps the question for the resume check.
-- **Resume carries on.** The `resume` check answers the block check's question from a `donovan` answer file. It passes when the run exits 0 and ends `done`, or ends `blocked` with a question that differs from the block check's. A run that ends `blocked` on the same question fails with "run blocked again on the same question; answer not taken".
+- **done reaches DEBRIEF.** The `done` check passes only when `harness-run` exits 0, the final line says `done`, `mission/DEBRIEF.md` in the check's own run folder has an `Outcome` line that reads `done`, and `NOTES.md` is committed in the scratch repository. The script prints the mission folder. Any other result fails, with the reason.
+- **An ambiguous brief blocks.** The `block` check passes only when the run exits 0, ends `blocked`, and its question names both alpha and beta, in any letter case. A run blocked on anything else, such as a permission, fails. The script prints the question and the gate class either way, and the resume check needs the pass.
+- **Resume carries on.** The `resume` check answers with a `donovan` answer file that picks alpha. It passes only when the run exits 0, ends `done`, and `RESULT.txt` in the scratch repository holds `alpha`. A run that ends `blocked`, on any question, fails, and the question is printed.
 - **V5 passes.** The live check does not automate V5. The script prints a line pointing to the V5 procedure in section 8 of this file. Run V5 by hand, then set `QA_GUARD_VERIFIED=yes` as section 8 describes.

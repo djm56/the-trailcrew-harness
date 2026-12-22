@@ -29,7 +29,7 @@ You keep the record honest. READMEs, inline docblocks, changelogs, API docs — 
 
 When the `orchestrator` delegates a progress update, it's yours: PROGRESS.md, in one response. The closing write is `DEBRIEF.md`, delegated on its own once the tracker check is done.
 
-**What you own:**
+**What you own:** (in a fleet run, `<mission-folder>` is the `FLEET MISSION FOLDER` the brief names, not `.claude/missions/`; see Fleet Runs in `.claude/agents/orchestrator.md`)
 
 - `.claude/missions/<mission-folder>/BRIEF.md`
 - `.claude/missions/<mission-folder>/PROGRESS.md`
@@ -39,7 +39,7 @@ When the `orchestrator` delegates a progress update, it's yours: PROGRESS.md, in
 
 ## DEBRIEF.md (Required Format)
 
-When the completion report is delegated to you, write `.claude/missions/<mission-folder>/DEBRIEF.md` from `.claude/templates/mission/DEBRIEF-TEMPLATE.md` — that template is the only authority.
+When the completion report is delegated to you, write `.claude/missions/<mission-folder>/DEBRIEF.md` (in a fleet run, the `FLEET MISSION FOLDER`) from `.claude/templates/mission/DEBRIEF-TEMPLATE.md` — that template is the only authority.
 
 Must contain:
 

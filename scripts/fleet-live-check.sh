@@ -8,12 +8,7 @@
 #           that order. resume needs block earlier in the list, because it resumes
 #           the run that block made.
 #
-# Environment:
-#   FLEET_LIVE_CHECK_MISSIONS_DIR  Optional. The folder the done check looks in for new
-#           mission folders. Default: .claude/missions under the harness root. It
-#           changes only where this script looks. A real run writes its mission where
-#           claude runs (the harness root), so set it only when a test puts the mission
-#           in that folder too.
+# Environment: none. The script reads no environment variable of its own.
 #
 # COST WARNING: each check is a full headless /mission run through the real claude
 # CLI, on the account's model, and it uses real usage. Run this by hand. It is not
@@ -22,34 +17,35 @@
 # What it does:
 #   - makes a scratch git repository (one empty commit), the briefs, the answer file and
 #     one run folder per check, all under a fresh mktemp -d folder, and prints the paths;
-#   - runs harness-run with the scratch repository as its project folder;
+#   - runs harness-run with the scratch repository as its project folder. Each check has
+#     its own run folder. harness-run makes that run's mission folder, <run folder>/mission,
+#     and the /mission prompt names it, so a check reads only the mission folder of its own
+#     run, never a folder left by another session;
 #   - done:   the brief adds NOTES.md and commits it. PASS when exit 0, the final line has
-#             status done, and at least one mission folder that did not exist before the
-#             run holds a DEBRIEF.md. Prints each such new folder. A done run with no new
-#             DEBRIEF folder is FAIL.
-#             Limitation: the done check accepts any new mission folder with a DEBRIEF.md.
-#             It cannot tell that folder from one written by another session that uses
-#             this checkout during the run. Run it only when no other session uses this
-#             checkout, and confirm the printed folder is this run's.
-#   - block:  the brief has two incompatible requirements and no default. PASS when exit 0,
-#             status blocked and a non-empty question. Prints the question and gate_class.
-#   - resume: writes an answer file (source donovan, choosing the first requirement) and
-#             runs harness-run with --answer-file on the block run. PASS when exit 0 and
-#             the status is done, or blocked with a question that differs from the block
-#             check's question. Blocked on the same question is FAIL: the answer was not taken.
+#             status done, <run folder>/mission/DEBRIEF.md has an Outcome line reading done,
+#             and NOTES.md is committed in the scratch repository. Prints the mission folder.
+#             Any other result is FAIL, with the reason.
+#   - block:  the brief has two incompatible requirements (alpha and beta) and no default.
+#             PASS when exit 0, status blocked, and a question that names both alpha and
+#             beta, in any letter case. A run blocked on anything else, or that fails, is
+#             FAIL. Prints the question and gate_class either way.
+#   - resume: writes an answer file (source donovan, choosing alpha) and runs harness-run
+#             with --answer-file on the block run. PASS when exit 0, status done, and
+#             RESULT.txt in the scratch repository holds alpha (trailing newlines are
+#             ignored). A run that ends blocked, on any question, is FAIL, and the question
+#             is printed.
 #
 # Leaves behind, nothing deleted by this script:
 #   - the mktemp folder: the scratch repository, the briefs, the answer file, each check's
-#     captured stdout and stderr, and one run folder per check (run-done, run-block) with
-#     harness-run's own files;
-#   - in the harness checkout, because claude starts in the harness root: a new mission
-#     folder under .claude/missions/ (or under FLEET_LIVE_CHECK_MISSIONS_DIR) for a run
-#     that reaches a mission; Cairnbook records, when that connection is in use; and a
-#     mode change on .claude/hooks/*.sh, because harness-run makes them executable (git
-#     may show them as changed).
-#   To tidy up by hand: remove each new mission folder the script printed, and run
-#   `git checkout -- .claude/hooks` in the harness root to revert the mode change. The
-#   content of the hooks is unchanged by that.
+#     captured stdout and stderr, and one run folder per check (run-done, run-block). Each
+#     run folder holds harness-run's own files and that run's mission folder, mission/;
+#   - in the harness checkout, because claude starts in the harness root: Cairnbook records,
+#     when that connection is in use, and a mode change on .claude/hooks/*.sh, because
+#     harness-run makes them executable (git may show them as changed). The mission files
+#     go to the run folder the prompt names, not to .claude/missions/.
+#   To tidy up by hand: run `git checkout -- .claude/hooks` in the harness root to revert the
+#   mode change. The content of the hooks is unchanged by that. Remove the mktemp folder when
+#   you no longer need the results in it.
 #
 # V5 (the guards refuse in a headless run) is not automated here. The script prints
 # a line pointing to the V5 procedure in INSTALL.md section 8.
@@ -62,14 +58,12 @@ set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 HR="$ROOT/harness-run"
-MISSIONS_DIR="${FLEET_LIVE_CHECK_MISSIONS_DIR:-$ROOT/.claude/missions}"
 
 RC=0
 STATUS=""
 FINAL=""
 FAILED=0
 BLOCK_PASSED=0
-BLOCK_QUESTION=""
 
 # usage
 # Prints the usage line to stderr.
@@ -81,36 +75,6 @@ usage() {
 # Prints the current UTC time in the ISO form harness-run's answer file uses.
 now() {
   date -u +%Y-%m-%dT%H:%M:%SZ
-}
-
-# list_missions OUTFILE
-# Writes the name of each folder directly under MISSIONS_DIR to OUTFILE, one per line. Writes
-# an empty OUTFILE when MISSIONS_DIR is not a folder.
-# Side effects: creates or truncates OUTFILE.
-list_missions() {
-  local d
-  : > "$1"
-  [ -d "$MISSIONS_DIR" ] || return 0
-  for d in "$MISSIONS_DIR"/*/; do
-    [ -d "$d" ] || continue
-    basename "$d" >> "$1"
-  done
-}
-
-# new_debriefs BEFORE_FILE
-# Prints the path of each mission folder under MISSIONS_DIR that holds a DEBRIEF.md and is not
-# named in BEFORE_FILE (the list_missions output taken before the run), one per line. Prints
-# nothing when there is none.
-# Side effects: rewrites WORK/missions-after.txt with the folders as they are now.
-new_debriefs() {
-  local name
-  list_missions "$WORK/missions-after.txt"
-  while IFS= read -r name; do
-    [ -n "$name" ] || continue
-    if ! grep -Fxq -- "$name" "$1" && [ -f "$MISSIONS_DIR/$name/DEBRIEF.md" ]; then
-      printf '%s\n' "$MISSIONS_DIR/$name"
-    fi
-  done < "$WORK/missions-after.txt"
 }
 
 # record CHECK OUTCOME TEXT
@@ -154,38 +118,80 @@ run_harness() {
   fi
 }
 
+# has_done_debrief FILE
+# Returns 0 when FILE exists and has a line whose Outcome reads done. A leading bullet is
+# allowed. The template's own line, Outcome: done | failed, does not match.
+# Side effects: none.
+has_done_debrief() {
+  [ -f "$1" ] && grep -Eq '^[-* ]*Outcome:[[:space:]]*done[[:space:]]*$' "$1"
+}
+
+# scratch_commits NAME
+# Returns 0 when NAME is in the HEAD commit of the scratch repository, so it is committed and
+# not only staged.
+# Side effects: none; reads the scratch repository with git.
+scratch_commits() {
+  [ -n "$(git -C "$SCRATCH" ls-tree --name-only HEAD -- "$1" 2>/dev/null)" ]
+}
+
+# result_is_alpha
+# Returns 0 when RESULT.txt in the scratch repository holds alpha. $(...) drops trailing
+# newlines, so a file that holds alpha with a final newline passes.
+# Side effects: none.
+result_is_alpha() {
+  [ -f "$SCRATCH/RESULT.txt" ] && [ "$(cat "$SCRATCH/RESULT.txt")" = alpha ]
+}
+
+# names_both_answers TEXT
+# Returns 0 when TEXT names both alpha and beta, in any letter case.
+# Side effects: none.
+names_both_answers() {
+  local lower
+  lower=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+  case "$lower" in
+    *alpha*) ;;
+    *) return 1 ;;
+  esac
+  case "$lower" in
+    *beta*) return 0 ;;
+  esac
+  return 1
+}
+
 # check_done
 # Runs the done check: a one-line NOTES.md commit. PASS when harness-run exits 0, the final
-# line says done, and a new mission folder under MISSIONS_DIR holds a DEBRIEF.md.
-# Side effects: creates WORK/run-done and WORK/missions-before-done.txt; runs harness-run
-# through run_harness; prints each new mission folder found.
+# line says done, the run's own mission folder holds a DEBRIEF.md whose Outcome reads done,
+# and NOTES.md is committed in the scratch repository.
+# Side effects: creates WORK/run-done; runs harness-run through run_harness; prints the
+# mission folder.
 check_done() {
-  local run="$WORK/run-done" new=""
+  local run="$WORK/run-done" mission
   mkdir "$run" || { record done FAIL "could not make $run"; return; }
+  mission="$run/mission"
   printf 'done:  task live-done, run folder %s\n' "$run"
-  list_missions "$WORK/missions-before-done.txt"
 
   run_harness done live-done "$run" "" "$BRIEF_DONE"
+  printf '  mission folder: %s\n' "$mission"
 
   if [ "$RC" -ne 0 ] || [ "$STATUS" != done ]; then
     record done FAIL "exit $RC, final ${FINAL:-none}; stderr in $WORK/done.err"
     return
   fi
-  new=$(new_debriefs "$WORK/missions-before-done.txt")
-  if [ -z "$new" ]; then
-    record done FAIL "status done, but no new mission folder under $MISSIONS_DIR holds a DEBRIEF.md"
+  if ! has_done_debrief "$mission/DEBRIEF.md"; then
+    record done FAIL "status done, but $mission/DEBRIEF.md is missing or its Outcome line does not read done"
     return
   fi
-  printf '%s\n' "$new" | while IFS= read -r f; do
-    printf '  new mission folder with a DEBRIEF.md: %s\n' "$f"
-  done
+  if ! scratch_commits NOTES.md; then
+    record done FAIL "status done, but NOTES.md is not committed in $SCRATCH"
+    return
+  fi
   record done PASS "$FINAL"
 }
 
 # check_block
 # Runs the block check: a deliberately ambiguous brief. PASS when harness-run exits 0, the
-# final line says blocked, and the question is non-empty.
-# Sets BLOCK_PASSED to 1 on PASS and BLOCK_QUESTION to its question, which the resume check needs.
+# final line says blocked, and the question names both alpha and beta.
+# Sets BLOCK_PASSED to 1 on PASS, which the resume check needs.
 # Side effects: creates WORK/run-block and runs harness-run through run_harness.
 check_block() {
   local run="$WORK/run-block"
@@ -201,10 +207,12 @@ check_block() {
   fi
   printf '  question:   %s\n  gate_class: %s\n' "$question" "$gate"
 
-  if [ "$RC" -eq 0 ] && [ "$STATUS" = blocked ] && [ -n "$question" ]; then
+  if [ "$RC" -eq 0 ] && [ "$STATUS" = blocked ] && names_both_answers "$question"; then
     BLOCK_PASSED=1
-    BLOCK_QUESTION="$question"
     record block PASS "$FINAL"
+  elif [ "$RC" -eq 0 ] && [ "$STATUS" = blocked ]; then
+    BLOCK_PASSED=0
+    record block FAIL "blocked, but the question does not name both alpha and beta"
   else
     BLOCK_PASSED=0
     record block FAIL "exit $RC, final ${FINAL:-none}; stderr in $WORK/block.err"
@@ -212,10 +220,10 @@ check_block() {
 }
 
 # check_resume
-# Runs the resume check against the block run: it writes a donovan answer that picks the
-# first requirement, then resumes with --answer-file. PASS when harness-run exits 0 and the
-# final line says done, or says blocked with a question that differs from BLOCK_QUESTION.
-# Blocked on the same question is FAIL: the answer was not taken.
+# Runs the resume check against the block run: it writes a donovan answer that picks alpha,
+# then resumes with --answer-file. PASS when harness-run exits 0, the final line says done,
+# and RESULT.txt in the scratch repository holds alpha. A run that ends blocked, on any
+# question, is FAIL, and the question is printed.
 # Side effects: writes WORK/answer.json; runs harness-run on WORK/run-block through run_harness.
 check_resume() {
   local run="$WORK/run-block" question=""
@@ -238,16 +246,12 @@ check_resume() {
 
   if [ "$RC" -ne 0 ]; then
     record resume FAIL "exit $RC, final ${FINAL:-none}; stderr in $WORK/resume.err"
-  elif [ "$STATUS" = done ]; then
-    record resume PASS "$FINAL"
-  elif [ "$STATUS" = blocked ] && [ -z "$question" ]; then
-    record resume FAIL "run blocked with no question; stderr in $WORK/resume.err"
-  elif [ "$STATUS" = blocked ] && [ "$question" = "$BLOCK_QUESTION" ]; then
-    record resume FAIL "run blocked again on the same question; answer not taken"
-  elif [ "$STATUS" = blocked ]; then
-    record resume PASS "$FINAL"
+  elif [ "$STATUS" != done ]; then
+    record resume FAIL "status ${STATUS:-none}, not done; question: ${question:-none}"
+  elif ! result_is_alpha; then
+    record resume FAIL "status done, but RESULT.txt in $SCRATCH does not hold alpha"
   else
-    record resume FAIL "exit $RC, final ${FINAL:-none}; stderr in $WORK/resume.err"
+    record resume PASS "$FINAL"
   fi
 }
 
@@ -317,10 +321,9 @@ printf '%s\n' \
 
 printf 'fleet-live-check: scratch repository %s\n' "$SCRATCH"
 printf 'fleet-live-check: working folder %s (left in place)\n' "$WORK"
-printf 'fleet-live-check: missions folder checked by done: %s\n' "$MISSIONS_DIR"
 printf 'fleet-live-check: checks: %s\n' "$CHECKS"
 echo "fleet-live-check: each check is a full headless run on the real claude and uses usage."
-echo "fleet-live-check: claude starts in the harness root, so a run may leave mission folders and hook mode changes there. See the header, Leaves behind."
+echo "fleet-live-check: claude starts in the harness root, so a run may change hook modes there. See the header, Leaves behind."
 echo
 
 for c in $CHECKS; do

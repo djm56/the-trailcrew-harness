@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# fake-bin/claude — stands in for the real claude CLI in the harness-run tests.
+# fake-bin/claude — stands in for the real claude CLI in the harness-run tests and the
+# fleet-live-check runs.
 #
 # Records each argument on its own line in $FAKE_CLAUDE_ARGV, and the physical
 # directory it was started in in $FAKE_CLAUDE_ARGV.cwd. The argument after -p is also
@@ -7,9 +8,15 @@
 # prompt exactly even when it holds newlines. Then prints canned stream-json chosen by
 # $FAKE_CLAUDE_SCENARIO and exits with the code that scenario implies.
 #
+# The project folder is the value after the first --add-dir, which harness-run always passes
+# first. The mission folder is the path named after "FLEET MISSION FOLDER: " in the argv,
+# which harness-run passes on every run, the resume included. The scenarios that write files
+# write only into those two folders.
+#
 # Scenarios:
 #   done            init, one Agent hand-off, success, FLEET-DONE marker
-#   blocked_routine success, FLEET-STOP with gate_class routine
+#   blocked_routine success, FLEET-STOP with a question that names neither alpha nor beta
+#                   (the live check's block FAIL path)
 #   blocked_human   success, FLEET-STOP with gate_class human_required
 #   blocked_nogate  success, FLEET-STOP with no gate_class
 #   blocked_badgate success, FLEET-STOP with gate_class "maybe"
@@ -24,11 +31,18 @@
 #                   then wait (used to check that a signal reaches claude's children)
 #   plant_gitdir    rewrites the .git file of PROJECT_DIR to name $FAKE_CLAUDE_PLANT_TARGET
 #                   (the file is $FAKE_CLAUDE_PLANT_FILE), then the done outcome
-#   done_debrief    the done outcome, and first a new mission folder with a DEBRIEF.md
-#                   under $FAKE_CLAUDE_MISSIONS_DIR (used by fleet-live-check tests)
-#   block_then_other  a fresh run stops on one routine question; a --resume run stops on
-#                   a different routine question (the live check's resume PASS path)
-#   block_then_done a fresh run stops on a routine question; a --resume run ends done
+#   done_debrief    writes DEBRIEF.md (Outcome: done) into the mission folder and commits
+#                   NOTES.md in the project, then the done outcome (the done check's PASS path)
+#   done_no_debrief commits NOTES.md, writes no DEBRIEF.md, then the done outcome (done FAIL:
+#                   no DEBRIEF.md)
+#   done_no_notes   writes DEBRIEF.md and NOTES.md, but does not commit NOTES.md, then the done
+#                   outcome (done FAIL: NOTES.md not committed)
+#   block_then_other  a fresh run stops on a question that names alpha and beta; a --resume run
+#                   stops on a question that names neither (block PASS, resume FAIL: still blocked)
+#   block_then_done a fresh run stops on the alpha/beta question; a --resume run writes alpha to
+#                   RESULT.txt in the project and ends done (block PASS, resume PASS)
+#   block_then_wrong a fresh run stops on the alpha/beta question; a --resume run writes beta to
+#                   RESULT.txt in the project and ends done (block PASS, resume FAIL: wrong result)
 #
 # The session id: with --resume, $FAKE_CLAUDE_RESUME_SESSION if set, otherwise the --resume
 # id. Without it, $FAKE_CLAUDE_SESSION, otherwise sess-fake-1. A resume that reports a new
@@ -63,6 +77,60 @@ else
   SESS="${FAKE_CLAUDE_SESSION:-sess-fake-1}"
 fi
 
+# find_paths ARGS...
+# Sets PROJ to the first --add-dir value, and MISSION to the folder named after
+# "FLEET MISSION FOLDER: " in the argv. Both are empty when the argv does not name them.
+# Side effects: none.
+find_paths() {
+  local arg prev_arg=""
+  PROJ=""
+  MISSION=""
+  for arg in "$@"; do
+    if [ "$prev_arg" = "--add-dir" ] && [ -z "$PROJ" ]; then
+      PROJ="$arg"
+    fi
+    case "$arg" in
+      *"FLEET MISSION FOLDER: "*)
+        MISSION="${arg#*FLEET MISSION FOLDER: }"
+        MISSION="${MISSION%%. Write BRIEF.md*}"
+        ;;
+    esac
+    prev_arg="$arg"
+  done
+}
+
+# write_debrief
+# Writes DEBRIEF.md with Outcome done into the mission folder, as a closed /mission leaves it.
+# Side effects: creates the mission folder and DEBRIEF.md under MISSION.
+write_debrief() {
+  mkdir -p "${MISSION:?fake claude: no FLEET MISSION FOLDER in the argv}"
+  printf '# DEBRIEF\n\n- Outcome: done\n' > "$MISSION/DEBRIEF.md"
+}
+
+# write_notes
+# Writes NOTES.md into the project, uncommitted.
+# Side effects: creates PROJ/NOTES.md.
+write_notes() {
+  printf 'Phase 0 live check.\n' > "${PROJ:?fake claude: no --add-dir project in the argv}/NOTES.md"
+}
+
+# commit_notes
+# Writes NOTES.md into the project and commits it on the current branch.
+# Side effects: writes PROJ/NOTES.md and makes one commit in the project repository.
+commit_notes() {
+  write_notes
+  git -C "$PROJ" add NOTES.md
+  git -C "$PROJ" -c user.name=fake-claude -c user.email=fake-claude@example.invalid \
+    -c commit.gpgsign=false commit -q -m "chore: add NOTES.md for the live check"
+}
+
+# write_result TEXT
+# Writes TEXT and a newline to RESULT.txt in the project, uncommitted.
+# Side effects: creates PROJ/RESULT.txt.
+write_result() {
+  printf '%s\n' "$1" > "${PROJ:?fake claude: no --add-dir project in the argv}/RESULT.txt"
+}
+
 # emit_init
 # Prints the stream-json init line that carries the session id.
 emit_init() {
@@ -81,6 +149,8 @@ emit_result() {
   printf '{"type":"result","subtype":"%s","is_error":%s,"session_id":"%s","result":"%s"}\n' "$1" "$2" "$SESS" "$3"
 }
 
+find_paths "$@"
+
 case "${FAKE_CLAUDE_SCENARIO:-done}" in
   done)
     emit_init
@@ -93,11 +163,21 @@ case "${FAKE_CLAUDE_SCENARIO:-done}" in
     emit_result success false 'Work finished.\nFLEET-DONE: {\"summary\":\"planted\"}'
     ;;
   done_debrief)
-    # A new mission folder with a DEBRIEF.md, as a closed /mission leaves it.
-    mkdir -p "${FAKE_CLAUDE_MISSIONS_DIR:?FAKE_CLAUDE_MISSIONS_DIR must name the missions folder}/2026-12-15-fake-live-check"
-    printf '# DEBRIEF\n\nOutcome: done\n' > "$FAKE_CLAUDE_MISSIONS_DIR/2026-12-15-fake-live-check/DEBRIEF.md"
+    write_debrief
+    commit_notes
     emit_init
     emit_agent junior-developer
+    emit_result success false 'Work finished.\nFLEET-DONE: {\"summary\":\"did it\"}'
+    ;;
+  done_no_debrief)
+    commit_notes
+    emit_init
+    emit_result success false 'Work finished.\nFLEET-DONE: {\"summary\":\"did it\"}'
+    ;;
+  done_no_notes)
+    write_debrief
+    write_notes
+    emit_init
     emit_result success false 'Work finished.\nFLEET-DONE: {\"summary\":\"did it\"}'
     ;;
   block_then_other)
@@ -105,15 +185,25 @@ case "${FAKE_CLAUDE_SCENARIO:-done}" in
     if [ -n "$RESUME" ]; then
       emit_result success false 'Still need a decision.\nFLEET-STOP: {\"question\":\"Confirm the staging target?\",\"gate_class\":\"routine\"}'
     else
-      emit_result success false 'Need a decision.\nFLEET-STOP: {\"question\":\"Use the registry?\",\"gate_class\":\"routine\"}'
+      emit_result success false 'Need a decision.\nFLEET-STOP: {\"question\":\"Requirement one says alpha and requirement two says beta. Which one?\",\"gate_class\":\"routine\"}'
     fi
     ;;
   block_then_done)
     emit_init
     if [ -n "$RESUME" ]; then
+      write_result alpha
       emit_result success false 'Work finished.\nFLEET-DONE: {\"summary\":\"resumed\"}'
     else
-      emit_result success false 'Need a decision.\nFLEET-STOP: {\"question\":\"Use the registry?\",\"gate_class\":\"routine\"}'
+      emit_result success false 'Need a decision.\nFLEET-STOP: {\"question\":\"Requirement one says alpha and requirement two says beta. Which one?\",\"gate_class\":\"routine\"}'
+    fi
+    ;;
+  block_then_wrong)
+    emit_init
+    if [ -n "$RESUME" ]; then
+      write_result beta
+      emit_result success false 'Work finished.\nFLEET-DONE: {\"summary\":\"resumed\"}'
+    else
+      emit_result success false 'Need a decision.\nFLEET-STOP: {\"question\":\"Requirement one says alpha and requirement two says beta. Which one?\",\"gate_class\":\"routine\"}'
     fi
     ;;
   blocked_routine)

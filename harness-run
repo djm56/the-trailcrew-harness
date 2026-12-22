@@ -34,12 +34,18 @@
 #   claude-stream.jsonl  raw stream-json from each claude run, appended
 #   harness-run.log      human-readable log, appended. Every answer is logged here with
 #                        its source, answered_at and text, refused answers included.
-#   state.json           task_id, session_id, status, question, gate_class and reason.
-#                        Rewritten at each change of status. Through a resume, the
-#                        question, gate_class and session_id stay in it, so a resume that
+#   state.json           task_id, session_id, status, question, gate_class, reason and
+#                        mission_dir. Rewritten at each change of status. Through a resume,
+#                        the question, gate_class and session_id stay in it, so a resume that
 #                        fails or is killed returns to blocked and can be retried.
 #   brief.md             copy of BRIEF_FILE, written on a fresh run
+#   mission/             the mission folder for this run, created with mkdir when missing.
+#                        claude writes BRIEF.md, PROGRESS.md and DEBRIEF.md here, not in
+#                        .claude/missions/. It sits inside FLEET_RUN_DIR, so the --add-dir
+#                        for FLEET_RUN_DIR covers it and no other folder is added. Claude
+#                        treats .claude/ as protected, so a run cannot write there headless.
 #   Any of these that is a symlink stops the run before anything is written through it.
+#   mission/ also stops the run when it is a symlink, or exists and is not a folder.
 #
 # Fresh runs and resumes against an existing state.json:
 #   - same task, blocked: a fresh run repeats the blocked answer; a resume continues it.
@@ -110,6 +116,8 @@ STREAM=""
 LOG=""
 STATE=""
 BRIEF_RUN=""
+MISSION_ABS=""
+MISSION_SENTENCE=""
 SESSION_ID=""
 CHILD_PID=""
 CLAUDE_RC=0
@@ -246,19 +254,44 @@ check_links() {
   fi
 }
 
+# ensure_mission_dir
+# Makes sure the run's mission folder exists, creating it with mkdir when it is missing.
+# Called by fresh_run and resume_run after their refusal checks, and before anything is
+# written. The folder is always MISSION_ABS, inside FLEET_RUN_DIR, and claude is only given
+# --add-dir for FLEET_RUN_DIR. The mission_dir stored in state.json is written for the record
+# and never read back: it may name another spelling of the same folder, a folder that has
+# moved, or another task's folder, and none of those should block a run.
+# This is a check, not a lock: a link planted between this check and the mkdir is not caught.
+# Side effects: may create MISSION_ABS. Ends the run as failed, changing nothing, when
+# MISSION_ABS is a symlink, when it exists and is not a folder, or when mkdir fails.
+ensure_mission_dir() {
+  if [ -L "$MISSION_ABS" ]; then
+    end_failed "refusing to use a symlink as the mission folder in FLEET_RUN_DIR"
+  fi
+  if [ -e "$MISSION_ABS" ] && [ ! -d "$MISSION_ABS" ]; then
+    end_failed "the mission path in FLEET_RUN_DIR exists and is not a folder"
+  fi
+  if [ ! -d "$MISSION_ABS" ]; then
+    if ! mkdir "$MISSION_ABS" 2>/dev/null; then
+      end_failed "could not create the mission folder in FLEET_RUN_DIR"
+    fi
+  fi
+}
+
 # write_state STATUS QUESTION GATE_CLASS SESSION REASON
 # Rewrites state.json with the task's latest status.
 # Args: STATUS, the status. QUESTION, the open question, or "". GATE_CLASS, routine,
 # human_required, or "". SESSION, the session id to resume later, or "". REASON, the
 # failure reason, or "".
+# The mission_dir key is MISSION_ABS, set by main before any write.
 # Side effects: writes state.json through a temporary file in FLEET_RUN_DIR, after
 # check_links. A failed write is reported as a warning and the run goes on.
 write_state() {
   local new_status="$1" question="$2" gate="$3" session="$4" reason="$5"
   check_links
   if ! jq -n --arg task_id "$TASK_ID" --arg session_id "$session" --arg status "$new_status" \
-      --arg question "$question" --arg gate_class "$gate" --arg reason "$reason" \
-      '{task_id: $task_id, session_id: $session_id, status: $status, question: $question, gate_class: $gate_class, reason: $reason}' \
+      --arg question "$question" --arg gate_class "$gate" --arg reason "$reason" --arg mission_dir "$MISSION_ABS" \
+      '{task_id: $task_id, session_id: $session_id, status: $status, question: $question, gate_class: $gate_class, reason: $reason, mission_dir: $mission_dir}' \
       > "$STATE.tmp" 2>/dev/null || ! mv -f "$STATE.tmp" "$STATE" 2>/dev/null; then
     say "warning: could not write state.json"
   fi
@@ -590,9 +623,9 @@ run_claude() {
     set -- -p "$prompt"
   fi
   # --resume does not restore --add-dir, the permission mode or the system prompt, so every
-  # run passes them all again.
+  # run passes them all again, the mission folder sentence included.
   set -- "$@" --add-dir "$PROJECT_ABS" --add-dir "$RUN_ABS" \
-    --append-system-prompt "$HEADLESS_SENTENCE FLEET RUN: task_id $TASK_ID, slot $SLOT. Follow the Fleet Runs subsection of Headless Mode in .claude/agents/orchestrator.md." \
+    --append-system-prompt "$HEADLESS_SENTENCE FLEET RUN: task_id $TASK_ID, slot $SLOT. Follow the Fleet Runs subsection of Headless Mode in .claude/agents/orchestrator.md. $MISSION_SENTENCE" \
     --permission-mode acceptEdits --max-turns 200 --output-format stream-json --verbose \
     --permission-prompts none
 
@@ -757,8 +790,8 @@ analyse_and_finish() {
 # fresh_run
 # Starts a new run of the brief, unless state.json rules it out (see the header). A task
 # blocked on this run folder has its blocked answer repeated and claude is not started.
-# Side effects: may copy the brief into the run folder, rewrites state.json, runs claude,
-# and ends the script.
+# Side effects: may create the mission folder and copy the brief into the run folder, rewrites
+# state.json, runs claude, and ends the script.
 fresh_run() {
   if [ "$ST_EXISTS" = 1 ] && [ "$ST_TASK" = "$TASK_ID" ]; then
     SESSION_ID="$ST_SESSION"
@@ -792,6 +825,7 @@ fresh_run() {
   emit_event progress "harness-run started for task $TASK_ID"
 
   check_links
+  ensure_mission_dir
   if [ "$BRIEF_ABS" -ef "$BRIEF_RUN" ]; then
     :
   elif ! cp "$BRIEF_ABS" "$BRIEF_RUN"; then
@@ -801,7 +835,7 @@ fresh_run() {
   SESSION_ID=""
   STATE_MOVED=1
   write_state running "" "" "" ""
-  run_claude "/mission Read the brief at $BRIEF_RUN and carry it out. The project directory is $PROJECT_ABS." ""
+  run_claude "/mission Read the brief at $BRIEF_RUN and carry it out. The project directory is $PROJECT_ABS. $MISSION_SENTENCE" ""
   analyse_and_finish
 }
 
@@ -810,9 +844,9 @@ fresh_run() {
 # this task: a blocked task, or an interrupted resume (running with a question). The
 # answer is logged, source and text included, before anything else. An answerer never
 # clears a gate other than routine, so that case is repeated without starting claude.
-# Side effects: logs the answer, rewrites state.json, runs claude with --resume, and ends
-# the script. A failed or killed resume leaves state.json blocked with the same question,
-# gate and session (see fail_run).
+# Side effects: logs the answer, may create the mission folder, rewrites state.json, runs
+# claude with --resume, and ends the script. A failed or killed resume leaves state.json
+# blocked with the same question, gate and session (see fail_run).
 resume_run() {
   local resumable=0
   if [ "$ST_EXISTS" = 1 ] && [ "$ST_TASK" = "$TASK_ID" ]; then
@@ -843,6 +877,7 @@ resume_run() {
     end_failed "the blocked run has no session id to resume"
   fi
 
+  ensure_mission_dir
   SESSION_ID="$ST_SESSION"
   RESUMING=1
   emit_event progress "resuming task $TASK_ID with an answer from $SOURCE"
@@ -872,6 +907,9 @@ main() {
   LOG="$RUN_ABS/harness-run.log"
   STATE="$RUN_ABS/state.json"
   BRIEF_RUN="$RUN_ABS/brief.md"
+  # The mission folder sits inside RUN_ABS, which claude is already given with --add-dir.
+  MISSION_ABS="$RUN_ABS/mission"
+  MISSION_SENTENCE="FLEET MISSION FOLDER: $MISSION_ABS. Write BRIEF.md, PROGRESS.md and DEBRIEF.md there, not in .claude/missions/."
   SLOT="${FLEET_SLOT:-unset}"
 
   check_links
