@@ -5476,8 +5476,9 @@ expect DENY  "--null off the flag list (mutant), the same call is refused" "$WGX
 # reads every value letter as taking the next word, and each of these is refused again.
 wg_mutant xattach -e 's/if (index(vl, c) > 0) return (i == length(u))/if (index(vl, c) > 0) return 1/'
 WGXA="$WGM"
-# The replace string here is @, not {}: the guard reads an unquoted { or } as a command break (see the step 4.13 report),
-# so a {} case would not reach this rule.
+# The replace string here is @, not {}. Step 4.13 chose @ because the scanner then read an unquoted { or } as a command
+# break, so a {} case did not reach this rule. Mission 2026-12-22-brace-command-break, step 1, removed that break for a
+# brace inside a word, so a {} case reaches the rule now (see the brace tests below); @ stays as it was written.
 for fc in 'find . -name x | xargs -I@ cp @ "$dst"' 'ls | xargs -0 -I@ mv @ "$dir"' 'ls | xargs -0I@ mv @ "$dir"' \
           'ls | xargs -d, grep "$p"' 'ls | xargs -n1 grep "$p"' 'ls | xargs -P4 -n1 grep "$p"'; do
   expect ALLOW "an option with its value attached: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
@@ -6171,8 +6172,82 @@ wg_flip "git checkout-index --prefix= through a symlink" "$WGM" "$WGP" 'git chec
 wg_flip "git archive -o through a symlink"    "$WGM" "$WGP" 'git archive -o link/pre-commit HEAD'
 wg_flip "git format-patch -o through a symlink" "$WGM" "$WGP" 'git format-patch -o link HEAD'
 # W-B: the # in ${#x} is not a comment.
-wg_mutant lenparam -e 's#k = brace_len(c, i) }#k = 1 }#'
-wg_flip "\${#x} hides a write through a symlink" "$WGM" "$WGP" 'echo ${#x}; cp x link/pre-commit'
+# Mission 2026-12-22-brace-command-break, step 1: a brace is no longer a command break, so the # after the { of ${#x} is
+# not at the start of a word and cannot start a comment even without brace_len. The old lenparam mutant (it made brace_len
+# read 1) no longer flips this call (it was a control for the old break), so the call is kept as a plain DENY with no mutant.
+wg_both DENY "$WGP" 'echo ${#x}; cp x link/pre-commit'
+# Mission 2026-12-22-brace-command-break, step 1 (review 4.14 C-1): an unquoted { or } inside a word is a character of
+# that word, so the words after it are words of the same command. The bracebreak mutant puts the old reading back (a
+# brace in a word cuts the command), and each call below passes again.
+wg_mutant bracebreak -e 's#gsub(/\\003/, "{", x)#gsub(/\\003/, "\\n", x)#'
+wg_flip "cp pre-commit {} link/ (a brace word, then a symlink target)" "$WGM" "$WGP" 'cp pre-commit {} link/'
+wg_flip "mv pre-commit {} link/"              "$WGM" "$WGP" 'mv pre-commit {} link/'
+wg_flip "cp pre-commit {} -tlink x (an option after a brace)" "$WGM" "$WGP" 'cp pre-commit {} -tlink x'
+wg_flip "uniq x{} link/pre-commit"            "$WGM" "$WGP" 'uniq x{} link/pre-commit'
+wg_flip "tree -P x{} -o link/pre-commit"      "$WGM" "$WGP" 'tree -P x{} -o link/pre-commit'
+wg_flip "rg x ./evil.sh ./{} --pre=sh"        "$WGM" "$WGP" 'rg x ./evil.sh ./{} --pre=sh'
+wg_flip "curl -q -sI -H x{} -Kcfg"            "$WGM" "$WGP" 'curl -q -sI -H x{} -Kcfg'
+wg_flip "git fetch origin {} --upload-pack=x" "$WGM" "$WGP" 'git fetch origin {} --upload-pack=x'
+wg_flip "xargs -I{} with an expansion as the command" "$WGM" "$WGP" 'F=find; ls | xargs -I{} $F {} .'
+wg_flip "xargs fakeroot {} \$F ."             "$WGM" "$WGP" 'xargs fakeroot {} $F .'
+wg_flip "parallel echo {} \"\$f\" ::: a"      "$WGM" "$WGP" 'parallel echo {} "$f" ::: a'
+# A lone { or } among the arguments (cp a { b) is a plain word in bash and syntax in zsh, so it is read both ways
+# and refused when either reading is. The braceamb mutant reads it only as a plain word (the bash reading).
+wg_mutant braceamb -e 's/if (cp || cutall) {/if (cp) {/'
+wg_flip "if grep x f { cp x link/pre-commit } (zsh short form)" "$WGM" "$WGP" 'if grep x f { cp x link/pre-commit }'
+wg_flip "repeat 3 { cp x link/pre-commit } (zsh short form)" "$WGM" "$WGP" 'repeat 3 { cp x link/pre-commit }'
+# A lone brace read as a plain word still leaves the words after it in the same command, and they are judged.
+wg_list DENY "$WGP" <<'WGB3'
+cp pre-commit { link/
+cp pre-commit } link/
+cp x { -tlink y
+WGB3
+wg_flip "{ cp x link/pre-commit } (zsh closes a group with no ;)" "$WGM" "$WGP" '{ cp x link/pre-commit }'
+# The group keyword still separates commands, so what follows it is judged as a command of its own.
+wg_list DENY "$WGP" <<'WGB1'
+{ cp x link/pre-commit; }
+cd link && { cp x pre-commit; }
+{ ls; } ; cp x link/pre-commit
+if true; then { cp x link/pre-commit; }; fi
+! { cp x link/pre-commit; }
+time { cp x link/pre-commit; }
+coproc { cp x link/pre-commit; }
+function f { cp x link/pre-commit; }
+f() { cp x link/pre-commit; }
+{ { cp x link/pre-commit; }; }
+echo a | { cp x link/pre-commit; }
+for f in a; do { cp x link/pre-commit; }; done
+echo }; cp x link/pre-commit
+WGB1
+# Calls that stay allowed: a brace word with nothing the guard reads after it, and a group that writes a safe file.
+wg_list ALLOW "$WGP" <<'WGB2'
+ls {}
+echo {}
+echo { x
+echo x }
+cp a { b
+cp a } b
+cp a b
+cp -- a b
+find . -name '{}'
+{ ls; }
+cd src && { cp x y; }
+cp pre-commit -t{} x
+cp pre-commit {}link/
+ls | xargs -I {} cp {} "$dst"
+parallel gzip {} ::: a
+parallel 'gzip {}' ::: a
+git commit -m {x}
+WGB2
+# Brace expansion fails closed (operator decision, 2026-12-22 14:28 UTC): any unquoted brace expansion is refused
+# wherever targets or options are read. cp file{,.bak}, mkdir -p src/{a,b} and echo {a,b} are over-refusals, named in
+# the header (Known limitations, Options made by a glob or an expansion) and pinned here so a change to the rule is seen.
+wg_mutant bracetrig2 -e 's/if (brace_expands(s)) return/if (0) return/'
+for bc in 'cp {-t,link} pre-commit' 'cp pre-commit hook{link/,}' 'cp file{,.bak}' 'echo {a,b}' 'mkdir -p src/{a,b}' 'cp pre-commit {1..2}'; do
+  expect_reason "brace expansion is refused: $bc" "$WGUARD" "$(wg_bash "$bc" "$WGP")" "it has a brace expansion, which can build .git"
+done
+wg_flip "cp {-t,link} pre-commit (an option built by a brace expansion)" "$WGM" "$WGP" 'cp {-t,link} pre-commit'
+wg_flip "cp pre-commit link{/,} (a target built by a brace expansion)" "$WGM" "$WGP" 'cp pre-commit link{/,}'
 # W-C: braces in quoted text do not trigger a full read. The mutant reads them again, and refuses the runner.
 wg_mutant quotedbrace -e 's#^  s = unquoted(s)$#  s = s#'
 expect ALLOW "an awk program with braces and a comma passes"                     "$WGUARD" "$(wg_bash "awk '{ print \$1,\$2 }' notes.txt" "$WGP")"
@@ -6460,6 +6535,19 @@ wg_awk_run() {
   expect DENY  "[$wal] cp into ~/.gitconfig"                    "$WGUARD" "$(wg_bash 'cp x ~/.gitconfig' "$WGP")"
   expect DENY  "[$wal] git archive -o through a symlink"        "$WGUARD" "$(wg_bash 'git archive -o link/pre-commit HEAD' "$WGP")"
   expect DENY  "[$wal] \${#x} then a write through a symlink"   "$WGUARD" "$(wg_bash 'echo ${#x}; cp x link/pre-commit' "$WGP")"
+  # Mission 2026-12-22-brace-command-break, step 1: a brace inside a word does not end the command.
+  expect DENY  "[$wal] cp pre-commit {} link/"                  "$WGUARD" "$(wg_bash 'cp pre-commit {} link/' "$WGP")"
+  expect DENY  "[$wal] uniq x{} link/pre-commit"                "$WGUARD" "$(wg_bash 'uniq x{} link/pre-commit' "$WGP")"
+  expect DENY  "[$wal] tree -P x{} -o link/pre-commit"          "$WGUARD" "$(wg_bash 'tree -P x{} -o link/pre-commit' "$WGP")"
+  expect DENY  "[$wal] rg x ./evil.sh ./{} --pre=sh"            "$WGUARD" "$(wg_bash 'rg x ./evil.sh ./{} --pre=sh' "$WGP")"
+  expect DENY  "[$wal] curl -q -sI -H x{} -Kcfg"                "$WGUARD" "$(wg_bash 'curl -q -sI -H x{} -Kcfg' "$WGP")"
+  expect DENY  "[$wal] git fetch origin {} --upload-pack=x"     "$WGUARD" "$(wg_bash 'git fetch origin {} --upload-pack=x' "$WGP")"
+  expect DENY  "[$wal] xargs -I{} with an expansion command"    "$WGUARD" "$(wg_bash 'F=find; ls | xargs -I{} $F {} .' "$WGP")"
+  expect DENY  "[$wal] cp pre-commit { link/ (lone brace)"      "$WGUARD" "$(wg_bash 'cp pre-commit { link/' "$WGP")"
+  expect DENY  "[$wal] group keyword still separates"           "$WGUARD" "$(wg_bash 'cd link && { cp x pre-commit; }' "$WGP")"
+  expect DENY  "[$wal] brace expansion cp file{,.bak}"          "$WGUARD" "$(wg_bash 'cp file{,.bak}' "$WGP")"
+  expect ALLOW "[$wal] ls {}"                                   "$WGUARD" "$(wg_bash 'ls {}' "$WGP")"
+  expect ALLOW "[$wal] a group that writes a safe file"         "$WGUARD" "$(wg_bash 'cd src && { cp x y; }' "$WGP")"
   expect ALLOW "[$wal] curl -q -sI"                             "$WGUARD" "$(wg_bash 'curl -q -sI http://localhost' "$WGP")"
   expect ALLOW "[$wal] an awk program with braces and a comma"  "$WGUARD" "$(wg_bash "awk '{ print \$1,\$2 }' notes.txt" "$WGP")"
   expect DENY  "[$wal] cp -rt attached to .git/hooks"           "$WGUARD" "$(wg_bash 'cp -rt.git/hooks x' "$WGP")"

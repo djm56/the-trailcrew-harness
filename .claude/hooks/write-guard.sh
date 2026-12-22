@@ -53,7 +53,8 @@
 #       sort (-o FILE, -oFILE, -uo FILE, --output FILE, --output=FILE and its abbreviations), tree (-o FILE, -oFILE)
 #       and uniq (its second non-option word is the output file). tree and uniq are pre-allowed in
 #       .claude/settings.json (Bash(tree:*), Bash(uniq:*)); sort is not, and neither are rg and curl: the operator
-#       removed their allow rules on 2026-12-19 (step 4.18, review 4.16 W-1). Any redirect (> >> >| &> <> n>,
+#       removed their allow rules on 2026-12-19 (step 4.15, commit 67c2255; review 4.19 S-1 corrected the step, which
+#       an earlier version of this header gave as 4.18). Any redirect (> >> >| &> <> n>,
 #       and the zsh clobber forms >! >>! >>| &>! &>>!) whose target has a .git component is refused too, whatever
 #       command it is on (echo x > .git/hooks/pre-push). A redirect to /dev/null, /dev/stderr, /dev/stdout or
 #       /dev/tty, and a descriptor copy such as 2>&1, is not a write.
@@ -98,12 +99,13 @@
 #       rg and sort with an expansion, or a glob that starts with *, ? or [, among their words before -- (it may be or
 #       match --pre=sh), except as the value of rg -e, --regexp, -f, --file, -g, --glob or sort -k, --key, -t,
 #       --field-separator, -o, --output, -S, --buffer-size, -T, --temporary-directory (step 4.13, review 4.12 W-B).
-#       These word rules read only the words the scanner gives them, as they are written. They do not hold in two
-#       cases, both NOT closed (Known limitations, The brace command break and Options made by a glob or an
-#       expansion): a word after an unquoted { or } is never read as a word of the same command (rg x ./evil.sh ./{}
-#       --pre=sh, curl -q -sI -H x{} -Kcfg pass), and a glob or an expansion that the shell turns into one of these
-#       options is not read (rg x -*, rg x --p*, sort -S 1 --comp* big, rg -e $p . with p='x --pre=sh', curl -q -sI
-#       -* with a file named -Kcfg). In the git program options that follow, the same two limits apply.
+#       These word rules read only the words the scanner gives them, as they are written. They do not hold in one
+#       case, NOT closed (Known limitations, Options made by a glob or an expansion): a glob or an expansion that the
+#       shell turns into one of these options is not read (rg x -*, rg x --p*, sort -S 1 --comp* big, rg -e $p . with
+#       p='x --pre=sh', curl -q -sI -* with a file named -Kcfg). The other case, a word after an unquoted { or } that
+#       the scanner took for the end of the command (rg x ./evil.sh ./{} --pre=sh, curl -q -sI -H x{} -Kcfg), is closed
+#       (Known limitations, The brace command break, closed): those words are read as words of the same command. In the
+#       git program options that follow, the same holds.
 #       In the subcommands that take one of them (push, send-pack, fetch-pack, fetch, pull, clone, ls-remote, archive
 #       and rebase, from the git 2.43 documentation and source), in any other subcommand the guard does not list, in an
 #       alias, and where it cannot name the subcommand (an expansion, or a global option it does not read, before it),
@@ -236,10 +238,10 @@
 #       reading: it takes the next word unless it holds an = or is one letter and digits. Within the search, a word that
 #       holds $ or a backtick, even quoted, is refused (xargs env -S '${F} .'). After the command word, words are its
 #       arguments and pass (ls | xargs grep "$pat", ls | xargs -0 grep "$pat", find . -name x | xargs -I@ cp @
-#       "$dst"). NOT closed: the scanner reads an unquoted { or } as a command break in a command that does not
-#       trigger, so the words after a {} (xargs -I{} $F . {}, parallel echo {} "$f" ::: a) are read as a new simple
-#       command and never reach these rules. This is one case of a wider gap that predates this mission and reaches
-#       every word-reading rule, not only xargs and parallel; see Known limitations, The brace command break.
+#       "$dst"). The words after a {} (xargs -I{} $F . {}, parallel echo {} "$f" ::: a) reach these rules: since step 1
+#       of mission 2026-12-22-brace-command-break the scanner no longer reads an unquoted { or } that touches a word
+#       character as the end of the command, so both are refused here ($F and "$f" are expansions after the command
+#       word; see Known limitations, The brace command break, closed).
 #       rg and sort run a program through an option (rg --pre and --hostname-bin, sort --compress-program),
 #       and xargs and parallel add words from stdin, so a file named --pre=sh is an option to them: rg or sort (or a
 #       path ending /rg or /sort) in the search is refused unless a -- follows it (ls | xargs rg -n x -- passes; step
@@ -328,8 +330,11 @@
 #      plain command. A brace expansion is looked for in unquoted text only, so an awk program in single quotes
 #      that holds braces and a comma does not trigger. What this costs: a command that names .git (or has a brace
 #      expansion) and also uses a heredoc, comment, substitution, subshell or brace is refused. A command that
-#      triggers on nothing is not refused for its syntax. It is still scanned, tolerantly: ( ) { } read as
-#      separators, a # at the start of a word as a comment (as in the shell), a backslash as the shell reads it (an
+#      triggers on nothing is not refused for its syntax. It is still scanned, tolerantly: ( ) read as
+#      separators, { and } read as the shell reads them (a whole word in command position is the group keyword and
+#      separates, as ; does; a brace that touches a word character is a character of its word, so x{}, -I{} and
+#      ./{} stay inside their words; a lone brace among the arguments is read both ways, as a character and as a
+#      separator, and the command is judged on both), a # at the start of a word as a comment (as in the shell), a backslash as the shell reads it (an
 #      unquoted one is removed and the next character taken literally, a backslash and a newline are removed
 #      together, and inside double quotes one is removed before $ ` " and \), an expansion it cannot read as a plain
 #      $. Every
@@ -448,58 +453,56 @@
 #     every quote there; the GNU parallel replacement strings that run Perl ({= =}) and --rpl, which defines one, run
 #     code the guard does not read, and so do the options parallel reads from its own files (~/.parallel/config, a
 #     profile named by -J), as the A program run from disk entry says.
-#   - The brace command break. NOT closed; carried to a later mission (the brace-gap mission) by the operator decision
-#     of 2026-12-18 14:13 UTC, confirmed 2026-12-18 15:09 UTC and 2026-12-19. It predates mission
-#     2026-12-17-git-config-exec-routes-2 and was found there by probe (steps 4.13 and 4.14, review 4.14 C-1). In a
-#     command that names none of the triggers, the scanner reads an unquoted { or } as a command break (the tolerant
-#     read in scan), so every word after it is read as part of a new simple command. The shell reads a brace inside a
-#     word ({}, -I{}, x{}) as a plain character, so to the shell those words still belong to the first command. Every
-#     rule that reads the words of a command, and that no trigger ties down, misses them:
-#       * the option rules of rg, sort and curl: rg x ./evil.sh ./{} --pre=sh runs sh ./evil.sh, and curl -q -sI -H x{}
-#         -Kcfg reads cfg (review 4.14 C-1). Since 2026-12-19 rg, sort, curl -q -sI and curl -q -I are not
-#         pre-allowed in .claude/settings.json (the operator removed those allow rules), so the permission prompt is
-#         the control for these three commands. An allow rule for any of them would reopen this route.
-#       * the git program options (--upload-pack, --receive-pack, --exec, clone -u, grep -O, --exec-path=DIR): git
-#         fetch origin {} --upload-pack=x is read as git fetch origin. git fetch, pull, clone, ls-remote, archive,
-#         rebase and grep are not pre-allowed in the forms that take the options (the fetch and pull allow rules are
-#         exact commands with no trailing :*), so the prompt applies to them. git push IS pre-allowed
-#         (Bash(git push origin:*), Bash(git push -u origin:*)), so the prompt is not the control for git push origin
-#         {} --receive-pack=x: push-guard.sh is. It judges every command that its scope test reads as git push, and
-#         refuses any option other than -u or --set-upstream, any brace or other shell syntax, and (with jq or tr
-#         missing) every push (read in the push-guard.sh header, step 4.18, review 4.16 W-2). git diff, git log and
-#         git show are pre-allowed; their --output is a trigger, and is still refused after a brace.
-#       * the write targets and sources of cp and mv, which ARE pre-allowed (Bash(cp:*), Bash(mv:*)), so no prompt
-#         guards this route: in cp pre-commit {} hooklink/ the guard takes {} as nothing and judges pre-commit as
-#         the target, so hooklink/ (a symlink into .git/hooks) is never sent to the symlink check, and the shell
-#         copies pre-commit into .git/hooks (found by reading). mv, and an option such as -t after a brace, are read
-#         the same way. Review 4.16 CR-1 names the same route for the write targets of uniq and tree, which are
-#         pre-allowed too (Bash(uniq:*), Bash(tree:*)): uniq x{} hooklink/pre-commit (the output file, the second
-#         non-option word, is read as a word of a new command) and tree -P x{} -o hooklink/pre-commit (the -o is read
-#         after the break). So cp pre-commit {} hooklink/, mv in the same spelling, uniq x{} hooklink/pre-commit and
-#         tree -P x{} -o hooklink/pre-commit run with no prompt. Review 4.16 CR-2, found by reading and NOT probed:
-#         cp pre-commit -* in a folder that holds a planted file named -thooklink (the shell expands the glob to the
-#         word -thooklink, which cp reads as -t hooklink, so hooklink is the target; the guard reads the words as
-#         written and does not see a -t, and a glob is judged only in a command that names .git, see Globs and
-#         expansions in write targets below), and mv the same way. It also runs with no prompt. This is a glob
-#         route, not a brace one, and is recorded under Options made by a glob or an expansion as well.
-#         Precondition for every route in this item: a symlink into .git/hooks (hooklink above) must already exist.
-#         What controls the precondition, as read in the hooks and settings on 2026-12-21 (review 4.16 W-3): the
-#         plain ways to make that link are refused or prompt. ln and link judge every word and refuse one with a .git
-#         component, and are not pre-allowed (Bash(ln *.git/*) is also on the deny list), so a spelling the guard
-#         cannot read still meets the prompt; cp -s and cp -l judge their sources and refuse one in .git; and the
-#         plain write through the link (cp pre-commit hooklink/) is refused by the symlink check. The remaining route
-#         is a tracked symlink that arrives through a pre-allowed git command: git switch, git checkout and git pull
-#         (and git merge, git restore and git stash, also pre-allowed) write the files a commit holds, and nothing in
-#         .claude/hooks reads what a commit holds, so nothing in the hooks stops a branch that tracks hooklink as a
-#         symlink to .git/hooks. Unconfirmed: that git itself checks such a symlink out as a symlink into .git was
-#         not tested in this step. Accepted by the operator on 2026-12-21 06:31 UTC ("Accept, fix later") as a named
-#         limitation, carried to the brace-gap mission. NOT guarded by the prompt.
-#       * the xargs and parallel rules: xargs -I{} $F . {} and parallel echo {} "$f" ::: a pass (see the find bullet).
-#         xargs and parallel are not pre-allowed, so the prompt applies.
-#     What still holds: a trigger in the text (a .git path, hooksPath, a find action word, --output and the rest)
-#     makes the command read in full, and there a brace is syntax the guard does not read, so the command is refused.
-#     The fix is in the scanner: read a brace that is part of a word as a word character, and keep the break only for
-#     a { or } that stands alone.
+#   - The brace command break. CLOSED by mission 2026-12-22-brace-command-break, step 1. History, kept so the record
+#     is whole (it answers review 6.2 S-3). It predates mission 2026-12-17-git-config-exec-routes-2 and was found there
+#     by probe (steps 4.13 and 4.14, review 4.14 C-1). In a command that names none of the triggers, the scanner read
+#     an unquoted { or } as a command break (the tolerant read in scan), so every word after it was read as part of a
+#     new simple command, while the shell reads a brace inside a word ({}, -I{}, x{}) as a plain character, so to the
+#     shell those words still belonged to the first command. Every rule that reads the words of a command, and that no
+#     trigger ties down, missed them: the option rules of rg, sort and curl (rg x ./evil.sh ./{} --pre=sh, curl -q
+#     -sI -H x{} -Kcfg); the git program options (git fetch origin {} --upload-pack=x, and git push origin {}
+#     --receive-pack=x, where push-guard.sh was the control); the write targets and sources of cp and mv, which are
+#     pre-allowed, so no prompt guarded them (cp pre-commit {} hooklink/ and mv in the same spelling: the guard took
+#     {} as nothing and judged pre-commit as the target, so hooklink/, a symlink into .git/hooks, was never sent to
+#     the symlink check); the write targets of uniq and tree, pre-allowed too (review 4.16 CR-1: uniq x{}
+#     hooklink/pre-commit, tree -P x{} -o hooklink/pre-commit); and the xargs and parallel rules (xargs -I{} $F . {},
+#     parallel echo {} "$f" ::: a). Operator decisions on it, in order: 2026-12-18 14:13 UTC, to carry it to a later
+#     mission, which rested on the premise that the gap was guarded by the permission prompt (it was not, for the
+#     pre-allowed cp, mv, uniq, tree and git push); 2026-12-18 15:09 UTC, "Remove allow rules" (rg, sort and curl);
+#     the edit that removed them, 2026-12-19 (step 4.15, commit 67c2255); and 2026-12-21 06:31 UTC, "Accept, fix
+#     later" for the cp, mv, uniq and tree routes (review 4.16 CR-1). This mission is the fix.
+#     What the scanner does now (bracecut and bracecut1 in the scanner): an unquoted { or } that is a whole word in
+#     command position (the start of a command, or after ; & && || | a newline or a ( ), or after then, do, else, if,
+#     elif, while, until, !, time, coproc, a VAR=value prefix or function NAME) is the group keyword and still cuts the
+#     command, so { cp x hooklink/y; } is judged as before. A brace that touches a word character ({}, -I{}, x{},
+#     ./{}, {a,b}) is a character of its word, and the words after it are words of the same command. A lone { or } among
+#     the arguments (cp a { b) is a plain word in bash and a keyword or the end of a group in zsh (zsh takes } as the
+#     end of a group with no ; before it, and { as the body of if cmd { body } and repeat 3 { body }; this was read
+#     from memory, and zsh was not installed to test it), so it is read both ways: once as a character and once as a
+#     cut, and the command is refused when either reading is. That reading doubles the words of such a command, which
+#     counts toward the 4000-word and 2000-command bounds, and it over-refuses nothing the cut alone did not (the cut
+#     is the earlier reading). A brace that is the first character of a word ({cp) is a character of that word, as in
+#     bash and zsh, so {cp x y; } runs no cp; the guard no longer cuts there. What still holds: a trigger in the text
+#     (a .git path, hooksPath, a find action word, --output and the rest) makes the command read in full, and there a
+#     brace is syntax the guard does not read, so the command is refused. An unquoted brace expansion is a trigger
+#     too and is refused in every command; see Brace expansion below.
+#   - A symlink into .git/hooks as the precondition of the cp, mv, uniq and tree routes (the routes of review 4.16
+#     CR-1 and CR-2; review 4.19 W-1, S-3). Every route to a write through a link needs the link to exist (hooklink
+#     in the examples). What controls that, as read in the hooks and settings on 2026-12-21 (review 4.16 W-3): the
+#     plain ways to make that link are refused or prompt. ln and link judge every word and refuse one with a .git
+#     component, and are not pre-allowed (Bash(ln *.git/*) is also on the deny list), so a spelling the guard cannot
+#     read still meets the prompt; cp -s and cp -l judge their sources and refuse one in .git; and the plain write
+#     through the link (cp pre-commit hooklink/) is refused by the symlink check. Three routes bring such a link in
+#     with no prompt (review 4.19 W-1; an earlier version of this entry called the third one the remaining route, and
+#     it was not the only one): (1) a tracked symlink that arrives through a pre-allowed git command: git switch, git
+#     checkout and git pull (and git merge, git restore and git stash, also pre-allowed) write the files a commit
+#     holds, and nothing in .claude/hooks reads what a commit holds, so nothing in the hooks stops a branch that
+#     tracks hooklink as a symlink to .git/hooks (unconfirmed: that git itself checks such a symlink out as a symlink
+#     into .git was not tested); (2) text scanning with an unread expansion, where cp -s and cp -l judge only a literal
+#     .git (see the Text scanning entry and the Symlinks and hard links made in the same command entry); and (3)
+#     copies that keep a link (cp -a, cp -P, cp -r copy a symlink as a symlink; see the Symlinks and hard links made
+#     in the same command entry). The precondition still matters for the glob route below (review 4.16 CR-2), which
+#     the brace fix does not close.
 #   - Options made by a glob or an expansion. NOT closed; carried to a later mission by the same operator decision
 #     (review 4.14 C-2). The option rules of rg, sort and curl read the words as written. A glob or an expansion that
 #     the shell turns into one of those options is not read: rg x -* and rg x --p* (a file named --pre=sh in the
@@ -512,9 +515,17 @@
 #     (review 4.16 CR-2, found by reading and NOT probed): cp pre-commit -* with a planted file named -thooklink
 #     in the folder expands to cp pre-commit -thooklink, which copies into hooklink, and mv the same way. The
 #     brace-break routes of review 4.16 CR-1 (cp and mv, and the pre-allowed uniq and tree, with a brace in a word)
-#     run with no prompt as well. Both need a symlink into .git/hooks that already exists; what controls that
-#     precondition, and what does not, is set out in The brace command break above. Accepted by the operator on
-#     2026-12-21 06:31 UTC ("Accept, fix later") as a named limitation, carried to the brace-gap mission.
+#     are closed by mission 2026-12-22-brace-command-break, step 1 (The brace command break, CLOSED). The glob route
+#     needs a symlink into .git/hooks that already exists; what controls that precondition, and what does not, is
+#     set out in the entry above. Accepted by the operator on 2026-12-21 06:31 UTC ("Accept, fix later") as a named
+#     limitation, carried to a later mission. Step 3 of this mission handles what remains here.
+#     The brace-expansion part of this gap IS closed, by refusal: an unquoted brace expansion (a { followed, before a
+#     }, by a , or ..) is a trigger, the command is read in full, and the brace is refused as syntax the guard does
+#     not read, wherever the targets or options are read (cp {-t,link} pre-commit, cp pre-hook{link/,}, echo {a,b}).
+#     Operator decision of 2026-12-22 14:28 UTC: fail closed. The over-refusal is named: cp file{,.bak}, mkdir -p
+#     src/{a,b} and echo {a,b} are refused although they write nothing the guard cares about. A narrower sound rule
+#     exists (refuse a brace expansion only in a command whose words the guard reads for targets or options); it is
+#     NOT implemented, and is proposed to the operator.
 #   - Words added from stdin through xargs, for a command that writes (review 4.14 W-3, found by probe in step 4.13).
 #     xargs adds the lines of its input as words, and the guard does not see them: cat list | xargs cp evil, with
 #     .git/hooks/pre-commit in list, copies into .git/hooks, and cat list | xargs uniq writes its second input word.
@@ -533,8 +544,8 @@
 #     checked for a way to write a file: ls, cat, head, tail, wc, grep, rg, diff, stat, date, pwd, which, cut and jq
 #     have none; file -C -m X writes X.mgc (a file that git does not run); find, sort, uniq and tree are covered
 #     above. (rg and sort are not pre-allowed since 2026-12-19.) The options that make an allowed command run a
-#     program or read a config file are refused by word, as written and only before any unquoted { or } (see The
-#     brace command break and Options made by a glob or an expansion, both NOT closed) (rg
+#     program or read a config file are refused by word, as written (see Options made by a glob or an expansion,
+#     NOT closed; a brace no longer hides the words after it, see The brace command break, CLOSED) (rg
 #     --pre, --pre-glob, --hostname-bin and RIPGREP_CONFIG_PATH; sort --compress-program; curl -K, --config and a
 #     missing -q; git --receive-pack, --upload-pack and --exec in any git subcommand, git rebase --exec included, their
 #     abbreviations outside the GITFULL subcommands, and git clone -u; the short git rebase -x is not read). The git program settings reached through -c, git
@@ -1896,6 +1907,9 @@ function strip_redirs(s,   st, ln, d, m, op, tg) {
     if (match(m, /^(&>>[!|]?|&>[!|]?|>>[!|]?|>&|>[!|]?|<&|<>|<)/)) op = substr(m, 1, RLENGTH)
     tg = substr(m, length(op) + 1)
     sub(/^[ \t]+/, "", tg)
+    # A brace in a redirect target is a character of the file name (echo x > {), never the group keyword.
+    gsub(/\003/, "{", tg)
+    gsub(/\004/, "}", tg)
     if (op != "<" && op != "<&" && !(op == ">&" && tg ~ /^([0-9]+|-)$/)) {
       nrt++
       if (nrt > 500) found("the command has more than 500 output redirects, which is more than the guard will read; run the work in smaller commands")
@@ -2276,8 +2290,71 @@ function rawredirs(   s, m) {
   }
 }
 
+# bracecut1(line, cutall): one simple command of the skeleton (blank-separated words, no ; | & or newline in it) that holds
+# a brace marker (\003 for an unquoted {, \004 for an unquoted }). Returns the text with each marker settled:
+#   - A { or } that is a whole word in command position (the start of the command, or after a word that leaves a command
+#     to come: then, do, else, if, elif, while, until, !, time, coproc, a VAR=value prefix, function NAME, or another
+#     brace keyword) is the group keyword in every shell. It becomes a newline, so the words after it are cut off as a
+#     command of their own, as a ; would cut them.
+#   - A brace that is part of a word (x{}, -I{}, {a,b}, ./{}) is a character of that word, and goes back into the text as
+#     the character, so the words after it still belong to the same command and the rules that read the words of a
+#     command see them (review 4.14 C-1). A marker is a whole word only when no word character touches it.
+#   - A { or } that is a whole word elsewhere (cp a { b, cp a } b) is ambiguous. Bash reads it as a plain word: a reserved
+#     word is recognized only in command position. Another shell may read it as syntax: zsh takes a } as the end of a
+#     group with no ; before it ({ cp x y }) and a { as the body of a short form (if cmd { body }, repeat 3 { body }). The
+#     guard does not know the shell, so it reads both: cutall 0 puts the brace back as a character (the bash reading),
+#     cutall 1 cuts at it (the other), and the caller judges both. Either reading refusing is enough to refuse.
+# BRAMB is set to 1 when an ambiguous brace was met in a cutall 0 read. Params: line, one simple command; cutall, 0 or 1.
+# Returns the text, with a newline where the group keyword was. Side effects: the global BRAMB.
+function bracecut1(line, cutall,   nw, w, k, x, cp, res) {
+  nw = split(line, w, /[ \t]+/)
+  cp = 1; res = ""
+  for (k = 1; k <= nw; k++) {
+    x = w[k]
+    if (x == "") continue
+    if (x == "\003" || x == "\004") {
+      if (cp || cutall) { res = res "\n"; cp = 1; continue }
+      BRAMB = 1
+      x = (x == "\003") ? "{" : "}"
+    } else {
+      gsub(/\003/, "{", x)
+      gsub(/\004/, "}", x)
+    }
+    res = res " " x
+    if (cp) {
+      # function NAME: the name is a word, and the body (a { group) follows it.
+      if (x == "function") { k++; if (k <= nw) res = res " " w[k]; continue }
+      if (!((x in KEYW) || x == "time" || x == "coproc" || x ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/)) cp = 0
+    }
+  }
+  return res
+}
+
+# bracecut(s): the skeleton s, already cut at ; | & and newline into lines (one simple command each), with each brace
+# marker settled (see bracecut1). A line with an ambiguous brace is read twice, and both readings are returned, one
+# after the other (so its words are judged twice; the work is at most doubled). Only lines that hold a marker are
+# rewritten, and each is read once or twice, so the work stays linear. Params: s, the skeleton with every separator
+# turned into a newline. Returns the skeleton, with a further newline at each group keyword. Side effects: BRAMB.
+function bracecut(s,   nl, ln, k, out, r0) {
+  if (index(s, "\003") == 0 && index(s, "\004") == 0) return s
+  nl = split(s, ln, "\n")
+  out = ""
+  for (k = 1; k <= nl; k++) {
+    if (index(ln[k], "\003") > 0 || index(ln[k], "\004") > 0) {
+      BRAMB = 0
+      r0 = bracecut1(ln[k], 0)
+      ln[k] = BRAMB ? (r0 "\n" bracecut1(ln[k], 1)) : r0
+    }
+    out = out (k > 1 ? "\n" : "") ln[k]
+  }
+  return out
+}
+
 # scan(c): reads the command text c: words, single and double quotes, and nothing else (see the header), then judges
 # every simple command. State is global: wrote, cdgit, runner_seen, dyn_cmd, the target and cd lists, unread.
+# An unquoted { or } is not a command break by itself: it cuts the command only as a whole word in command position (the
+# group keyword), it is a character of its word when a word character touches it, and a whole-word brace outside command
+# position is read both ways (see bracecut1).
 function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, nw, j, cc, cend, name, name0, kw, rd, sub_cfg, sub_c, gsub_w, e, last, lastraw, nn, v, i3, u2, dbl, aop, nsub, subparts, nop, oarg, dy, aarg, an, c0, inarr) {
   gsub(/[\001-\006]/, "?", c)
   n = length(c)
@@ -2349,7 +2426,10 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
     # (( starts an arithmetic command or a C-style for, and arithmetic can assign to any name (see cplxexp).
     if (ch == "(" && nx == "(") setany("arithmetic in (( )) or a C-style for")
     if (ch == "(" || ch == ")") { refuse("a ( or ): a subshell, a function body, arithmetic, a case pattern or a substitution"); sk = sk "\n"; continue }
-    if (ch == "{" || ch == "}") { refuse("a { or }: a group, brace expansion or ${...}"); sk = sk "\n"; continue }
+    # An unquoted { or } is a marker in the skeleton (\003 and \004), not a command break: whether it is the group keyword
+    # or a plain character of a word is decided per word, once the skeleton is cut into simple commands (bracecut).
+    # The refusal of a triggered command is unchanged: a brace there is syntax the guard does not read.
+    if (ch == "{" || ch == "}") { refuse("a { or }: a group, brace expansion or ${...}"); sk = sk ((ch == "{") ? "\003" : "\004"); continue }
     if (ch == "<" && nx == "<") refuse("a here-document or here-string")
     if (ch == "$") {
       k = dollar_len(c, i)
@@ -2384,6 +2464,10 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
   s = sk0
   gsub(/&&|\|\|/, "\n", s)
   gsub(/[;|&]/, "\n", s)
+  # A { or } that is a whole word in command position is the group keyword and cuts the command, as ; does. A brace that
+  # touches a word character (x{}, -I{}, {a,b}) is a character of its word. A lone { or } among the arguments is read
+  # both ways, as a character and as a cut. See bracecut1.
+  s = bracecut(s)
   nseg = split(s, seg, "\n")
   if (nseg > 2000) found("the command has more than 2000 simple commands, which is more than the guard will read; run the work in smaller commands")
 
