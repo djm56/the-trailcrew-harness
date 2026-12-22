@@ -503,6 +503,17 @@
 #     (a .git path, hooksPath, a find action word, --output and the rest) makes the command read in full, and there a
 #     brace is syntax the guard does not read, so the command is refused. An unquoted brace expansion is a trigger
 #     too and is refused in every command; see Brace expansion below.
+#     The same break by a parenthesis. CLOSED by step 4.1 (fix round 1; review 4.2 C-4, and the S-4 clause of review 4.2).
+#     The scanner also read an unquoted ( or ) as a command break, so in cp pre-commit (-thooklink) the words after the
+#     ( were a new command, while a shell that reads the group as a glob (bash extglob @(...), +(...), !(...), zsh
+#     (a|b) glob qualifiers) keeps them in cp. Now (parencut and parencut1) a ( or ) that touches a word character, or
+#     that follows a word in argument position, keeps the words after it in the same command and stays in its word as a
+#     character; such a word is refused as a glob in a command whose options the guard reads or at a write-target
+#     position (cp pre-commit (-thooklink), cp pre-commit @(-thooklink)). A subshell ( at command position, $( ), <( ),
+#     >( ), (( )), a case pattern a) and a function definition f () still cut as before. The over-refusal: a word in
+#     parentheses among the arguments of cp, mv and the other OPTCMD commands (cp a (b) d/) and a parenthesis in a write
+#     target are refused; a parenthesis in the arguments of echo, ls and the like is not (it only changes how the words
+#     are split, not what is refused).
 #   - A symlink into .git/hooks as the precondition of the cp, mv, uniq and tree routes (the routes of review 4.16
 #     CR-1 and CR-2; review 4.19 W-1, S-3). Every route to a write through a link needs the link to exist (hooklink
 #     in the examples). What controls that, as read in the hooks and settings on 2026-12-21 (review 4.16 W-3): the
@@ -526,35 +537,46 @@
 #     sort -S 1 --comp* big, rg -e $p . with p='x --pre=sh' (the unquoted $p splits into two words), curl -q -sI -*
 #     with a file named -Kcfg, and, for the pre-allowed cp and mv (so no prompt), cp pre-commit -* with a planted file
 #     named -thooklink, which expands to cp pre-commit -thooklink and copies into the link. Operator decision of
-#     2026-12-22 14:28 UTC: fail closed. The rule (optscan, optword): for cp mv install rsync scp ln curl wget tar
-#     unzip cpio patch uniq tree sort rg, and for git grep and the git subcommands in neither the git list nor the
-#     read-only list, a word before a literal -- is refused when the shell can turn it into a word that starts with -
-#     or into several words:
+#     2026-12-22 14:28 UTC: fail closed. Step 4.1 (fix round 1) widened it to every git subcommand but push (review 4.2
+#     C-3), and made the end of options fail closed (review 4.2 C-2). The rule (optscan, optword): for cp mv install rsync
+#     scp ln curl wget tar unzip cpio patch uniq tree sort rg, and for every git subcommand except push (git push is
+#     judged by push-guard.sh, which refuses any expansion, quote or shell syntax in a push), a word before the end of
+#     options is refused when the shell can turn it into a word that starts with - or into several words. The end of
+#     options is a literal -- that is not the value of the word before it: after an option that takes a value (a
+#     SHORTVAL letter, a LONGVAL name), or after one that MAY take it (a long option with no = that NOVAL does not name in
+#     full, such as the abbreviation cp --su, or any short option of a command with no SHORTVAL table: tar -f, ln -S,
+#     wget -O, rsync -e, unzip -d, patch -o), the -- is read as that value and the words after it still count. The
+#     words refused:
 #       - an unquoted $ or backtick anywhere in the word (cp x dir/$f, cp $f dir/, rg -e $p .): the result is split;
 #       - a glob that starts the word, or follows a leading - (cp pre-commit *, cp pre-commit -*, rg x --p*, curl -q -sI
 #         -*): it can match a file named like an option;
 #       - an unquoted brace group with something in it at the start of a word or after its - (cp pre-commit -{t}link x):
 #         zsh with BRACE_CCL on reads {t} as the character t, so this is an option there (bash leaves it as it is);
+#       - a glob group in parentheses ((-x), -(x), @(-x)) and a word that starts with ^ (zsh EXTENDED_GLOB: ^x is every
+#         name but x; a leading # is a comment and a leading ~ is a tilde prefix, so those are not read as globs);
 #       - and, for a word that is not the value of an option, a double-quoted expansion that starts it ("$f", "${x}") or
 #         that follows a leading - ("-$x").
 #     What passes: every word after --, a word that starts with ./ or / or a letter and holds a glob (cp ./*.md dir/, cp
 #     src/*.md dir/), a quoted expansion inside a word ("dir/$f"), and the value of an option that takes one (cp -t "$d"
-#     x, rg -e "$pat" f, sort -k "$k" f, sort -o "$out" f: the letters are in SHORTVAL and LONGVAL in BEGIN). The
-#     over-refusals, named and pinned in the suite: cp *.md dir/, cp $f dir/, cp "$f" dir/, mv "$f" "$d", cp x dir/$f,
-#     rsync -a "$s" d/, install -m 755 "$f" d/, uniq x $f, git grep $p, and xargs -I@ cp @ "$dst" (the quoted "$dst" can
-#     be an option); write cp -- "$f" dir/ or cp ./"$f" dir/ instead. The words rg "$pat" f and sort "$f" were refused
-#     already (step 4.13, review 4.14 W-4) and stay refused: the operator accepted that over-refusal on 2026-12-22
-#     14:28 UTC. The tilde and =cmd: ~, ~+, ~- and =cmd expand to an absolute path and cannot start with -, except
-#     with a HOME set to a - value in the same command, which the HOME and tilde rule refuses; $'-t' holds a $ and is
-#     refused. Not on the list, because every word is judged as a write target as written: link rename tee touch
-#     mkdir mkfifo mknod chmod chown chgrp dd truncate sftp (they have no option that moves a write).
-#     NOT closed, and what it runs with:
-#       - a glob or an expansion that is itself a write target, handled by the next entry;
-#       - git options from a glob or an expansion in the git subcommands the guard lists as safe (git log $x with
-#         x=--output=FILE, git diff, git show, git push origin $x; probed in step 3: all pass). git log, diff and show
-#         are pre-allowed, so git log $x runs with NO prompt, given a file path to write (a symlink into .git/hooks, the
-#         precondition above, or any other file the guard protects by name only); git push origin:* is pre-allowed too,
-#         and push-guard.sh is the control for it. No operator decision is on record for this route.
+#     x, rg -e "$pat" f, sort -k "$k" f, sort -o "$out" f: the letters are in SHORTVAL and LONGVAL in BEGIN). Whether a
+#     word is a WRITE TARGET that is a glob or an expansion is the next entry's rule, and it refuses more. The
+#     over-refusals of the options rule, named and pinned in the suite: cp *.md dir/, cp $f dir/, cp "$f" dir/, mv "$f"
+#     "$d", cp x dir/$f, rsync -a "$s" d/, install -m 755 "$f" d/, uniq x $f, git grep $p, and xargs -I@ cp @ "$dst"
+#     (the quoted "$dst" can be an option); write cp -- "$f" dir/ or cp ./"$f" dir/ instead. In git: git add "$f", git
+#     checkout "$b", git log "$rev", git diff $a $b, git show "$c", git config user.name "$N", git commit -m {x}, git log ^main. git commit -F "$f"
+#     passes (-F takes its value). git -C
+#     "$dir" log passes (the -C value is skipped by gitsub). git log HEAD^ passes (a ^ counts only at the start). git commit -m "$msg" passes (-m takes a value), as
+#     does git log --oneline -- "$f". Also refused: a long option with no = that is not in NOVAL before a --, so cp
+#     --verbose -- "$f" d/ passes but rg --hidden -- "$p" and tar -c -- "$f" are refused (write the -- first). The words
+#     rg "$pat" f and sort "$f" were refused already (step 4.13, review 4.14 W-4) and stay refused: the operator
+#     accepted that over-refusal on 2026-12-22 14:28 UTC. The tilde and =cmd: ~, ~+, ~- and =cmd expand to an absolute
+#     path and cannot start with -, except with a HOME set to a - value in the same command, which the HOME and tilde
+#     rule refuses (HOME is not exempt in "$HOME" either: review 4.2 C-1); ~+ and ~- read PWD and OLDPWD, not HOME;
+#     $'-t' holds a $ and is refused. Not on the list, because every word is judged as a write target as written: link
+#     rename tee touch mkdir mkfifo mknod chmod chown chgrp dd truncate sftp (sftp and rename have their own rules: sftp
+#     -b, -S, -D, -F, -o and -J, and rename -s and --symlink, are refused, since each moves a write; review 4.2 W-4).
+#     NOT closed: a git subcommand that writes a path it is given (archive -o, checkout-index --prefix, format-patch -o)
+#     takes its path through addpath, not the target rule below; none is pre-allowed, so the prompt is the control.
 #     The brace-expansion part of this gap is closed by refusal as well: an unquoted brace expansion (a { followed,
 #     before a }, by a , or ..) is a trigger, the command is read in full, and the brace is refused as syntax the guard
 #     does not read, in every command, because the trigger is global (cp {-t,link} pre-commit, cp pre-commit link{/,},
@@ -562,14 +584,24 @@
 #     mkdir -p src/{a,b} and echo {a,b} are refused although they write nothing the guard cares about. A narrower sound
 #     rule exists (refuse a brace expansion only in a command whose words the guard reads for targets or options); it
 #     is NOT implemented, and is proposed to the operator.
-#   - Globs and expansions in write targets. NOT closed by step 3 (it handles options, not targets), and no operator
-#     decision is on record for it. A glob or an expansion that is itself the target of a write is judged as written:
-#     cp -- pre-commit * and cp pre-commit ./h* write wherever the glob matches, and when it matches a symlink into
-#     .git/hooks the write goes through it (probed in step 3: both pass). cp, mv, uniq and tree are pre-allowed in
-#     .claude/settings.json, so this runs with NO prompt, given the symlink precondition above (a link into .git/hooks
-#     must already exist; the entry on that precondition names the three routes that bring one in with no prompt).
-#     Without -- the same word is refused by the options rule (cp pre-commit *), so the open spelling is the one that
-#     passes: after --, or starting with ./ or a path.
+#   - Globs and expansions in write targets. CLOSED by step 4.1 (fix round 1; review 4.2 C-5), on the operator decision
+#     of 2026-12-22 16:46 UTC: fail closed in code. A glob or an expansion that is itself the target of a write was
+#     judged as written: cp -- pre-commit * and cp pre-commit ./h* write wherever the glob matches, and when it matches a
+#     symlink into .git/hooks the write goes through it. The rule (wtarget): a write target that holds an expansion
+#     (an unquoted $ or backtick, a double-quoted $ or backtick, a ${...}, $(...) or $((...)) anywhere in it) or a glob (*, ?, [, a parenthesis group, a leading ^) is refused, in every write-target position: the last
+#     word of cp, mv, install, rsync and scp, a -t or --target-directory value, the second word of uniq, the --output
+#     or -o value of sort and tree, every word of tee, touch, mkdir, ln, chmod and the other every-word writers, and a
+#     redirect target (a glob only; see the next paragraph). No form was found that provably cannot reach a symlink,
+#     so there is no exception. The over-refusals, named and pinned in the suite: cp x "$dst", cp a b "$dir"/, cp -t
+#     "$d" x, cp x "dir/$f", cp x "$HOME/f", cp x ~/backup-$(date +%F), cp x ~/f-${x%.txt}, cp x ~/f${#x}, mv "$f"
+#     "$d", touch "$f", mkdir -p "$d", tee "$f", sort -o "$out" f, uniq a "$o", chmod 755 "$f", tar -cf a.tar "$d", ln
+#     -s x "$y", wget "$u", xargs -I@ mv @ "$dir", and a quoted * or ? in a target. What passes: a literal path, with a
+#     quote or a backslash around plain text.
+#     REDIRECTS: the rule is NOT applied to an expansion in a redirect target. The guard allows echo x > "$out" today,
+#     and refusing every redirect to an expansion would refuse every such line, which is a far larger over-refusal than
+#     the rest of the rule; the step reports it to the operator as a deviation, and the operator decides. A redirect
+#     to a glob (echo x > *) IS refused. Open until the operator decides: echo x > "$f" with f naming a symlink into
+#     .git/hooks writes through it. echo is pre-allowed, so that runs with no prompt, given the symlink precondition.
 #   - Words added from stdin through xargs, for a command that writes (review 4.14 W-3, found by probe in step 4.13).
 #     xargs adds the lines of its input as words, and the guard does not see them: cat list | xargs cp evil, with
 #     .git/hooks/pre-commit in list, copies into .git/hooks, and cat list | xargs uniq writes its second input word.
@@ -596,9 +628,12 @@
 #     config or the environment (core.pager, core.editor, core.sshCommand, diff.external, GIT_EXTERNAL_DIFF,
 #     GIT_SSH_COMMAND, GIT_EDITOR, GIT_PAGER and the others) are refused by rule 4, with the limits named in the
 #     Program-running git configuration bullet below; the shell's own config for the allowed commands is not read.
-#   - Abbreviations. A long option the guard reads is read for every abbreviation of three characters or more (--o for
-#     --output, --t for --target-directory). An abbreviation that is ambiguous for the command is read as well, which
-#     over-refuses and never under-refuses. One exception, named: git --receive-pack, --upload-pack and --exec are read
+#   - Abbreviations. A long option the guard reads by name is read for every abbreviation of three characters or more
+#     (--o for --output, --t for --target-directory). An abbreviation that is ambiguous for the command is read as well,
+#     which over-refuses and never under-refuses. An abbreviated or unlisted long option is not in the option-value
+#     tables, so the guard cannot tell whether it takes the next word: the -- after it is read as its value and not as the
+#     end of options (cp --su -- -* pre-commit; step 4.1, review 4.2 C-2), and the words after it still count. One
+#     exception to the reading of abbreviations, named: git --receive-pack, --upload-pack and --exec are read
 #     by abbreviation only outside the GITFULL subcommands (see the git bullet above), since those subcommands take
 #     none of the three and their own options share the prefixes (git add --u is --update).
 #   - Symlinks and hard links made in the same command. The physical and hard-link checks look at the file system
@@ -717,8 +752,8 @@
 #     option (git -C DIR, make -C DIR, npm --prefix DIR) in place of the cd, or a VAR=value prefix on the command.
 #     What passes: cd sub && source .venv/bin/activate && pytest, cd sub && export X=1 && make, ls | while read -r l;
 #     do ...; done < ~/list, cd repo && [[ $(wc -l < f) -gt 0 ]], cd sub && echo ${#x} $(( n + 1 )), echo ${#x} ~/f,
-#     cd /abs && read "$v", cp x ~/f, cd ~/x && export X=1, cp x ~/backup-$(date +%F), and quoted text that only
-#     mentions HOME. What is still refused, and why: a resolved ~ word or an E cd next to any setter (source ./env.sh;
+#     cd /abs && read "$v", cp x ~/f, cd ~/x && export X=1, and quoted text that only mentions HOME (cp x
+#     ~/backup-$(date +%F) is refused by the write-target rule since step 4.1, with or without the HOME rule). What is still refused, and why: a resolved ~ word or an E cd next to any setter (source ./env.sh;
 #     cp x ~/f, cd ~/x && source env.sh, echo $(( n + 1 )); cp x ~/f, source ./env.sh; cd -), because the guard reads
 #     where it leads from its own HOME, PWD or OLDPWD, which the setter may have changed; and a relative cd next to a
 #     name setter (v=PWD; read "$v" < f; cd sub, cd sub && printf -v "$v" %s x, cd sub && declare -n r=PWD), because
@@ -795,8 +830,6 @@
 #     array from the arguments and is refused all the same), and any text that mentions cdablevars (grep cdable_vars f; cd x). Not seen: the option turned on by code the guard does not read
 #     (source, a startup file, eval with quoted code spelling the name with an expansion inside it, emulate), which is
 #     the runner and program-from-disk limitation above, and a cd that code of that kind runs.
-#   - Globs and expansions in write targets are judged only in a command that names .git. cp x */pre-commit in a
-#     repository where a directory is a symlink into .git is not seen.
 #   - A heredoc whose body holds an unbalanced quote, in a command that names no .git, can hide a later redirect from
 #     the main scan. The second pass, which ignores quoting, still reads every > target for the symlink check, so a
 #     write that is not a redirect (cp x link/pre-commit after such a heredoc) is missed. A ~ target that only the
@@ -1402,8 +1435,16 @@ function qdyn(s,   p, q, idx) {
 # dynword(s): the skeleton word s holds an expansion, quoted or not. What it expands to is unknown.
 function dynword(s) { return (s ~ /[$]/ || qdyn(s)) }
 
-# globword(s): the skeleton word s holds an unquoted glob character.
-function globword(s) { return (s ~ /[*?\[]/) }
+# globword(s): the skeleton word s holds an unquoted glob character. A ( or ) left in a skeleton word is a glob group
+# (zsh x(a|b), bash @(a|b)): parencut keeps those and turns every other paren into a command break.
+function globword(s) { return (s ~ /[*?\[()]/) }
+
+# caretword(s): s starts with an unquoted ^ or -^ (zsh EXTENDED_GLOB: ^pat matches every name but pat). A ^ elsewhere is not
+# read (HEAD^). Leading # is a comment and leading ~ a tilde prefix, so neither is a glob here (see the header, W-5).
+function caretword(s) { return (s ~ /^-?\^/) }
+
+# wdyn(s): s may expand to something the guard did not read: an expansion (quoted or not), a glob, a glob group, a ^ lead.
+function wdyn(s) { return (dynword(s) || s ~ /`/ || xqexp(s) || globword(s) || caretword(s)) }
 
 # xqexp(s): the skeleton word s holds a double-quoted part with a $ or a backtick in it, a part whose text is unknown. It
 # stays one word, so it cannot split, but it can start with - when it is the first part of the word. Params: s, the
@@ -1431,12 +1472,10 @@ function xlead(s,   q, idx, t) {
       idx = substr(s, 3, q - 3)
       t = QT[idx]
       if (t == "") { s = substr(s, q + 1); continue }
-      # "$HOME" and "$HOME/..." start with the home directory, an absolute path: not a lead expansion. A HOME set in the
-      # same command is refused by the HOME rule, so the value read here is the one in the environment.
-      if (QD[idx] && t ~ /^[$][{]?HOME[}]?(\/|$)/) return 0
+      # No expansion is exempt, "$HOME" included (the HOME rule needs a ~ or a cd; review 4.2 C-1).
       return (QD[idx] && substr(t, 1, 1) ~ /[$`]/) ? 1 : 0
     }
-    return (substr(s, 1, 1) ~ /[*?\[$`]/) ? 1 : 0
+    return (substr(s, 1, 1) ~ /[*?\[$`^()]/) ? 1 : 0
   }
   return 0
 }
@@ -1459,6 +1498,7 @@ function xbrace(s) {
 #   - a glob that starts the word (*.md, ?x, [a]x), or that follows a leading - (-*, --p*, -t*): it can match a file named
 #     like an option (a file named -thooklink, a file named --pre=sh);
 #   - a brace group at the start of the word or after its - ({t}, -{t}link), which zsh reads as characters with BRACE_CCL on;
+#   - a glob group ((-x), -(x): parencut) and a ^ or -^ lead (caretword);
 # and, for a word that is not a value:
 #   - a double-quoted expansion at the start of the word ("$f", "${x}"), which can start with -;
 #   - a - word that holds a quoted expansion ("-$x", -"$x"): the option letters are not read.
@@ -1468,7 +1508,7 @@ function optword(raw, isval,   u, c1) {
   u = unq(raw)
   c1 = substr(u, 1, 1)
   if (raw ~ /[$`]/) return "holds an unquoted expansion, which the shell splits into several words"
-  if (globword(raw) && (xlead(raw) || c1 == "-")) return "is, or starts with, a glob that can match a name that starts with -"
+  if ((globword(raw) && (xlead(raw) || c1 == "-")) || caretword(raw)) return "is, or starts with, a glob that can match a name that starts with -"
   if ((c1 == "-" || c1 == "{") && xbrace(raw)) return "holds a brace group that zsh with BRACE_CCL on turns into an option"
   if (isval) return ""
   if (xlead(raw)) return "starts with an expansion that can start with -"
@@ -1476,15 +1516,13 @@ function optword(raw, isval,   u, c1) {
   return ""
 }
 
-# optvalnext(name, u): the literal option word u of the command name takes its value from the NEXT word (cp -t DIR, rg -e
-# PATTERN, sort -k KEY). The letters come from SHORTVAL: the first one found in a cluster ends it, and the value is the
-# next word only when that letter is the last one (-t DIR; -tDIR carries its value). The long options of LONGVAL, by full
-# name and with no =, take the next word too. A command with no table has no value options here, so every word counts.
-# Params: name, the command; u, the option word. Returns 1 or 0. Side effects: none.
-function optvalnext(name, u,   vl, i, c) {
+# optvalnext(tab, u): the option word u of the command with tables tab takes the NEXT word as its value (cp -t DIR, rg -e P).
+# SHORTVAL letters: the first one in a cluster ends it, and the next word is the value only when it is the last letter
+# (-tDIR carries its value). LONGVAL names, in full and with no =, take the next word. tab is the command or git-SUBCOMMAND.
+function optvalnext(tab, u,   vl, i, c) {
   if (u == "-" || u == "--" || u !~ /^-/) return 0
-  if (u ~ /^--/) return (index(u, "=") == 0 && index(LONGVAL[name], " " substr(u, 3) " ") > 0) ? 1 : 0
-  vl = SHORTVAL[name]
+  if (u ~ /^--/) return (index(u, "=") == 0 && index(LONGVAL[tab], " " substr(u, 3) " ") > 0) ? 1 : 0
+  vl = (tab in SHORTVAL) ? SHORTVAL[tab] : ""
   for (i = 2; i <= length(u); i++) {
     c = substr(u, i, 1)
     if (index(vl, c) > 0) return (i == length(u)) ? 1 : 0
@@ -1492,21 +1530,33 @@ function optvalnext(name, u,   vl, i, c) {
   return 0
 }
 
-# optscan(name, w, from, nw): the words w[from..nw] of the command name, up to its --, are read for a word that may be an
-# option made by a glob or an expansion (review 4.14 C-2, review 4.16 CR-2; operator decision of 2026-12-22 14:28 UTC: fail
-# closed). The guard reads the options of these commands as written (cp -t DIR, the link options, rg --pre, sort
-# --compress-program, curl -K, git grep -O), and a word that the shell turns into one of them is not seen. The word after an
-# option that takes its value (optvalnext) is a value and not an option. After a literal -- every word is an operand.
-# Side effect: found() ends the scan on a refusal.
-function optscan(name, w, from, nw,   k, u, why, isv) {
-  isv = 0
+# optmaybe(tab, u): the option word u may take the next word as its value although optvalnext does not say so (review 4.2
+# C-2), so a -- after it is that value and not the end of options. A long option with no = does unless NOVAL names it in
+# full (an abbreviation such as cp --su, or one the tables lack). A short option does in a command with no SHORTVAL table
+# (tar -f --, ln -S --, rsync -e --); where there is a table it is complete.
+function optmaybe(tab, u) {
+  if (u == "-" || u == "--" || u !~ /^-/) return 0
+  if (u ~ /^--/) {
+    if (index(u, "=") > 0) return 0
+    return (index(NOVAL[tab], " " substr(u, 3) " ") > 0) ? 0 : 1
+  }
+  return (tab in SHORTVAL) ? 0 : 1
+}
+
+# optscan(name, tab, w, from, nw): the words w[from..nw] of the command name (tables under tab), up to its --, are read for a
+# word that may be an option made by a glob or an expansion (operator decision of 2026-12-22 14:28 UTC: fail closed). The
+# word after an option that takes a value (optvalnext) is a value. A literal -- ends the options only when the word before
+# it cannot take it as a value (optmaybe): cp --su -- -* x gives the -- to --suffix. Side effect: found() on a refusal.
+function optscan(name, tab, w, from, nw,   k, u, why, isv, pm) {
+  isv = 0; pm = 0
   for (k = from; k <= nw; k++) {
     u = unq(w[k])
-    if (!isv && u == "--") return
+    if (!isv && !pm && u == "--") return
     why = optword(w[k], isv)
     if (why != "")
-      found(name " has a word (" u ") that " why " before --, so the shell may turn it into an option or into several words that the guard cannot read (cp -t DIR, the link options, rg --pre, sort --compress-program, curl -K, git grep -O and the like); the operator decided on 2026-12-22 14:28 UTC to refuse it. What passes: put -- before the words, or start the word with ./ or a path or a letter (cp -- *.md dir/, cp -- \"$f\" dir/, cp ./*.md dir/, cp src/*.md dir/), or quote an expansion that does not start the word (cp x \"dir/$f\")")
-    isv = (!isv && optvalnext(name, u)) ? 1 : 0
+      found(name " has a word (" u ") that " why " before the end of its options (--), so the shell may turn it into an option or into several words that the guard cannot read (cp -t DIR, rg --pre, curl -K, git log --output and the like); the operator decided on 2026-12-22 14:28 UTC to refuse it. What passes: put -- before the words (directly after an option that takes no value), or start the word with ./ or a path or a letter (cp -- *.md dir/, cp ./*.md dir/, cp src/*.md dir/)")
+    if (isv) { isv = 0; pm = 0 }
+    else { isv = optvalnext(tab, u); pm = isv ? 0 : optmaybe(tab, u) }
   }
 }
 
@@ -1568,16 +1618,12 @@ function gpoptw(u, gs) {
   return ((longopt(u, "receive-pack") || longopt(u, "upload-pack") || longopt(u, "exec")) && length(u) >= 3)
 }
 
-# xvalnext(cmd, u): 1 when the option word u, read for cmd (xargs, parallel, or a wrapper after them), takes the next
-# word as its value; 0 when it takes none or carries its value (-I@, -n1, -0I@, --max-args=1); 2 for parallel -e, -i or -l
-# with no value written with it, where the next word may be the value or the command (see the letter test below). The short letters of
-# xargs are those of GNU findutils (flags 0 p r t x o; e, i and l take an optional value written with them; a, d, E, I,
-# L, n, P and s take a value, the rest of the word or the next word). For parallel the letters are those the GNU
-# parallel manual gives (flags 0 g k m p q r t u v x X; e, i and l optional; a, C, d, E, I, j, J, L, n, N, P, s and S
-# take a value). A letter or long option the tables do not name takes the next word, which fails closed: a word read as
-# a value never ends the search for the command word. A wrapper (env, nice, timeout and the rest) keeps the reading of
-# step 4.11: its option takes the next word unless it holds an = or is one letter and digits (step 4.13, review 4.12
-# W-C).
+# xvalnext(cmd, u): 1 when the option word u, read for cmd (xargs, parallel, or a wrapper after them), takes the next word as
+# its value; 0 when it takes none or carries its value (-I@, -n1, --max-args=1); 2 for parallel -e, -i or -l with no value
+# attached, where the next word may be the value or the command. Letters: GNU findutils xargs (flags 0 p r t x o; e, i, l
+# optional; a d E I L n P s take a value) and the GNU parallel manual (flags 0 g k m p q r t u v x X; e i l optional; a C d E
+# I j J L n N P s S take a value). A letter or long option not named takes the next word (fails closed). A wrapper (env, nice,
+# timeout) takes the next word unless the option holds an = or is one letter and digits.
 function xvalnext(cmd, u,   fl, vl, i, c) {
   if (cmd != "xargs" && cmd != "parallel") return (u !~ /=/ && u !~ /^-[A-Za-z][0-9]+$/)
   if (u ~ /^--/) {
@@ -1590,12 +1636,9 @@ function xvalnext(cmd, u,   fl, vl, i, c) {
   for (i = 2; i <= length(u); i++) {
     c = substr(u, i, 1)
     if (index(fl, c) > 0) continue
-    # -e, -i and -l: an optional value written with the letter (-eEOF, -i{}, -l1). For xargs a separate word after a bare one
-    # is never the value (glibc getopt takes an optional argument only when attached). For parallel it may be: its manual
-    # writes -e[eof-str] and -l[recsize] attached but -i [replace-str] with a space, and parallel reads its options with Perl
-    # Getopt::Long, which takes the next word as an optional value, as read here and not tested (step 3 of mission
-    # 2026-12-22-brace-command-break, review 4.14 W-1). So a bare one ending a parallel word returns 2: the next word may be
-    # its value, or the command, and the caller refuses the command line.
+    # -e, -i and -l: an optional value attached (-eEOF, -i{}, -l1). For xargs a separate word is never the value (glibc
+    # getopt). For parallel (Perl Getopt::Long, not tested) it may be, so a bare one ending a parallel word returns 2: the
+    # next word may be its value or the command, and the caller refuses the line (review 4.14 W-1).
     if (index("eil", c) > 0) return (cmd == "parallel" && i == length(u)) ? 2 : 0
     if (index(vl, c) > 0) return (i == length(u))
     return 1
@@ -1604,10 +1647,7 @@ function xvalnext(cmd, u,   fl, vl, i, c) {
 }
 
 # xreplstr(cmd, u, nxt): the replace string that the option word u sets for cmd (xargs or parallel), or "" when it sets none:
-# -I STR (STR is the next word, nxt), -ISTR, -0ISTR, -i with or without a STR ({} when none), --replace and --replace=STR. The
-# cluster is read letter by letter up to the first letter that takes a value (the same letters as xvalnext). The replace
-# string is read so that rg or sort run through xargs -I can be refused when the string stands where an option can (step 3 of
-# mission 2026-12-22-brace-command-break, review 4.14 W-2). Returns the string or "". Side effects: none.
+# -I STR (STR is the next word, nxt), -ISTR, -0ISTR, -i ({} when none), --replace, --replace=STR (review 4.14 W-2).
 function xreplstr(cmd, u, nxt,   i, c, rest, fl) {
   if (u ~ /^--/) {
     if (u == "--replace") return "{}"
@@ -1844,18 +1884,12 @@ function glob_names_git(txt,   s, n, i, ch, d, w, nt) {
   return 0
 }
 
-# findreach(tl, raw): the command holds a find action as a word (find_trigger has checked). True (1) when that action
-# may reach find, so the command must be read in full; 0 only when it provably cannot. The narrowing is an allowlist and
-# fails closed (review 4 C-1 and W-2). It returns 1 when the raw text holds anything that makes the word reading below
-# differ from the shell, or that scan does not read as commands: a quote, a backslash, a backtick, a ( or ) (a
-# substitution, a process substitution, a subshell, a glob qualifier, a function), or ${. Otherwise the text is cut into
-# simple commands at ; | & and newline (not at the & or | of a redirect: >& <& >|), and it returns 1 unless every simple
-# command is a FRSAFE command word with no VAR=value prefix. A redirect before the command word does not end the reading:
-# the operator and its target are skipped (>/dev/null find, 2> f find, <<<x find, {fd}>f find), and a redirect whose
-# operator or target the guard cannot read plainly (a ! as in zsh >!, a second < or >, no target) returns 1. Any other
-# command word returns 1: find, a runner, a wrapper, a reserved word, an expansion, a glob, a path, and every name not
-# on the list (fakeroot, prlimit, setpriv, zsh repeat and =find, gfind).
-# Params: tl, the lower-case text (lowq); raw, the command text as sent. Returns 1 or 0. Side effects: none.
+# findreach(tl, raw): the command holds a find action as a word (find_trigger has checked). 1 when that action may reach find,
+# so the command is read in full; 0 only when it provably cannot (an allowlist, fail closed; review 4 C-1, W-2). 1 when
+# raw holds a quote, backslash, backtick, ( or ), or ${. Otherwise the text is cut into simple commands at ; | & and
+# newline (not at the & or | of >& <& >|), and 1 unless every command word is FRSAFE with no VAR=value prefix. A redirect
+# before the command word is skipped (>/dev/null find, {fd}>f find); one the guard cannot read plainly returns 1. Params: tl,
+# the lower-case text (lowq); raw, the text as sent. Returns 1 or 0.
 function findreach(tl, raw,   n, i, ch, pv, st) {
   if (index(raw, "\047") > 0 || raw ~ /["\\`()]/ || index(raw, "${") > 0) return 1
   n = length(tl); st = 1; pv = ""
@@ -2004,19 +2038,11 @@ function cdvopt(what) {
   if (cdvwhy == "") cdvwhy = what " (it may turn on cdable_vars)"
 }
 
-# litset(name, cc, nw): the setter builtin name, the command word at w[cc], sets only the names its words show. True
-# when every later word of the simple command is one of:
-#   - an operand whose name part (the text before the first =, or before += , or the whole word) is a plain identifier
-#     written with no quote, backslash, expansion or glob (X, X=value, X+=value; the value is not read, since it
-#     cannot change which name is set);
-#   - --, after which every word is an operand;
-#   - an option cluster whose letters are all in LITOPT[name]; for read, a letter in LITARG takes an argument (the
-#     rest of the cluster, or the next word), which must hold no expansion or glob, and -a takes a plain identifier.
-# The names such a command sets are exactly the words it shows, and rule 1 judges those for HOME, PWD and OLDPWD.
-# Anything else (an expansion in a name, declare -n, declare -i, an unknown option, zsh read -A) is not plain, and the
-# builtin is a name setter. This is an allowlist: a form not described here is never plain.
-# Params: name, the builtin; w, the words of the simple command (skeleton form); cc, the index of the builtin in w; nw,
-# the number of words. Returns 1 or 0. Side effects: none.
+# litset(name, w, cc, nw): the setter builtin name at w[cc] sets only the names its words show (an allowlist). True when every
+# later word is: an operand whose name part (before the first = or +=, or the whole word) is a plain identifier with no
+# quote, backslash, expansion or glob (X, X=value); --; or an option cluster whose letters are all in LITOPT[name] (for
+# read, a LITARG letter takes an argument with no expansion or glob, and -a takes a plain identifier). Rule 1 judges those
+# names for HOME, PWD and OLDPWD. Anything else is a name setter. Returns 1 or 0.
 function litset(name, w, cc, nw,   k, u, raw, ops, p, ch, pend, nm) {
   if (!(name in LITOPT)) return 0
   ops = 1; pend = ""
@@ -2074,7 +2100,7 @@ function brace_len(c, i,   q) {
 # recorded. The array is RTG, not RT: RT is a gawk built-in scalar, and using it as an array is a fatal error in gawk.
 # A leading digit is a descriptor only as a whole word (a1>x is the word a1), as in gh-guard.sh.
 function strip_redirs(s,   st, ln, d, m, op, tg) {
-  while (match(s, /(&>>[!|]?|&>[!|]?|>>[!|]?|>&|>[!|]?|<&|<>|<)[ \t]*[^ \t;|&()\n]*/)) {
+  while (match(s, /(&>>[!|]?|&>[!|]?|>>[!|]?|>&|>[!|]?|<&|<>|<)[ \t]*[^ \t;|&()\005\006\n]*/)) {
     st = RSTART; ln = RLENGTH
     nsr++
     if (nsr > 1500) found("the command has more than 1500 redirects, which is more than the guard will read; run the work in smaller commands")
@@ -2140,14 +2166,19 @@ function homename(u) {
   return (u ~ /^(HOME|PWD|OLDPWD)(\+?=|\[|$)/ || u ~ /^-v(HOME|PWD|OLDPWD)(\[|$)/)
 }
 
-# wtarget(u, raw): one candidate write target, plain text u and skeleton word raw. Refused when it names a .git
-# component, or when it holds an expansion or glob in a command that names .git (it may expand to a .git path).
-function wtarget(u, raw) {
+# wtarget(u, raw, isredir): one candidate write target, plain text u and skeleton word raw; isredir is 1 for a redirect target.
+# Refused when it names a .git component, and when it is an expansion or a glob (wdyn), whatever the rest of the command
+# holds (review 4.2 C-5, operator decision of 2026-12-22 16:46 UTC: fail closed): the guard cannot read where it goes, and
+# a match may be a symlink into .git/hooks. A redirect target is refused for a glob only; an expansion there is refused only
+# in a command that names .git (cp x "$out" would otherwise refuse every echo x > "$out"; see the header).
+function wtarget(u, raw, isredir) {
   if (tildeword(raw)) tilderes("a write or redirect target (" u ")")
   eqtilde(raw, "a write-capable command or redirect has a target")
   if (has_gitcomp(u)) found("a write-capable command has a target with a .git component or a git config file name (" u "), which could plant a git hook or set core.hooksPath")
   if (trig != "" && (dynword(raw) || globword(raw)))
     found("a write-capable command has an expansion or glob in a word (" u ") in a command the guard reads in full because " trig ", so the target cannot be read and may be a .git path")
+  if (isredir ? (globword(raw) || caretword(raw)) : wdyn(raw))
+    found("a write-capable command or redirect has a target (" u ") that is " (isredir ? "a glob" : "an expansion or a glob") ", so the guard cannot read where it goes, and a match may be a symlink into .git/hooks that the write goes through. The operator decided on 2026-12-22 16:46 UTC to refuse it. What passes: spell the target out (cp x dir/out.txt)")
   addpath(u)
 }
 
@@ -2155,7 +2186,7 @@ function wtarget(u, raw) {
 function outtarget(u, raw) {
   if (devsink(u)) return
   wrote = 1
-  wtarget(u, raw)
+  wtarget(u, raw, 0)
 }
 
 # addsrc(u): a link or move source, sent to the shell as an S line for the physical and hard-link checks (a source that
@@ -2331,21 +2362,16 @@ function envops(name, w, cc, nw,   k, u) {
   }
 }
 
-# cfgread(w, c1, nw): the words after the config word w[c1], up to the last word w[nw], read as git config reads them.
-# True only when the command is a read or a removal, which sets nothing: an option --get, --get-all, --get-regexp,
-# --get-urlmatch, --get-color, --get-colorbool, --list, -l, --unset, --unset-all or --remove-section, or the subcommand get,
-# list, unset or remove-section as the first word after the scope flags. Legacy git config parses options only up to its
-# first operand (PARSE_OPT_STOP_AT_NON_OPTION), so a read flag after the key is a value or a value pattern and counts for
-# nothing (git config --global core.fsmonitor /tmp/x --get sets core.fsmonitor), and so does a flag after --. Before the
-# first operand only an allowlist of options is accepted: the read flags above in their full spelling, the scopes
-# (--global, --system, --local, --worktree), --fixed-value, --show-origin, --show-scope, --null, -z, --name-only,
-# --includes and the type shorthands (--bool, --int, --bool-or-int, --path, --expiry-date), and the options that take the
-# next word as their argument (-f F, --file F, --blob B, --type T, --default D, --comment C, --value V), which skip it so
-# F is not taken for the first operand. Any other option word before the first operand ends the read (the command is
-# read as a set): every --no-* (git before 2.46 declares its actions with OPT_BIT, so --get --no-get clears the action
-# again and git config --get --no-get core.fsmonitor /tmp/x sets the key), an abbreviation, a cluster (-lz), and an
-# unknown option (--file=F, --blob=B, --type=T, --default=D, --comment=C and --value=V in full spelling are on the list). Two different read flags before the first operand also end the read. An expansion or glob counts
-# as an operand. So the command is judged by its keys, as a set.
+# cfgread(w, c1, nw): the words after the config word w[c1], up to w[nw], read as git config reads them. True only when the
+# command is a read or a removal, which sets nothing: --get, --get-all, --get-regexp, --get-urlmatch, --get-color,
+# --get-colorbool, --list, -l, --unset, --unset-all or --remove-section, or the subcommand get, list, unset or remove-section
+# first after the scope flags. Legacy git config parses options only up to its first operand, so a read flag after the key
+# or after -- counts for nothing (git config core.fsmonitor /tmp/x --get sets it). Before the first operand only an
+# allowlist is accepted: the read flags in full spelling, the scopes, --fixed-value, --show-origin, --show-scope, --null, -z,
+# --name-only, --includes, the type shorthands, and the options that take the next word (-f, --file, --blob, --type,
+# --default, --comment, --value; the =VALUE spellings pass). Any other option word ends the read (every --no-*, an
+# abbreviation, a cluster, an unknown option), as do two different read flags and an expansion or glob. The command is
+# then judged by its keys, as a set.
 function cfgread(w, c1, nw,   k, u, act) {
   for (k = c1 + 1; k <= nw; k++) {
     u = unq(w[k])
@@ -2374,18 +2400,12 @@ function cfgread(w, c1, nw,   k, u, act) {
   return (act != "")
 }
 
-# gitprog(w, cc, nw, skipw): one git command, the command word at w[cc] and the last word at w[nw]. Refuses the routes
-# that make git run a program or read another config file (see the header, rule 4):
-#   - a config key named by git -c NAME=VALUE (also -cNAME=VALUE, in a cluster as -qc, and the word after), by
-#     --config-env=NAME=VAR, or by git clone --config NAME=VALUE, when cfgprog knows the key; every such word is read,
-#     wherever it stands among the words;
-#   - git config in any form that is not a read (--get, --get-all, --get-regexp, --list, -l, get, list, and the removals
-#     --unset, --unset-all, --remove-section, unset and remove-section pass) with a word that names such a key, in any
-#     scope and with --add, --replace-all, --file or set; git config --edit, -e and edit; git config --rename-section, which
-#     can turn a key that runs nothing into one that does;
-#   - git init and git clone with --template, or an abbreviation of it that git accepts (three characters or more).
-# skipw is the index of the word the hooksPath rule has already judged for an expansion in its key (0 for none).
-# Side effect: found() ends the scan on a refusal.
+# gitprog(w, cc, nw, skipw): one git command, command word w[cc], last word w[nw]. Refuses the routes that make git run a
+# program or read another config file (header, rule 4): a config key named by git -c NAME=VALUE (also -cNAME=VALUE, -qc),
+# --config-env=NAME=VAR or git clone --config NAME=VALUE when cfgprog knows the key; git config in any form that is not a
+# read, with a word that names such a key; git config --edit, -e, edit and --rename-section; git init and git clone with
+# --template or an abbreviation of three characters or more. skipw is the index of the word the hooksPath rule has already
+# judged for an expansion in its key (0 for none). Side effect: found() on a refusal.
 function gitprog(w, cc, nw, skipw,   k, u, l, e, sc, scw, scdyn, c1, fnd, last) {
   for (k = cc + 1; k <= nw; k++) {
     u = unq(w[k])
@@ -2472,22 +2492,13 @@ function rawredirs(   s, m) {
   }
 }
 
-# bracecut1(line, cutall): one simple command of the skeleton (blank-separated words, no ; | & or newline in it) that holds
-# a brace marker (\003 for an unquoted {, \004 for an unquoted }). Returns the text with each marker settled:
-#   - A { or } that is a whole word in command position (the start of the command, or after a word that leaves a command
-#     to come: then, do, else, if, elif, while, until, !, time, coproc, a VAR=value prefix, function NAME, or another
-#     brace keyword) is the group keyword in every shell. It becomes a newline, so the words after it are cut off as a
-#     command of their own, as a ; would cut them.
-#   - A brace that is part of a word (x{}, -I{}, {a,b}, ./{}) is a character of that word, and goes back into the text as
-#     the character, so the words after it still belong to the same command and the rules that read the words of a
-#     command see them (review 4.14 C-1). A marker is a whole word only when no word character touches it.
-#   - A { or } that is a whole word elsewhere (cp a { b, cp a } b) is ambiguous. Bash reads it as a plain word: a reserved
-#     word is recognized only in command position. Another shell may read it as syntax: zsh takes a } as the end of a
-#     group with no ; before it ({ cp x y }) and a { as the body of a short form (if cmd { body }, repeat 3 { body }). The
-#     guard does not know the shell, so it reads both: cutall 0 puts the brace back as a character (the bash reading),
-#     cutall 1 cuts at it (the other), and the caller judges both. Either reading refusing is enough to refuse.
-# BRAMB is set to 1 when an ambiguous brace was met in a cutall 0 read. Params: line, one simple command; cutall, 0 or 1.
-# Returns the text, with a newline where the group keyword was. Side effects: the global BRAMB.
+# bracecut1(line, cutall): one simple command of the skeleton that holds a brace marker (\003 for an unquoted {, \004 for }).
+# Returns the text with each marker settled. A whole-word { or } in command position (start of the command, or after then,
+# do, else, if, elif, while, until, !, time, coproc, a VAR=value prefix, function NAME, or a brace keyword) is the group
+# keyword: it becomes a newline and cuts the command. A brace that touches a word character (x{}, -I{}, {a,b}) is a
+# character of its word, so the words after it stay in the command (review 4.14 C-1). A whole-word brace elsewhere (cp a {
+# b) is ambiguous: bash reads a plain word, zsh may read syntax. Both readings are judged: cutall 0 puts the brace back (and
+# sets BRAMB), cutall 1 cuts at it; either refusing refuses. Params: line; cutall, 0 or 1. Returns the text.
 function bracecut1(line, cutall,   nw, w, k, x, cp, res, fnm) {
   nw = split(line, w, /[ \t]+/)
   cp = 1; res = ""
@@ -2517,13 +2528,10 @@ function bracecut1(line, cutall,   nw, w, k, x, cp, res, fnm) {
   return res
 }
 
-# bracecut(s): the skeleton s, already cut at ; | & and newline into lines (one simple command each), with each brace
-# marker settled (see bracecut1). A line with an ambiguous brace is read twice, and both readings are returned, one
-# after the other (so its words are judged twice; the work is at most doubled). Only lines that hold a marker are
-# rewritten, and each is read once or twice, so the settling is linear in the text. The join below appends each line to a
-# growing string, which an awk that copies a string on every append (the same cost that the runs taken whole in scan avoid)
-# turns into work quadratic in the number of lines; the text is at most 32768 bytes, so that is bounded, and a command with
-# no brace marker returns before the loop. Params: s, the skeleton with every separator turned into a newline. Returns the skeleton, with a further newline at each group keyword. Side effects: BRAMB.
+# bracecut(s): the skeleton s, cut at ; | & and newline into lines, with each brace marker settled (bracecut1). A line with
+# an ambiguous brace is returned twice, once per reading, so its words are judged twice. Only lines with a marker are
+# rewritten. The join copies the string on each append in some awks, quadratic in the lines but bounded by the 32768
+# byte limit. Params: s. Returns the skeleton, with a newline at each group keyword. Side effects: BRAMB.
 function bracecut(s,   nl, ln, k, out, r0) {
   if (index(s, "\003") == 0 && index(s, "\004") == 0) return s
   nl = split(s, ln, "\n")
@@ -2539,6 +2547,78 @@ function bracecut(s,   nl, ln, k, out, r0) {
   return out
 }
 
+# pcword(x): the word x of the command that parencut reads has ended. While pcp (command position) holds, a keyword, time,
+# coproc, function, a VAR=value prefix and a brace marker keep it; the first other word is the command word (pfirst), and
+# each later word is an argument (pnwd). Side effects: pcp, pnwd, pfirst.
+function pcword(x) {
+  if (pcp) {
+    if ((x in KEYW) || x == "time" || x == "coproc" || x == "function" || x == "\003" || x == "\004" || x ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) return
+    pcp = 0; pnwd = 1; pfirst = x
+    return
+  }
+  pnwd++
+}
+
+# parencut1(line): one simple command of the skeleton that holds a paren marker (\005 for an unquoted (, \006 for an unquoted
+# )). Returns it with each marker settled (review 4.2 C-4). A marker is a command break, as every unquoted paren was, when
+# it is: a ( at the start of a word in command position (subshell), or right after a ( that broke ((( )), $(( ))); a ( after
+# a plain-name command word with a ) next (f() and f ()); any ) with no open group; or any paren when the command word is
+# case. Any other paren is a glob group and goes back into its word as the character: a ( that touches a word character
+# (x(a|b), -(x), @(x), a=(1 2)) or follows the command word as an argument (cp pre-commit (-x)), and its ). The words
+# after it stay in the same command, so globword refuses them as options (optword) and as targets (wtarget), whichever
+# shell reads the group. Side effects: pcp, pnwd, pfirst.
+function parencut1(line,   nw, w, k, x, n, p, ch, nxt, rw, wbuf, gd, pbrk, brk, res) {
+  nw = split(line, w, /[ \t]+/)
+  res = ""; pcp = 1; pnwd = 0; pfirst = ""; gd = 0
+  for (k = 1; k <= nw; k++) {
+    x = w[k]
+    if (x == "") continue
+    if (index(x, "\005") == 0 && index(x, "\006") == 0) {
+      res = res " " x
+      pcword(x)
+      continue
+    }
+    n = length(x); rw = ""; wbuf = ""; pbrk = 0
+    for (p = 1; p <= n; p++) {
+      ch = substr(x, p, 1)
+      if (ch != "\005" && ch != "\006") { rw = rw ch; wbuf = wbuf ch; pbrk = 0; continue }
+      nxt = substr(x, p + 1, 1)
+      brk = 0
+      if (ch == "\006") brk = (gd == 0)
+      else if (gd > 0) brk = 0
+      else if (!pcp && pfirst == "case") brk = 1
+      else if (p == 1 && pcp) brk = 1
+      else if (p > 1 && pbrk) brk = 1
+      else if (nxt == "\006" && p == 1 && pnwd == 1 && pfirst ~ /^[A-Za-z_][A-Za-z0-9_]*$/) brk = 1
+      else if (nxt == "\006" && p > 1 && pcp && wbuf ~ /^[A-Za-z_][A-Za-z0-9_]*$/) brk = 1
+      if (brk) {
+        rw = rw "\n"; pcp = 1; pnwd = 0; pfirst = ""; gd = 0; wbuf = ""
+        pbrk = (ch == "\005")
+      } else {
+        if (ch == "\005") { rw = rw "("; wbuf = wbuf "("; gd++ }
+        else { rw = rw ")"; wbuf = wbuf ")"; gd-- }
+        pbrk = 0
+      }
+    }
+    res = res " " rw
+    if (wbuf != "") pcword(wbuf)
+  }
+  return res
+}
+
+# parencut(s): the skeleton s, cut at ; | & and newline into lines, with each paren marker settled (parencut1). Only a line
+# that holds a marker is rewritten. The join is bounded as in bracecut.
+function parencut(s,   nl, ln, k, out) {
+  if (index(s, "\005") == 0 && index(s, "\006") == 0) return s
+  nl = split(s, ln, "\n")
+  out = ""
+  for (k = 1; k <= nl; k++) {
+    if (index(ln[k], "\005") > 0 || index(ln[k], "\006") > 0) ln[k] = parencut1(ln[k])
+    out = out (k > 1 ? "\n" : "") ln[k]
+  }
+  return out
+}
+
 # scan(c): reads the command text c: words, single and double quotes, and nothing else (see the header), then judges
 # every simple command. State is global: wrote, cdgit, runner_seen, dyn_cmd, the target and cd lists, unread.
 # An unquoted { or } is not a command break by itself: it cuts the command only as a whole word in command position (the
@@ -2549,9 +2629,8 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
   n = length(c)
   sk = ""; st = 0; qt = ""
   for (i = 1; i <= n; i++) {
-    # Runs of ordinary characters are taken whole, one append per run and not one per character, so the work stays
-    # linear in the text and not quadratic (strings are copied on every append in some awks).
-    # The run is looked for in a window of 512 characters, so no append or match copies the rest of the text.
+    # Runs of ordinary characters are taken whole (one append per run, in a 512 character window), so the work stays linear
+    # where an awk copies a string on every append.
     if (st == 0 && match(substr(c, i, 512), /^[^\\`#(){}<$\047"]+/)) { sk = sk substr(c, i, RLENGTH); i += RLENGTH - 1; continue }
     if (st == 1 && match(substr(c, i, 512), /^[^\047]+/)) { qt = qt substr(c, i, RLENGTH); i += RLENGTH - 1; continue }
     if (st == 2 && match(substr(c, i, 512), /^[^"\\`$]+/)) { qt = qt substr(c, i, RLENGTH); i += RLENGTH - 1; continue }
@@ -2571,8 +2650,7 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
       }
       if (ch == "\\") {
         refuse("a backslash")
-        # Tolerant reading, as the shell reads it: inside double quotes a backslash is removed before $ ` " \ and a
-        # newline (the newline goes too), and kept before any other character. So "a\"b" stays one quoted part.
+        # Tolerant reading: in double quotes a backslash goes before $ ` " \ and a newline, and stays before any other.
         if (nx == "\n") { i++; continue }
         if (nx == "$" || nx == "`" || nx == "\"" || nx == "\\") { qt = qt nx; i++; continue }
         qt = qt ch
@@ -2590,11 +2668,9 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
     }
     if (ch == "\\") {
       refuse("a backslash")
-      # Tolerant reading, as the shell reads it: an unquoted backslash is removed and the character after it is taken
-      # literally, so lin\k/pre-commit is the path link/pre-commit and \cd is the command cd. The character becomes a
-      # one-character quoted part (the marker a single quote makes), so unq gives the text the shell passes and an
-      # escaped * $ ; or > is not read as a glob, an expansion, a separator or a redirect. A backslash and a newline
-      # are removed together (a line continuation). A backslash at the very end is kept.
+      # Tolerant reading: an unquoted backslash is removed and the next character taken literally (lin\k/pre-commit is
+      # link/pre-commit). It becomes a one-character quoted part, so an escaped * $ ; or > is no glob, expansion, separator or
+      # redirect. A backslash and a newline go together; a backslash at the very end is kept.
       if (nx == "\n") { i++; continue }
       if (i < n) {
         nq++; QT[nq] = nx; QD[nq] = 0; sk = sk "Q\001" nq "\002"; i++
@@ -2607,17 +2683,23 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
       refuse("a comment: a # outside quotes")
       # Tolerant reading: a # at the start of a word begins a comment, as in the shell, so its words are not read as
       # arguments (cp x link/pre-commit # note would otherwise take note as the target).
-      if (sk == "" || substr(sk, length(sk), 1) ~ /[ \t\n;&|]/) {
+      if (sk == "" || substr(sk, length(sk), 1) ~ /[ \t\n;&|\005\006]/) {
         while (i < n && substr(c, i + 1, 1) != "\n") i++
         continue
       }
     }
     # (( starts an arithmetic command or a C-style for, and arithmetic can assign to any name (see cplxexp).
     if (ch == "(" && nx == "(") setany("arithmetic in (( )) or a C-style for")
-    if (ch == "(" || ch == ")") { refuse("a ( or ): a subshell, a function body, arithmetic, a case pattern or a substitution"); sk = sk "\n"; continue }
-    # An unquoted { or } is a marker in the skeleton (\003 and \004), not a command break: whether it is the group keyword
-    # or a plain character of a word is decided per word, once the skeleton is cut into simple commands (bracecut).
-    # The refusal of a triggered command is unchanged: a brace there is syntax the guard does not read.
+    # A ( or ) is a marker (\005, \006) settled per simple command once the skeleton is cut (parencut): a break, or a glob group.
+    # A ( right after $, < or > (substitution, arithmetic, process substitution) is a break at once.
+    if (ch == "(" || ch == ")") {
+      refuse("a ( or ): a subshell, a function body, arithmetic, a case pattern or a substitution")
+      nx = (i > 1) ? substr(c, i - 1, 1) : ""
+      if (ch == "(" && (nx == "$" || nx == "<" || nx == ">")) sk = sk "\n"
+      else sk = sk ((ch == "(") ? "\005" : "\006")
+      continue
+    }
+    # An unquoted { or } is a marker (\003, \004), settled per simple command (bracecut): the group keyword, or a character.
     if (ch == "{" || ch == "}") { refuse("a { or }: a group, brace expansion or ${...}"); sk = sk ((ch == "{") ? "\003" : "\004"); continue }
     if (ch == "<" && nx == "<") refuse("a here-document or here-string")
     if (ch == "$") {
@@ -2631,8 +2713,7 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
     sk = sk ch
   }
   if (st != 0) { refuse("a quote left open"); sk = sk qt }
-  # A [ right after a name character may be an array subscript (a[0]=x). Read by splitting at [, since one regular
-  # expression for a name followed by [ is quadratic on a long word.
+  # A [ right after a name character may be an array subscript (a[0]=x); read by splitting (a regex is quadratic).
   if (index(sk, "[") > 0) {
     nsub = split(sk, subparts, "[")
     for (k = 1; k < nsub; k++) if (substr(subparts[k], length(subparts[k]), 1) ~ /[A-Za-z0-9_]/) { refuse("an array subscript before ="); break }
@@ -2646,16 +2727,15 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
     if (tildeword(RTG[r])) tseen = 1
     if (devsink(u)) continue
     wrote = 1
-    wtarget(u, RTG[r])
+    wtarget(u, RTG[r], 1)
   }
 
   # --- simple commands ---
   s = sk0
   gsub(/&&|\|\|/, "\n", s)
   gsub(/[;|&]/, "\n", s)
-  # A { or } that is a whole word in command position is the group keyword and cuts the command, as ; does. A brace that
-  # touches a word character (x{}, -I{}, {a,b}) is a character of its word. A lone { or } among the arguments is read
-  # both ways, as a character and as a cut. See bracecut1.
+  # Parens and braces are settled per simple command (parencut, bracecut1).
+  s = parencut(s)
   s = bracecut(s)
   nseg = split(s, seg, "\n")
   if (nseg > 2000) found("the command has more than 2000 simple commands, which is more than the guard will read; run the work in smaller commands")
@@ -2666,23 +2746,16 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
     nw = split(seg[si], w, /[ \t]+/)
     wtot += nw
     if (wtot > 4000) found("the command has more than 4000 words, which is more than the guard will read; run the work in smaller commands")
-    # Every word is read for a tilde and for a name the command may set (HOME, PWD, OLDPWD), before the assignment and
-    # keyword skipping below, so VAR=x prefixes, export, declare, for, read and printf -v are all seen. See the end of BEGIN.
-    # The same loop looks for an arithmetic route to a name the guard cannot read (see the setter rule at the end of
-    # BEGIN): a [[ ]] test holding an arithmetic operator (-eq -ne -lt -le -gt -ge, whose operands are arithmetic) or a
-    # word with a [ in it (a subscript, as in -v a[SUBSCRIPT]; a glob class there over-refuses). An array element
-    # assignment a[SUBSCRIPT]=x, whose subscript is arithmetic too, needs no test here: the shell reads it only where
-    # a command word stands, and there the [ makes it a glob command word, which the setter rule counts below.
+    # Every word is read for a tilde and for a name the command may set (HOME, PWD, OLDPWD), before the assignment and keyword
+    # skipping below (see the end of BEGIN), and for an arithmetic route to a name the guard cannot read: a [[ ]] test with
+    # -eq -ne -lt -le -gt -ge, or a word with a [ in it (a subscript; a glob class over-refuses). An array element
+    # assignment a[SUBSCRIPT]=x is a glob command word, which the setter rule counts below.
     dbl = 0; aop = 0
     for (i3 = 1; i3 <= nw; i3++) {
       if (tildeword(w[i3])) tseen = 1
       if (w[i3] != "" && homename(unq(w[i3]))) hnamed = 1
-      # The zsh options array: options[NAME]=on, or options=( ... ), turns an option on by its name (cdable_vars rule).
-      # Any assignment to options counts (options=x too), fail closed. options=( ... ) and options+=( ... ) are refused
-      # before this rule is reached: glob_names_git reads a ( right after a word character as a glob group that may hold
-      # any text, so the text after the = could match .git; that sets the trigger (it has a glob that could match .git),
-      # and in a command read in full the ( is syntax the guard does not read, which refuse() refuses. zsh set -A options
-      # is read in the set loop in scan.
+      # The zsh options array (options[NAME]=on, options=x) can turn an option on by name (cdable_vars rule); any assignment
+      # counts. options=( ... ) is refused before this, by the glob trigger. zsh set -A options is read in the set loop.
       if (unq(w[i3]) ~ /^options(\[|\+?=)/) cdvopt("an assignment to the zsh options array (" unq(w[i3]) ")")
       if (w[i3] == "[[") { dbl = 1; continue }
       if (unq(w[i3]) ~ /^-(eq|ne|lt|le|gt|ge)$/ || index(w[i3], "[") > 0) aop = 1
@@ -2720,15 +2793,13 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
       if (cc > j && (dynword(w[cc]) || globword(w[cc]))) { setany("an expansion or a glob after " name0 " (" unq(w[cc]) "; it runs as a command)"); continue }
       name = base(unq(w[cc]))
       if (name in RUN) runner_seen = 1
-      # The setters of rule 2 (see the end of BEGIN). A builtin in NSET is a name setter unless litset finds every word
-      # after it plain (read -r line, export X=1, local x). A builtin in CSET runs code the guard does not read. let
-      # assigns through arithmetic. printf, wait and print set a name only through an option (printf -v, wait -p,
-      # print -v), so they count when the word after them is an option other than --, an expansion or a glob.
+      # The setters of rule 2 (end of BEGIN). An NSET builtin is a name setter unless litset finds every word plain. A CSET
+      # builtin runs code the guard does not read. let assigns through arithmetic. printf, wait and print set a name only
+      # through an option, so they count when an option other than --, an expansion or a glob follows.
       if ((name in NSET) && !litset(name, w, cc, nw)) setname("the builtin " name " with a word that is not a plain name or a plain option")
       if (name in CSET) setany("the builtin " name " (it runs code the guard does not read)")
-      # zmodload is a code setter, and a name setter as well: the zsh modules it loads add builtins that set a variable
-      # named by an operand (zsh/pcre pcre_match -v NAME, zsh/zselect zselect -a NAME, and others), and those builtins
-      # are not in NSET. So zmodload counts next to a relative cd (rule 2, L), as it did before step 2.7 (review 2.8 C-1).
+      # zmodload is a code setter and a name setter: the zsh modules it loads add builtins that set a variable named by an
+      # operand (pcre_match -v NAME), not in NSET (review 2.8 C-1).
       if (name == "zmodload") setname("the builtin zmodload (it loads zsh modules whose builtins set a variable by a name the guard does not read)")
       if (name == "let") setany("let (arithmetic)")
       # eval with plain words is read here as a command (eval cd src), so it sets only what those words show; a quoted
@@ -2740,12 +2811,9 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
         if (dynword(w[cc + 1]) || globword(w[cc + 1]) || (u2 ~ /^-/ && u2 != "--")) setname(name " with an option or an expansion after it (" name " " u2 ")")
       }
 
-      # cd and pushd as the command word, or anywhere in a wrapped segment. command cd, builtin cd and time cd change the
-      # directory of the shell exactly as cd does. After the other wrappers (env, exec, nohup, sudo and the like) an
-      # external cd runs and changes nothing; it is read the same way, which over-refuses and never under-refuses.
-      # eval with plain words (eval cd link) runs them in this shell, so a cd among them is read too; a quoted eval
-      # string is one word and is not read (a known limitation). zsh chdir is the same builtin as cd, so it is read as a
-      # cd here, and through cdseen, cdgit, cdrel, cdenv, tres and the CD list in every rule that reads a cd.
+      # cd and pushd as the command word, or anywhere in a wrapped segment (command cd, builtin cd, time cd, eval cd link). After
+      # the other wrappers an external cd changes nothing; it is read the same way (over-refuses, never under-refuses). A
+      # quoted eval string is not read. zsh chdir is read as cd, through cdseen, cdgit, cdrel, cdenv, tres and the CD list.
       if ((cc == j || cend > j) && (name == "cd" || name == "chdir" || name == "pushd")) {
         cdseen = 1
         nop = 0
@@ -2779,15 +2847,11 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
         if (nop > 1) cdvar("a " name " with two directory words (zsh replaces text in PWD)")
       }
 
-      # cdable_vars (see the cdable_vars rule at the end of BEGIN). The option name spelled out is found in the text there;
-      # here the forms are read whose option the text does not show: a word after shopt, setopt or unsetopt that is an
-      # expansion or a glob, the zsh single-letter form of cdablevars (-T or +T to setopt, unsetopt or set), zsh setopt or
-      # unsetopt -m (names read as patterns), zsh set -A or +A naming the options array, and for set an
-      # expansion or a glob in the option words (the word after -o or +o, or any word before the first operand or --).
-      # A zsh option cluster may hold any character before the letter: the single-letter options include the digits -0
-      # to -9 (setopt -0T, set -1T), and a letter zsh does not know is warned about and the cluster read on. So T or m
-      # anywhere after the leading - or + counts, fail closed (an o or A before it, which takes the rest of the word as a
-      # name, is not read apart; set -ATx is refused too).
+      # cdable_vars (rule at the end of BEGIN). The option name spelled out is found in the text there; here are read the
+      # forms whose option the text does not show: an expansion or glob after shopt, setopt or unsetopt, the zsh letter -T or
+      # +T (setopt, unsetopt, set), setopt or unsetopt -m (names as patterns), set -A or +A naming the options array, and for
+      # set an expansion or glob among the option words. A zsh cluster may hold any character before the letter (setopt
+      # -0T), so T or m anywhere after the leading - or + counts, fail closed.
       if (name == "shopt" || name == "setopt" || name == "unsetopt" || name == "set") {
         oarg = 0; aarg = ""; inarr = 0
         for (k = cc + 1; k <= nw; k++) {
@@ -2801,15 +2865,11 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
             continue
           }
           if (oarg) { oarg = 0; if (dy) cdvopt("set -o " u); continue }
-          # zsh set -A NAME (or +A NAME) assigns the words after NAME to the array NAME. NAME is the rest of the cluster
-          # after the A (set -Aoptions) or, when nothing follows the A, the next word (set -A options). With NAME options
-          # the words turn options on by name (set -A options cdablevars on), so options or an expansion there counts,
-          # fail closed. Reading does not stop at NAME: under zsh KSH_ARRAYS, set -A NAME does not end option parsing, so
-          # set -A a -T turns cdablevars on, whether or not ksh_arrays is visible in the command (review 2.12; the operator
-          # decided to fail closed). inarr is 1 once NAME has been read: every later word that starts with - or + is read as
-          # an option cluster as before, and a plain word, -- or - among the values is skipped and the reading goes on. An
-          # expansion or a glob among the values (set -A a "$@", set -A a -T$x, set -A a +T*) may be -T under KSH_ARRAYS,
-          # so it counts, fail closed (review 4 C-2 and C-3, on the operator decision of 2026-12-17 13:43 UTC).
+          # zsh set -A NAME assigns the words after it to the array NAME (NAME is the rest of the cluster, or the next word).
+          # With NAME options the words turn options on by name, so options or an expansion there counts. Reading goes on
+          # after NAME: under KSH_ARRAYS set -A a -T turns cdablevars on (review 2.12). inarr is 1 once NAME is read: a later
+          # word that starts with - or + is read as a cluster, a plain word or -- is skipped, and an expansion or glob among
+          # the values counts, fail closed (operator decision of 2026-12-17 13:43 UTC).
           if (aarg != "") {
             if (u ~ /^[-+].*T/) cdvopt("set " aarg " " u)
             if (dy || u ~ /^options($|\[)/) cdvopt("an assignment to the zsh options array (set " aarg " " u ")")
@@ -2873,27 +2933,17 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
         for (k = cc + 1; k <= nw; k++)
           if (unq(w[k]) ~ /(^|[^A-Za-z0-9_.-])find($|[^A-Za-z0-9_.-])/)
             found("find run through parallel takes more words from stdin, and one may be -exec, -delete or another find action; run find with its words written out, or pipe the names to a reader such as grep or wc")
-      # xargs and parallel run a command that takes more words from stdin. An expansion or a glob that may become that
-      # command (F=find; ls | xargs $F . with a file named -delete) is refused (step 4.9, review 4.8 W-3; step 4.11,
-      # review 4.10 W-1). The search for the command word ends only at a bare XSAFE name (no slash: commands that run
-      # nothing from their words, such as grep, cat, gzip, cp) standing where a command word must stand: the first
-      # literal word after xargs or parallel, or the first one after a bare WRAP name (env, nice, timeout and the rest),
-      # each after its options and their values. Any other literal word (an unlisted command, a wrapper the guard does
-      # not list, a path, or the operand of a wrapper, such as timeout 5 or flock FILE) clears xpos for good: what
-      # follows it may be its operands (flock /tmp/file CMD, chroot DIR CMD, setarch ARCH CMD), so no later word ends
-      # the search, whatever its name (step 4.13, review 4.12 W-A and S-E). An option word is read by xvalnext: a value
-      # written with it (-I@, -n1, -d,, --max-args=1) takes no next word, and an option the tables do not name takes
-      # the next word as its value; an option word is never read as a value. Within the search a word with $ or a
-      # backtick, quoted or not, is refused too (env -S with ${F} in it). After the command word, words are its
-      # arguments (ls | xargs grep "$pat" passes). rg and sort read options that run a program (--pre, --hostname-bin,
-      # --compress-program), and xargs and parallel add words from stdin, so rg or sort in the search is refused unless
-      # a -- follows it (before the first ::: for parallel; step 4.13, review 4.12 W-B).
-      # parallel runs its command line through a shell, so every word before the first ::: or :::: is read whole: an
-      # expansion, a glob, a quote, a backslash, a $, a backtick, a ~ or a brace group with a comma in it is refused
-      # (parallel -j 4 gzip "$f" included: the value of f is shell code to parallel). This narrows what reaches that
-      # shell; it does not read it (see Known limitations, Runner code given inline). parallel with no literal command
-      # word (cat cmds | parallel, parallel < cmds, parallel ::: a, parallel :::: f, parallel -a f) runs its input as
-      # commands and is refused.
+      # xargs and parallel run a command that takes more words from stdin. An expansion or glob that may become that command
+      # (F=find; ls | xargs $F .) is refused (review 4.8 W-3, 4.10 W-1). The search for the command word ends only at a bare
+      # XSAFE name standing where a command word must stand: the first literal word after xargs or parallel, or after a bare
+      # WRAP name, each after its options and their values. Any other literal word (an unlisted command or wrapper, a path, a
+      # wrapper operand such as timeout 5) clears xpos for good, since what follows may be its operands (review 4.12 W-A,
+      # S-E). Options are read by xvalnext. In the search a word with $ or a backtick, quoted or not, is refused. After the
+      # command word, words are its arguments (ls | xargs grep "$pat" passes). rg or sort in the search is refused unless a --
+      # follows it (before the first ::: for parallel; review 4.12 W-B), since stdin may add --pre or --compress-program.
+      # parallel runs its command line through a shell, so every word before the first ::: or :::: is read whole (an
+      # expansion, glob, quote, backslash, $, backtick, ~ or comma brace group is refused, parallel -j 4 gzip "$f" included).
+      # parallel with no literal command word runs its input as commands and is refused.
       if (name == "xargs" || name == "parallel") {
         xopt = 0; xcur = name; xdone = 0; xcmd = 0; xpos = 1; xamb = ""; xrepl = ""
         for (k = cc + 1; k <= nw; k++) {
@@ -2907,37 +2957,40 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
           if (u == "--") { xopt = 0; xamb = ""; continue }
           if (u ~ /^-/) {
             xopt = xvalnext(xcur, u)
-            # parallel -e, -i or -l with no value written with it (xvalnext returns 2): see the word after it below.
+            # parallel -e, -i or -l with no value attached (xvalnext returns 2): see the word after it below.
             if (xopt == 2) { xopt = 0; if (!xcmd) xamb = u }
-            # The replace string of xargs -I STR, -ISTR, -i and --replace, and of parallel -I STR, before the command word.
-            if (!xcmd && xcur == name && xrepl == "") xrepl = xreplstr(name, u, (k < nw) ? unq(w[k + 1]) : "")
+            # The replace string (-I STR, -ISTR, -i, --replace) before the command word. GNU xargs uses the last of them
+            # (-I@ -I% replaces %, and @ is text), so the last one read is kept (review 4.2 W-3).
+            if (!xcmd && xcur == name) {
+              xr = xreplstr(name, u, (k < nw) ? unq(w[k + 1]) : "")
+              if (xr != "") xrepl = xr
+            }
             continue
           }
           if (xopt) { xopt = 0; continue }
-          # parallel reads its options with Perl Getopt::Long, which may take the word after a bare -e, -i or -l as the value of
-          # that option and not as the command: parallel -e x then has no command, and runs its input lines as shell
-          # commands (cat cmds | parallel -e x), where the guard would have read x as the command (step 3 of mission
-          # 2026-12-22-brace-command-break, review 4.14 W-1). Both readings are not safe, so the line is refused.
+          # parallel may take the word after a bare -e, -i or -l as its value and not as the command (cat cmds | parallel -e x
+          # then runs its input lines as shell commands; review 4.14 W-1). Both readings are not safe, so the line is refused.
           if (xamb != "")
             found("parallel " xamb " has no value written with it, so parallel may read the next word (" u ") as its value and not as the command, and then runs its input lines as shell commands (cat cmds | parallel -e x); write the value with the option (-eEOF, -i{}, -l1) or leave the option out")
           if (u in WRAP) { xcur = u; continue }
           if (u ~ /=/) continue
           xcmd = 1
           if (base(u) == "rg" || base(u) == "sort") {
-            xdd = 0; xsk = 0
+            xdd = 0; xsk = 0; xpm = 0
             for (xk = k + 1; xk <= nw; xk++) {
               xv = unq(w[xk])
               if (name == "parallel" && xv ~ /^::::?\+?$/) break
-              # The value of an option that takes one (rg -e PATTERN) is not an option, so it is skipped.
-              if (xsk) { xsk = 0; continue }
-              if (xv == "--") { xdd = 1; break }
-              # The replace string of xargs -I (and the {} of parallel) before the --: each input line takes its place, and a
-              # line can be --pre=sh or --compress-program=sh, so xargs -I@ rg @ x -- reads the lines as options, and the
-              # -- at the end protects nothing (step 3 of mission 2026-12-22-brace-command-break, review 4.14 W-2). A word
-              # that starts with the replace string, or starts with - and holds it, is refused.
+              # The value of an option that takes one (rg -e PATTERN) is not an option, so it is skipped. A -- after an option
+              # that may take it as its value (optmaybe) is not the end of options.
+              if (xsk) { xsk = 0; xpm = 0; continue }
+              if (xv == "--" && !xpm) { xdd = 1; break }
+              # The replace string of xargs -I (and the {} of parallel) before the --: each input line takes its place and can
+              # be --pre=sh, so the -- at the end protects nothing (review 4.14 W-2). A word that starts with the replace
+              # string, or starts with - and holds it, is refused.
               if ((xrepl != "" && index(xv, xrepl) > 0 && (index(xv, xrepl) == 1 || substr(xv, 1, 1) == "-")) || (name == "parallel" && xv ~ /[{][^}]*[}]/ && (substr(xv, 1, 1) == "{" || substr(xv, 1, 1) == "-")))
                 found(base(u) " run through " name " has a word (" xv ") that holds the replace string before --, so each input line takes its place and can be an option that runs a program (rg --pre, sort --compress-program); the -- after it protects nothing. Put -- before the replace string (ls | xargs -I@ rg -- @ x), or give the line as the value of -e")
               xsk = optvalnext(base(u), xv)
+              xpm = xsk ? 0 : optmaybe(base(u), xv)
             }
             if (!xdd)
               found(u " run through " name " takes more words from stdin, and one may be an option that runs a program (rg --pre, --hostname-bin, sort --compress-program); put -- after the words you write (ls | xargs rg -n x --)")
@@ -2976,10 +3029,8 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
         }
       }
 
-      # Options that make an allowed command run a program or read a config file the hook cannot see are refused by word.
-      # rg --pre CMD runs CMD on every file; --hostname-bin runs a program for the hostname; sort --compress-program runs
-      # a program; curl -K FILE reads options (output=, url) from a file, and curl reads ~/.curlrc, which can set output,
-      # unless -q is its first argument.
+      # Options that make an allowed command run a program or read a config file the hook cannot see are refused by word: rg
+      # --pre and --hostname-bin, sort --compress-program, curl -K, and a curl whose first argument is not -q (~/.curlrc).
       if (name == "rg") {
         for (k = cc + 1; k <= nw; k++)
           if (unq(w[k]) ~ /^--(pre|pre-glob|hostname-bin)(=|$)/)
@@ -2992,13 +3043,9 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
             found("sort " u " runs a program; sort without --compress-program is allowed")
         }
       }
-      # rg and sort read their options anywhere among their words, up to --. An expansion there may hold one of those
-      # options (o=--pre=./x; rg "$o" pat), and a glob that starts with *, ? or [ may match a file named after one (a
-      # file named --pre=sh in the folder, then rg pat *, runs sh on every file). Both are refused before --, except as
-      # the value of an option that takes the next word whatever it holds: for rg -e, --regexp, -f, --file, -g and
-      # --glob; for sort -k, --key, -t, --field-separator, -o, --output, -S, --buffer-size, -T and
-      # --temporary-directory (step 4.13, review 4.12 W-B). rg -e "$pat" f, rg -- "$pat" f, rg x ./*.md and sort -- "$f"
-      # pass.
+      # rg and sort read their options anywhere up to --. An expansion there may hold one (o=--pre=./x; rg "$o" pat), and a glob
+      # that starts with *, ? or [ may match a file named after one. Both are refused before --, except as the value of an
+      # option that takes the next word (rg -e -f -g; sort -k -t -o -S -T and their long names; review 4.12 W-B).
       if (name == "rg" || name == "sort") {
         xvn = 0
         for (k = cc + 1; k <= nw; k++) {
@@ -3023,34 +3070,29 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
         }
       }
 
-      # Options made by a glob or an expansion, for every command whose options the guard reads (OPTCMD, set in BEGIN): a word
-      # before -- that the shell can turn into an option or into several words is refused, whatever it holds (review 4.14 C-2,
-      # review 4.16 CR-2, operator decision of 2026-12-22 14:28 UTC). rg and sort have their own, older rule above, which
-      # keeps its message; this one adds the globs that follow a - (rg x --p*), the values that split, and the brace groups.
-      if (name in OPTCMD) optscan(name, w, cc + 1, nw)
+      # Options made by a glob or an expansion, for every OPTCMD command: a word before -- that the shell can turn into an
+      # option or into several words is refused (review 4.14 C-2, 4.16 CR-2; operator decision of 2026-12-22 14:28 UTC). rg and
+      # sort keep their older rule above (its message); this one adds globs after a -, splitting values, braces and groups.
+      if (name in OPTCMD) optscan(name, name, w, cc + 1, nw)
 
       if (name == "git") {
         sub_cfg = 0; sub_c = 0; gsub_w = ""; rd = 0; c0 = 0
         # The subcommand decides how --receive-pack, --upload-pack and --exec are read (step 4.9, review 4.8 W-1, W-2).
         gsn = gitsub(w, cc, nw)
-        # Short -u is --upload-pack on git clone (git 2.43; ls-remote is read the same way to fail closed), and may be on
-        # a subcommand the guard does not know (an alias). It is read in every short spelling: -u CODE, -uCODE, -qu CODE.
+        # Short -u is --upload-pack on git clone (ls-remote the same, to fail closed), and may be on a subcommand the guard does
+        # not know (an alias): -u CODE, -uCODE, -qu CODE. On clone, -o -b -c -j take a value, so a u after one is that value.
         gsu = (gsn == "clone" || gsn == "ls-remote" || !((gsn in GITFULL) || (gsn in GITFLOOR)))
-        # On clone, -o, -b, -c and -j take a value, so a u after one of them in a cluster is that value, not -u.
         gsoth = (gsn == "clone") ? "objc" : ""
-        # git grep -O[CMD] and --open-files-in-pager[=CMD] run CMD (or the pager) through a shell with the matching
-        # files as arguments. Read on grep and on any subcommand in neither list (an alias may be grep), in every
-        # spelling: -O, -OCMD, -nO in a bundle, and the long option down to --op (step 4.11, review 4.10 W-2). On grep,
-        # -e, -f, -A, -B, -C and -m take a value, so an O after one of them in a bundle is that value.
+        # git grep -O[CMD] and --open-files-in-pager[=CMD] run CMD through a shell. Read on grep and on a subcommand in neither
+        # list (an alias may be grep), in every spelling (-O, -OCMD, -nO, --op; review 4.10 W-2). On grep, -e -f -A -B -C -m
+        # take a value, so an O after one in a bundle is that value.
         gso = (gsn == "grep" || !((gsn in GITFULL) || (gsn in GITFLOOR)))
         gsooth = (gsn == "grep") ? "efABCm" : ""
         for (k = cc + 1; k <= nw; k++) {
           u = unq(w[k])
-          # --receive-pack, --exec and --upload-pack name a program that git runs (push, fetch, pull, clone, ls-remote,
-          # archive, send-pack, fetch-pack, and rebase --exec). The short git rebase -x is not read here (see Known
-          # limitations). gpoptw reads every abbreviation of three characters or more (--r, --rec, --u, --upl, --e,
-          # --ex, --exe) outside the GITFULL subcommands, which fails closed whatever git itself accepts, and only the
-          # full name in a GITFULL subcommand (git add --u, git commit --e pass).
+          # --receive-pack, --exec and --upload-pack name a program that git runs (push, fetch, pull, clone, ls-remote, archive,
+          # send-pack, fetch-pack, rebase --exec; the short rebase -x is not read). gpoptw reads every abbreviation of three
+          # characters or more outside the GITFULL subcommands, and only the full name in one (git add --u passes).
           if (gpoptw(u, gsn))
             found("git " u " names a program that git runs; git push, fetch and pull without --receive-pack, --exec and --upload-pack are allowed")
           if (gsu && k > GSK) {
@@ -3073,9 +3115,11 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
           if (u ~ /^-c/ && u !~ /^-C/ || u ~ /^--config-env/) sub_c = k
           if (gsub_w == "" && (u in GITW)) gsub_w = u
         }
-        # git grep -O from a glob or an expansion (review 4.14 W-3, closed by step 3 of mission 2026-12-22-brace-command-break): the
-        # words after the subcommand are read as optscan reads them, on grep and on every subcommand in neither list.
-        if (gso) optscan("git", w, GSK + 1, nw)
+        # Options from a glob or an expansion, in every git subcommand but push (review 4.2 C-3; git grep -O was step 3). git
+        # log, diff and show are pre-allowed and take --output FILE (git stash show too), which is read as written, so git log
+        # $x with x=--output=F and git log -1 --o* were not read. push-guard.sh refuses an expansion in a push, so push is left
+        # out. The tables are those of the subcommand (git-log); a subcommand with none has no value option read.
+        if (gsn != "push") optscan("git", "git-" gsn, w, GSK + 1, nw)
         # rd: git config is a read or a removal (cfgread: a read flag counts only where git reads it as an option, so a
         # flag after the key, as in git config alias.x VALUE --get, is a value and sets the key).
         if (c0 > 0) rd = cfgread(w, c0, nw)
@@ -3132,9 +3176,8 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
         if (name0 == "xargs" && trig != "" && (trig ~ /\.git/ || cdgit || CWDGIT))
           found("a write-capable command run through xargs in a command that names .git takes its targets from stdin, which the guard cannot read")
         if (name in LASTONLY) {
-          # The target is the last non-option word, or the -t value. Every other non-option word is a source. Sources
-          # are judged only when the command makes a link to them (cp -l, cp -s, install -l, rsync --link-dest) or
-          # moves them (mv): a plain copy out of .git (cp .git/HEAD x) reads it and stays allowed.
+          # The target is the last non-option word, or the -t value; every other non-option word is a source. Sources are
+          # judged only when the command links to them (cp -l, cp -s, install -l, rsync --link-dest) or moves them (mv).
           last = ""; lastraw = ""; tgiven = 0; lnk = (name == "mv"); nsrc = 0
           for (k = cc + 1; k <= nw; k++) {
             u = unq(w[k])
@@ -3181,8 +3224,33 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
                 found("cpio " u " makes hard links to files whose names it reads from stdin, which the guard cannot read; a hard link to .git/config or a hook lets a later write change it. cpio without -l and --link is allowed")
             }
           }
+          # sftp -b FILE runs commands from a file, -S and -D run a program, -F reads an ssh config, -o and -J set ssh options
+          # such as ProxyCommand (review 4.2 W-4). The first letter that takes a value ends a cluster (-qb, -bFILE are read).
+          if (name == "sftp") {
+            for (k = cc + 1; k <= nw; k++) {
+              u = unq(w[k])
+              if (u == "--") break
+              if (u ~ /^-[^-]/) {
+                for (i2 = 2; i2 <= length(u); i2++) {
+                  ch2 = substr(u, i2, 1)
+                  if (index("bDFSoJ", ch2) > 0)
+                    found("sftp " u " has an option (-" ch2 ") that reads commands from a file, runs a program or sets an ssh option such as ProxyCommand. sftp without -b, -D, -F, -S, -o and -J is allowed")
+                  if (index("BcilPRsX", ch2) > 0) break
+                }
+              }
+            }
+          }
+          # util-linux rename -s (--symlink) renames the target of a symlink (review 4.2 W-4).
+          if (name == "rename") {
+            for (k = cc + 1; k <= nw; k++) {
+              u = unq(w[k])
+              cluster(u, "s", "")
+              if (CA_FOUND || (longopt(u, "symlink") && length(u) >= 4))
+                found("rename " u " renames the target of a symlink, which the guard does not follow. rename without -s and --symlink is allowed")
+            }
+          }
           for (k = cc + 1; k <= nw; k++) {
-            wtarget(unq(w[k]), w[k])
+            wtarget(unq(w[k]), w[k], 0)
             e = index(unq(w[k]), "=")
             if (e > 0) addpath(substr(unq(w[k]), e + 1))
             # A path attached to a short option (curl -olink/x, -sIolink/x): where the option letters end is not known, so
@@ -3193,11 +3261,9 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
         }
       }
     }
-    # A find action word as an argument of a command word that is not find and not in FRSAFE (review 4 W-2). The guard
-    # cannot tell whether that command runs find with its words: fakeroot find . -delete, prlimit, setpriv, zsh repeat 1
-    # find and =find, gfind, git bisect run find, and any wrapper. find itself was judged above, so a find whose actions
-    # reach here has none. Fail closed: an allowlist, not a list of wrappers.
-    # The command word must be the bare name (./grep or /tmp/x/grep may be any program).
+    # A find action word as an argument of a command word that is not find and not in FRSAFE (review 4 W-2): the guard cannot
+    # tell whether that command runs find with it (fakeroot, prlimit, zsh repeat, gfind, git bisect run, any wrapper). An
+    # allowlist. The command word must be the bare name (./grep may be any program).
     if (!(unq(w[j]) in FRSAFE) && name0 != "find") {
       for (k = j + 1; k <= nw; k++)
         if (unq(w[k]) ~ /^-(exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)$/)
@@ -3228,39 +3294,48 @@ BEGIN {
   split("cp mv install", a, " ")
   for (k in a) TOPT[a[k]] = 1
   TOTH["cp"] = "S"; TOTH["mv"] = "S"; TOTH["install"] = "mogS"
-  # OPTCMD: the commands whose options the guard reads, or whose options can move a write (-t DIR, -C DIR, -d DIR, -O FILE,
-  # -o FILE), so that a glob or an expansion that the shell turns into an option, before --, is refused (optscan; review 4.14
-  # C-2, review 4.16 CR-2). From the write-capable list: cp mv install rsync scp (target and link options are read), ln (-t
-  # DIR), curl (-q, -K, -o), wget (-O, -P), tar (-C, -f), unzip (-d), cpio (-l, -D) and patch (-o, -d); and uniq, tree, sort
-  # and rg. git grep is read in the git rule. Not on it, with no option that moves a write, because every word of them is
-  # judged as a target as written: link rename tee touch mkdir mkfifo mknod chmod chown chgrp dd truncate sftp.
+  # OPTCMD: the commands whose options the guard reads, or whose options can move a write (-t DIR, -C DIR, -d DIR, -O FILE, -o
+  # FILE), so that a glob or an expansion the shell turns into an option, before --, is refused (optscan; review 4.14 C-2,
+  # 4.16 CR-2): cp mv install rsync scp ln curl wget tar unzip cpio patch uniq tree sort rg; git is read in the git rule.
+  # Not on it, since wtarget refuses an expansion or glob in any word of them: link rename tee touch mkdir mkfifo mknod
+  # chmod chown chgrp dd truncate sftp (sftp and rename have rules of their own in scan).
   split("cp mv install rsync scp ln curl wget tar unzip cpio patch uniq tree sort rg", a, " ")
   for (k in a) OPTCMD[a[k]] = 1
-  # SHORTVAL and LONGVAL: for each command read by optscan, the short option letters that take a value (the rest of the word,
-  # or the next word when the letter ends the word) and the long options, by full name, that take the next word. The word
-  # after such an option is its value, so it is not read as an option (cp -t "$d" x). A command with no entry here has no
-  # value option read, and every word of it before -- counts (rsync -e "$ssh" is refused).
+  # SHORTVAL and LONGVAL: the short option letters that take a value (the rest of the word, or the next word when the letter
+  # ends it) and the long options, in full, that take the next word, so that word is a value and not an option (cp -t "$d").
+  # A command with no SHORTVAL has no short value option read: every word of it before -- counts, and a -- after a short
+  # option is read as its value (optmaybe). Where there is one, it is complete.
+  # NOVAL: long options that take no next-word value. A long option with no = that NOVAL does not name in full (an
+  # abbreviation, an unlisted one) may take the next word, so a -- after it does not end the options. A name missing from
+  # NOVAL over-refuses and never under-refuses.
   SHORTVAL["cp"] = "tS"; SHORTVAL["mv"] = "tS"; SHORTVAL["install"] = "tmogS"
-  LONGVAL["cp"] = " target-directory suffix "; LONGVAL["mv"] = LONGVAL["cp"]
-  LONGVAL["install"] = " target-directory mode owner group suffix "
+  LONGVAL["cp"] = " target-directory suffix no-preserve sparse "; LONGVAL["mv"] = " target-directory suffix "
+  LONGVAL["install"] = " target-directory mode owner group suffix strip-program "
+  NOVAL["cp"] = " archive attributes-only backup context copy-contents debug dereference force help interactive link no-clobber no-dereference no-target-directory one-file-system parents preserve recursive reflink remove-destination strip-trailing-slashes symbolic-link update verbose version "
+  NOVAL["mv"] = " backup context debug exchange force help interactive no-clobber no-copy no-target-directory strip-trailing-slashes update verbose version "
   SHORTVAL["uniq"] = "fsw"; LONGVAL["uniq"] = " skip-fields skip-chars check-chars "
-  SHORTVAL["tree"] = "LPIHTo"
-  SHORTVAL["cpio"] = "CEFHIMOR"
+  NOVAL["uniq"] = " all-repeated count group help ignore-case repeated unique version zero-terminated "
+  SHORTVAL["tree"] = "LPIHTo"; LONGVAL["tree"] = " charset filelimit timefmt sort "
+  SHORTVAL["cpio"] = "CDEFHIMOR"
   SHORTVAL["curl"] = "oAbcCdDeEFHmPQrtTuUwxXyYzK"
-  SHORTVAL["rg"] = "efg"; LONGVAL["rg"] = " regexp file glob "
+  SHORTVAL["rg"] = "ABCEdefgjMmrTt"; LONGVAL["rg"] = " regexp file glob "
   SHORTVAL["sort"] = "ktoST"; LONGVAL["sort"] = " key field-separator output buffer-size temporary-directory "
-  SHORTVAL["git"] = "efABCm"
+  # git subcommands with a table (git grep -e P, git log -n 5, git commit -m M); every other one has none.
+  SHORTVAL["git-grep"] = "efABCm"
+  SHORTVAL["git-log"] = "nSGOLUl"; SHORTVAL["git-show"] = SHORTVAL["git-log"]; SHORTVAL["git-diff"] = "SGOULl"
+  SHORTVAL["git-commit"] = "mFCct"
+  NOVAL["git-log"] = " abbrev-commit all author-date-order binary check color compact-summary date-order decorate first-parent follow full-index graph histogram merges minimal name-only name-status no-color no-decorate no-ext-diff no-merges no-patch numstat oneline patch patch-with-stat patience pretty raw reverse shortstat stat summary text topo-order word-diff "
+  NOVAL["git-show"] = NOVAL["git-log"]
+  NOVAL["git-diff"] = NOVAL["git-log"] " cached staged exit-code quiet relative find-renames find-copies "
   # RUN: command words that can start another program or write through their own language.
   split("sh bash zsh dash ksh eval source . python python3 perl ruby php lua node deno bun awk gawk mawk nawk sed gsed tclsh osascript ssh docker make npm npx yarn pnpm trap at tmux screen systemd-run unshare nsenter taskset vim vi nvim less man fish rbash csh tcsh expect bwrap nix-shell su runuser chroot flock watch strace script parallel coproc", a, " ")
   for (k in a) RUN[a[k]] = 1
   # WRAP: command words that run the next command word. Every later word in the segment is judged as a command word.
   split("env command xargs nohup nice time exec builtin setsid stdbuf ionice timeout sudo doas busybox", a, " ")
   for (k in a) WRAP[a[k]] = 1
-  # XSAFE: command words that run nothing from their words. After xargs or parallel, the search for the command word
-  # (see scan) ends at one of these, as a bare name where a command word must stand; any other literal word keeps it
-  # going (step 4.11, review 4.10 W-1; step 4.13, review 4.12 W-A). Their own writes are judged by their own rules (cp,
-  # mv, uniq and the rest). rg and sort are not on it: rg --pre and --hostname-bin, and sort --compress-program, run a
-  # program (step 4.13, review 4.12 W-B).
+  # XSAFE: command words that run nothing from their words. After xargs or parallel, the search for the command word (see
+  # scan) ends at one of these as a bare name where a command word must stand (review 4.10 W-1, 4.12 W-A). rg and sort are
+  # not on it: --pre, --hostname-bin and --compress-program run a program (review 4.12 W-B).
   split("grep egrep fgrep echo cat head tail wc ls cp mv rm gzip gunzip bzip2 bunzip2 xz unxz zstd touch mkdir rmdir chmod chown stat file du basename dirname realpath readlink printf uniq cut tr diff cmp md5sum sha1sum sha256sum", a, " ")
   for (k in a) XSAFE[a[k]] = 1
   # XSQ: the single-quote character, built here so the program text holds none.
@@ -3268,20 +3343,15 @@ BEGIN {
   # GITW: git subcommands that write a path they are given.
   split("init clone checkout-index archive format-patch bundle worktree submodule apply am", a, " ")
   for (k in a) GITW[a[k]] = 1
-  # GITFULL: git subcommands that take none of --receive-pack, --upload-pack and --exec (by reading; each was not checked
-  # one by one against the git 2.43 source), and hold no nested git command in their words (so not rebase, bisect,
-  # submodule, difftool, mergetool or filter-branch), so only a word that names one of those options in full is refused
-  # there (step 4.9, review 4.8 W-1). Two of them do run a program, read by other rules or named: git grep -O and
-  # --open-files-in-pager run a command through a shell, and are refused by their own rule (step 4.11, review 4.10 W-2);
-  # git merge, cherry-pick and revert -s NAME run git-merge-NAME from the exec path or PATH, a program found on disk
-  # (Known limitations, A program planted on PATH). Every other subcommand, one the guard does not know, an alias, and a
-  # subcommand it cannot name keep the floor of three characters (--e, --ex, --r, --u, --upl).
+  # GITFULL: git subcommands that take none of --receive-pack, --upload-pack and --exec (read, not checked one by one
+  # against git 2.43) and hold no nested git command (so not rebase, bisect, submodule, difftool, mergetool, filter-branch):
+  # only a word naming one of those options in full is refused there (review 4.8 W-1). git grep -O runs a command through a
+  # shell and has its own rule (review 4.10 W-2); git merge, cherry-pick and revert -s NAME run a program found on disk
+  # (Known limitations). Every other subcommand, an alias, and one the guard cannot name keep the floor of three characters.
   split("add commit branch status checkout switch restore reset grep log diff show tag merge mv rm stash blame describe rev-parse ls-files cat-file shortlog reflog cherry-pick revert config init clean", a, " ")
   for (k in a) GITFULL[a[k]] = 1
-  # GITFLOOR: the subcommands that take those options (push --receive-pack and --exec, send-pack the same, fetch-pack
-  # --upload-pack and --exec, fetch and pull --upload-pack, clone --upload-pack and -u, ls-remote --upload-pack and
-  # --exec, archive --exec, rebase --exec). Known, so a short -u there is not read as --upload-pack, except on clone and
-  # ls-remote.
+  # GITFLOOR: the subcommands that take those options. Known, so a short -u there is not read as --upload-pack, except on
+  # clone and ls-remote.
   split("push send-pack fetch-pack fetch pull clone ls-remote archive rebase", a, " ")
   for (k in a) GITFLOOR[a[k]] = 1
   # GITGARG: git global options that take the next word as their value. GITGOPT: git global options that take none.
@@ -3290,11 +3360,9 @@ BEGIN {
   for (k in a) GITGARG[a[k]] = 1
   split("-p --paginate -P --no-pager --bare --no-replace-objects --literal-pathspecs --glob-pathspecs --noglob-pathspecs --icase-pathspecs --no-optional-locks --exec-path --html-path --man-path --info-path", a, " ")
   for (k in a) GITGOPT[a[k]] = 1
-  # The setters of rule 2 (see the end of BEGIN), by kind. NSET: builtins that set a variable named by an operand or an
-  # option argument (bash and zsh), unless litset finds every word plain. CSET: builtins that run code the guard does not
-  # read, or load it (source, ., trap, enable -f, compgen -C and -F, zmodload; zmodload is read as a name setter too, see
-  # scan). OPTSET: builtins that set a name only
-  # through an option (printf -v, wait -p, print -v). let assigns through arithmetic and is read on its own.
+  # The setters of rule 2 (end of BEGIN). NSET: builtins that set a variable named by an operand or option argument, unless
+  # litset finds every word plain. CSET: builtins that run or load code the guard does not read (zmodload is a name setter
+  # too, see scan). OPTSET: builtins that set a name only through an option (printf -v, wait -p, print -v).
   split("read mapfile readarray declare typeset local export readonly unset getopts vared zparseopts zstyle sysread zstat strftime", a, " ")
   for (k in a) NSET[a[k]] = 1
   split("source . trap enable compgen zmodload", a, " ")
@@ -3337,33 +3405,16 @@ BEGIN {
   for (qi = 1; qi <= nex; qi++) scan(EXQ[qi])
   if (unread && trig == "") rawredirs()
 
-  # HOME, PWD and OLDPWD. The guard resolves some words through HOME, PWD and OLDPWD in its own environment, and the
-  # command may set those first (HOME=/p/.git/hooks; cp x ~/pre-commit). What it resolves that way:
-  #   R (tres). A ~ word it resolves: a write or redirect target, a link or move source, a cd target, or a path word of a
-  #      git subcommand that writes. A ~ in a read operand (cat ~/x, < ~/list) is not resolved and does not count.
-  #   E (cdenv). A cd or pushd that reads a variable or the directory stack: a bare cd or pushd, cd -, cd -N or +N, a cd
-  #      with two directory words (zsh), or a cd to an expansion or a glob.
-  #   L (cdrel). A cd to a relative literal directory. zsh builds it from PWD; bash, dash and busybox sh do not. A cd to
-  #      an absolute literal directory reads none of the three.
-  # The setters (recorded during the scan by setname and setany): a name setter sets a variable named by text the guard
-  # does not read without running code (NSET builtins that litset does not find plain, printf -v and the other OPTSET
-  # forms, ${...} that can assign a string); the other setters run code the guard does not read (CSET builtins, eval
-  # with quoted code, a command word that is an expansion or glob) or assign through arithmetic (let, (( )), $(( )),
-  # $[ ], [[ ]] with -eq or a subscript, ${x:N}, ${a[N]}). Four rules:
-  #   1. Literal names. With a tilde word anywhere (tseen) or any cd or pushd (cdseen): refused when a word names HOME,
-  #      PWD or OLDPWD as a name it may set (see homename: a VAR= prefix or standalone assignment, export HOME=x, for
-  #      HOME in, read HOME, printf -v HOME, unset HOME and the like).
-  #   2a. With R or E: refused when the command holds a setter of any kind (nsetter).
-  #   2b. With L: refused when the command holds a name setter (nname), zmodload included (it loads builtins that set a
-  #      name; see scan). The other code setters and arithmetic do not count here: code the guard does not read can cd
-  #      into .git itself, which the guard does not see in any case (the Runner code and program-from-disk limitations
-  #      in the header), and arithmetic in the command text assigns integers only.
-  #   3. Unread syntax. A command the guard could not read in full (unread: a command substitution, a here-document, a
-  #      group and the like) is refused when its text holds HOME or PWD anywhere (OLDPWD contains PWD; a longer name
-  #      such as XDG_CONFIG_HOME matches too) and a ~.
-  # These rules see only the routes listed. The header lists what they do not see (aliases, zsh precommand modifiers and
-  # emulate -c, CDPATH, startup files and others). Quoted text that only mentions HOME (git commit -m QUOTED-HOME-TEXT)
-  # sets nothing, and passes.
+  # HOME, PWD and OLDPWD. The guard resolves some words through them in its own environment, and the command may set them
+  # first (HOME=/p/.git/hooks; cp x ~/pre-commit). R (tres): a ~ word it resolves (a write or redirect target, a link or move
+  # source, a cd target, a path word of a writing git subcommand; a ~ in a read operand does not count). E (cdenv): a cd or
+  # pushd that reads a variable or the stack (bare cd, cd -, cd -N, two directory words, a cd to an expansion or glob). L
+  # (cdrel): a cd to a relative literal directory (zsh builds it from PWD; bash, dash and busybox sh do not). A name setter
+  # (setname) sets a variable named by text the guard does not read; the other setters (setany) run code it does not read or
+  # assign through arithmetic. Four rules: 1. with a tilde word (tseen) or a cd (cdseen), refused when a word names HOME, PWD
+  # or OLDPWD as a name it may set (homename); 2a. with R or E, refused when the command holds a setter of any kind; 2b. with
+  # L, refused when it holds a name setter, zmodload included; 3. a command read only in part (unread) is refused when its
+  # text holds HOME or PWD and a ~. The header lists what these rules do not see. Quoted text that only mentions HOME passes.
   HADV = "Variables set in one Bash call do not reach the next one, so running the setter as its own call does not help. What works: spell the path out in full with no ~; drop the cd and give the command absolute paths or its own directory option (git -C DIR, make -C DIR, npm --prefix DIR); or put a VAR=value prefix on the command that needs it (FOO=1 make). read NAME and export NAME=value with plain names are not setters here"
   if (hnamed && (tseen || cdseen))
     found("the command sets or unsets HOME, PWD or OLDPWD (a VAR= assignment, export, declare, for, read, printf -v, unset) and also uses a ~ word or a cd or pushd; the guard reads ~, ~+ and cd from its own environment, so it cannot tell where the tilde or the cd leads. " HADV)
@@ -3376,13 +3427,11 @@ BEGIN {
   if (unread && CMDTXT ~ /HOME|PWD/ && index(CMDTXT, "~") > 0)
     found("the command uses syntax the guard does not read in full and names HOME, PWD or OLDPWD alongside a ~; the guard cannot tell whether HOME or PWD is set before the tilde is expanded. Spell the path out in full")
 
-  # cdable_vars. With bash shopt -s cdable_vars or zsh setopt cdablevars on, a cd to a word that is not a directory goes
-  # to the directory held in the variable of that name (hk=/p/.git/hooks; shopt -s cdable_vars; cd hk), which the guard
-  # does not read. A command that holds a cd, chdir or pushd (read as a command, or the word cd, chdir or pushd anywhere in
-  # its text; zsh chdir is cd) is
-  # refused when its text names the option, as zsh reads names: any case, underscores ignored, with or without a no
-  # prefix (cdable_vars, CDABLEVARS, CD_ABLE_VARS, nocdablevars), whatever turns it on or off; or when scan found a
-  # route whose option name it cannot read (cdvopt). Fails closed: naming the option to turn it off is refused too.
+  # cdable_vars. With bash shopt -s cdable_vars or zsh setopt cdablevars on, a cd to a word that is not a directory goes to
+  # the directory held in the variable of that name (hk=/p/.git/hooks; shopt -s cdable_vars; cd hk). A command that holds a
+  # cd, chdir or pushd (as a command, or the word anywhere in its text) is refused when its text names the option as zsh
+  # reads names (any case, underscores ignored, a no prefix), whatever turns it on or off, or when scan found a route whose
+  # option name it cannot read (cdvopt). Naming the option to turn it off is refused too.
   tcv = tl0
   gsub(/_/, "", tcv)
   if (index(tcv, "cdablevars") > 0) cdvwhy = "the shell option cdable_vars (cdablevars in zsh) in its text"
