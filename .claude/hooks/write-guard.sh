@@ -696,12 +696,16 @@
 #     xargs adds the lines of its input as words, and the guard does not see them: cat list | xargs cp evil, with
 #     .git/hooks/pre-commit in list, copies into .git/hooks, and cat list | xargs uniq writes its second input word.
 #     The same holds for mv and the other write-capable commands run through xargs. NOT closed. xargs is not
-#     pre-allowed, so the permission prompt is the control. The same holds for assignments read from stdin by env through
-#     xargs (cat f | xargs env cp pre-commit -hl, with POSIXLY_CORRECT=1 in f; found in step 4.5): NOT closed, prompt-gated.
+#     pre-allowed, so the permission prompt is the control. Assignments read from stdin by env through xargs (cat f | xargs
+#     env cp pre-commit -hl, with POSIXLY_CORRECT=1 in f; found in step 4.5, review 4.6 W-4): NOT closed. Accepted by the
+#     operator as a known limitation on 2026-12-23 13:14 UTC, the permission prompt being the control (xargs is not
+#     pre-allowed).
 #   - Option variables. CLOSED by step 4.5 (review 4.4 C-2), on the operator decision of 2026-12-23 05:37 UTC: fail
 #     closed. POSIXLY_CORRECT and POSIX_ME_HARDER make cp, mv, install, uniq and rsync read every word after the first
 #     operand as an operand (POSIXLY_CORRECT=1 cp pre-commit -hl writes to -hl, a symlink into .git/hooks), and TAR_OPTIONS,
-#     UNZIP, UNZIPOPT, WGETRC and PARALLEL add options the guard does not see. The rules (GOPTENV in the scanner): a word that
+#     UNZIP, UNZIPOPT, WGETRC, SYSTEM_WGETRC and PARALLEL add options the guard does not see (SYSTEM_WGETRC added by step 4.7,
+#     review 4.6 W-2: wget src/init.c, initialize(), runs the file it names with run_wgetrc when the file exists, read at
+#     raw.githubusercontent.com/mirror/wget/master/src/init.c on 2026-12-23). The rules (GOPTENV in the scanner): a word that
 #     names one of them anywhere in the command is refused (as an assignment, an export, an env operand, or any mention:
 #     the name is read after quote removal, so "POSIXLY_CORRECT"=1 and POSIXLY_CORREC\T=1 count); they are in the rule 4
 #     variable list, so every assignment route of rule 4 reaches them; a setter whose name the guard does not read (a name
@@ -715,14 +719,47 @@
 #     echo ${#arr[@]}; cp a b, x=${y:=z}; cp a b, eval "$x"; cp a b, cp a b; echo $(( 2 + 2 ))). A process substitution
 #     that the skeleton leaves as a command word (diff <(sort a) <(sort b)) is a /dev/fd path, not a builtin, and is not
 #     counted as a setter; a command substitution there ($(printf export) x) still is. A narrower rule (refuse a
-#     mention only in an assignment or a setter operand) was weighed and not taken: a mention written into a file that a
-#     later call sources would then pass. Not seen: a value read from a file or stdin (xargs env, above; source ./env).
+#     mention only in an assignment or a setter operand) was weighed and not taken: a name reaches a setter by many forms
+#     (export, declare, typeset -n r=NAME, read, printf -v, getopts, a for loop, env, env -S), and one rule on every whole-word
+#     mention is simpler to keep right than a list of setter forms (step 4.7 corrects the reason given in step 4.5, review
+#     4.6 W-1). A value read from a file is not seen as text, but the command that reads it is refused: source ./env; cp a b
+#     is refused, since source is a code setter next to an option-reading command (the setter rule above). Read from stdin
+#     through xargs env: see Words added from stdin through xargs, above. Set in the shell startup files, or in the
+#     environment Claude Code runs in: see Also not seen, under HOME, PWD and OLDPWD; of these the guard sees only
+#     POSIXLY_CORRECT and POSIX_ME_HARDER in its own environment (GOPTSET).
+#     The posix option (step 4.7, review 4.6 C-2, on the same operator decision: fail closed). bash binds POSIXLY_CORRECT when
+#     posix mode is turned on (builtins/set.def, set_posix_mode, lines 405-422 of bash 5.2: bind_variable ("POSIXLY_CORRECT",
+#     "y", 0); the o_options entry for posix, line 227, names set_posix_mode), and under set -a or set -o allexport that
+#     binding is exported (variables.c, bind_variable_internal: if (mark_modified_vars) VSETATTR (entry, att_exported)), so
+#     set -a; set -o posix; cp pre-commit -hl wrote to -hl with no name in the text (read at
+#     gitea.psi.ch/pmodules/bash/raw/tag/bash-5.2/builtins/set.def and .../variables.c on 2026-12-23; not run). A set, shopt,
+#     setopt or unsetopt command with a word that holds posix in any letter case, anywhere among its words, or with an
+#     expansion or a glob where an option could be (the places the cdable_vars rule reads), next to a write-capable or
+#     option-reading command, is refused (posvopt); the fail-closed path refuses any mention of posix (raw_gitprog). bash
+#     also binds it when started as sh or with --posix, which is a runner and prompts. The over-refusals, pinned: set --
+#     posix; cp a b (a positional parameter), set "$@"; cp a b, and set -o posix next to cp, mv, rg, sort and the other
+#     option-reading commands whether or not set -a is there. What passes: set -euo pipefail; cp a b, set -- "$@"; cp a b,
+#     and set -o posix next to commands that read no options (set -o posix; ls).
+#   - wget and ~/.wgetrc (review 4.6 W-2). wget reads ~/.wgetrc, under HOME (src/init.c, wgetrc_user_file_name), and the
+#     guard does not read that file. A ~/.wgetrc that sets output_document or dir_prefix, or a HOME=DIR prefix naming a
+#     folder with its own .wgetrc, makes wget write where the guard does not see. NOT closed. wget is not pre-allowed, so
+#     the permission prompt is the control.
 #   - coproc (review 4.4 W-3). zsh reads coproc cp (-thooklink) x as cp with the glob group (-thooklink), which matches a
 #     file named -thooklink and becomes cp -t hooklink x; bash reads coproc NAME ( ... ) and refuses the trailing word.
-#     NOT closed: the guard reads coproc as a runner and does not read its command at all, so the plain form coproc cp x
-#     hooklink/pre-commit passes as well (a route that predates this mission). Closing only the glob-group form would leave
-#     the plain one open. coproc is not pre-allowed, so the permission prompt is the control; reading the command after
-#     coproc as a wrapped command is the fix, proposed to the operator.
+#     The zsh glob-group form: NOT closed. Accepted by the operator as a known limitation on 2026-12-23 13:14 UTC, the
+#     permission prompt being the control (coproc is not pre-allowed). The plain form, coproc cp x hooklink/pre-commit (the
+#     guard reads coproc as a runner and does not read its command at all), predates this mission: it is one of the routes
+#     carried to a follow-up mission (next item), open and NOT accepted. Reading the command after coproc as a wrapped
+#     command is the fix proposed for it.
+#   - Routes carried to a follow-up mission (review 4.6 C-3; operator decision of 2026-12-23 13:14 UTC). Eight routes that
+#     predate mission 2026-12-22-brace-command-break, found in its step 4.5 and graded CRITICAL in review 4.6, run cp or a
+#     redirect inside syntax the main scan does not read, and pass: backticks (echo `cp x hooklink/pre-commit`); a $( )
+#     inside double quotes (echo "$(cp x hooklink/pre-commit)"); a $( ) inside ${ } (echo ${x:-$(cp x hooklink/pre-commit)});
+#     a double quote inside ${ } within double quotes (echo "${x:-"}"}"; cp ...); a single quote inside a $( ) within double
+#     quotes (echo "$(echo '"')"; cp ...); a $( ) inside $(( )) within double quotes (echo "$(( $(cp ...) ))"); coproc cp x
+#     hooklink/pre-commit; and a $( ) in an unquoted here-document body (cat <<E, then $(cp x hooklink/pre-commit) in the
+#     body). Each needs the symlink precondition (a symlink into .git/hooks), and whether Claude Code prompts for $( ) and
+#     backticks is not verified. OPEN: carried to a follow-up mission, NOT accepted by the operator.
 #   - git grep -O from a glob or an expansion (review 4.14 W-3, found by reading in step 4.13). CLOSED by step 3 of
 #     mission 2026-12-22-brace-command-break: git grep "$p" and git grep x * are refused before -- by the rule of
 #     Options made by a glob or an expansion (git grep -e "$p" x passes: -e takes its value).
@@ -958,14 +995,48 @@
 #     decision of 2026-12-23 06:10 UTC: a command read only in part, with no trigger, is read a second time with each
 #     here-document body emptied (hdbodies follows quotes, $( ), ${ }, arithmetic, backticks and comments as the shell
 #     nests them, so it finds each body and its delimiter line, <<- included), and the second pass applies the target rule
-#     (see THE SECOND PASS above). If hdbodies cannot follow such a command to its end (a quote, $( ) or ${ } left open, or
-#     a delimiter it cannot read), the command is refused. A design that read the whole command again with every quote
-#     removed was probed first and not taken: it refused every git commit -m "$(cat <<'EOF' ... EOF)" (the $( ) became an
-#     unquoted word after -m) and gh pr create bodies holding a > quote line. The over-refusals of the change: a heredoc
-#     whose delimiter is never reached inside a quoted $( ) (bash fails on it too), and the second reading of the text
-#     after a body, which is read with its quotes as the shell reads it. Not closed: a case statement inside $( ) (its )
-#     patterns end the $( ) early for hdbodies), and the routes this mission leaves out of scope (backticks, $( ) inside
-#     double quotes, a $( ) in an unquoted heredoc body). The one part the operator still accepts (2026-12-16, review 2.8
+#     (see THE SECOND PASS above). A design that read the whole command again with every quote removed was probed first
+#     and not taken: it refused every git commit -m "$(cat <<'EOF' ... EOF)" (the $( ) became an unquoted word after -m) and
+#     gh pr create bodies holding a > quote line.
+#     FAILS CLOSED since step 4.7 (review 4.6 C-1). Step 4.5 refused only a frame left open or a delimiter it could not read,
+#     and only when it had found a here-document, so a reader out of step with the shell emptied lines the shell runs:
+#     cat <<E$(x) (the delimiter cut at the (), a body with no delimiter line, and a $'E' delimiter all passed with cp
+#     after the body. Now hdbodies sets HDBAD, and the command is refused whenever it holds << (whatever HDANY is), when:
+#       a. the delimiter, after quote removal, is not plain letters, digits and _ . , : + = @ % - (a $, a backtick, a brace,
+#          a glob character, a newline or a blank in it), a quote in it is left open, or the word is cut at a (;
+#       b. a body reaches the end of the text with no delimiter line (if the shell ended it earlier, it runs the rest);
+#       c. with no part of the delimiter quoted, a body line ends in a backslash. bash reads such a body with
+#          read_secondary_line (delim_unquoted) (make_cmd.c, make_here_document, line 614 of bash 5.2; the delimiter
+#          comparison is at line 643), and read_a_line in parse.y removes the backslash and newline ("Make the unquoted
+#          \<newline> pair disappear") before the comparison, so a body line E\ and an empty line end the body where the
+#          reader saw two lines, and a cp after them ran (read at gitea.psi.ch/pmodules/bash/raw/tag/bash-5.2/make_cmd.c and
+#          .../parse.y on 2026-12-23; not run; dash not checked, the rule fails closed for both). A new route of step 4.7;
+#       d. a frame closes under a here-document still waiting for its body (echo $(cat <<E) ...), or the newline that starts
+#          a body is in another frame than its << (cat <<E "$(echo NEWLINE ...)");
+#       e. the word case stands inside $( ) or ( ) (its ) patterns end the frame early for the reader);
+#       f. inside $( ), a body line is the delimiter followed by a ) (an older bash ends the body there);
+#       g. a # follows ), < or >, or a ( that touches a word, or a backslash and newline (whether the shell starts a
+#          comment there depends on what the reader does not follow: $(x)#y is one word, (x)#y holds a comment);
+#       h. a quote or a << inside backticks (POSIX leaves the end of the backticks undefined there), a { inside ${ } (the
+#          shell counts nested braces), a single quote inside a ${ } within double quotes (a quote or not, by operator),
+#          $(( or (( closed by a single ) (the shell reads the text again as a subshell), a # after a blank in arithmetic,
+#          or $[ ];
+#       i. the number of << left after the bodies are emptied (a <<< not counted) is not the number of here-documents the
+#          reader found: a << it read as quoted text, a comment, an escape or a shift may be a here-document to the shell;
+#       j. a frame is left open at the end (as before).
+#     A here-document still waiting at the very end of the text (cat > notes.txt <<'EOF') is not refused: no line is
+#     emptied, so the second scan reads all of it. Each path has its own mutant in the suite. Where bash and dash sources
+#     leave a reading open the rule fails closed rather than settle it. The over-refusals, in a command read only in part
+#     (one with a here-document, a $( ), a backtick, a # comment and the like), named and pinned: arithmetic with a shift
+#     (echo $((1 << 2))); a << inside quotes (echo "a << b" $(date), echo '<<X' before a here-document); a << in a comment;
+#     a here-document inside backticks; an unquoted delimiter with a body line ending in a backslash (cat > build.sh <<EOF
+#     holding make \ on one line; the quoted form <<'EOF' passes); a delimiter with a $ in it (cat <<E$x); case inside a
+#     $( ) or ( ) of such a command; a heredoc whose delimiter is never reached inside a quoted $( ) (bash fails on it too);
+#     and the second reading of the text after a body, which is read with its quotes as the shell reads it. What passes:
+#     git commit -m "$(cat <<'EOF' ... EOF)", gh pr create --body "$(cat <<'EOF' ... EOF)", cat > notes.md <<'EOF' ... EOF,
+#     and case inside a quoted here-document body (the body is data).
+#     Not closed: the routes carried to a follow-up mission (see Routes carried to a follow-up mission, above).
+#     The one part the operator still accepts (2026-12-16, review 2.8
 #     C-3; see above): a ~ target that only the second pass finds is recorded with addpath, not as a resolved ~ word (R)
 #     for the HOME, PWD and OLDPWD rules, so a name setter next to it is not refused there. That acceptance covers only
 #     the ~ target, not the missed writes this entry used to describe.
@@ -1258,16 +1329,17 @@ raw_shell_meta() {
 }
 
 # The variables of rule 4 (the list in the scanner, BADENV, with the same names), for raw_gitprog.
-RAW_GITVARS="GIT_EXTERNAL_DIFF GIT_SSH_COMMAND GIT_SSH GIT_PAGER PAGER GIT_EDITOR EDITOR VISUAL GIT_SEQUENCE_EDITOR GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_TEMPLATE_DIR GIT_ASKPASS SSH_ASKPASS GIT_PROXY_COMMAND GIT_EXEC_PATH GIT_ALLOW_PROTOCOL LESSOPEN LESSCLOSE POSIXLY_CORRECT POSIX_ME_HARDER TAR_OPTIONS UNZIP UNZIPOPT WGETRC PARALLEL"
+RAW_GITVARS="GIT_EXTERNAL_DIFF GIT_SSH_COMMAND GIT_SSH GIT_PAGER PAGER GIT_EDITOR EDITOR VISUAL GIT_SEQUENCE_EDITOR GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_TEMPLATE_DIR GIT_ASKPASS SSH_ASKPASS GIT_PROXY_COMMAND GIT_EXEC_PATH GIT_ALLOW_PROTOCOL LESSOPEN LESSCLOSE POSIXLY_CORRECT POSIX_ME_HARDER TAR_OPTIONS UNZIP UNZIPOPT WGETRC SYSTEM_WGETRC PARALLEL"
 # The option variables of the scanner's GOPTENV list (step 4.5, review 4.4 C-2): on this path any mention is refused, with or
 # without = after it, so export POSIXLY_CORRECT is refused too.
-RAW_GOPTVARS="POSIXLY_CORRECT POSIX_ME_HARDER TAR_OPTIONS UNZIP UNZIPOPT WGETRC PARALLEL"
+RAW_GOPTVARS="POSIXLY_CORRECT POSIX_ME_HARDER TAR_OPTIONS UNZIP UNZIPOPT WGETRC SYSTEM_WGETRC PARALLEL"
 
 # raw_gitprog <text> <dec|raw>: 0 when a Bash command could carry a route of rule 4 (program-running git configuration),
 # for the case where the scanner cannot run (a command over 32768 bytes, awk missing or failing, jq missing). It runs
 # without awk or jq and reads words, not syntax, so it over-refuses by design. A listed variable name followed by = or +=
 # anywhere in the text (also after export, declare, typeset, readonly, local or env, and PAGER=cat, which the scanner
-# would pass); and, when the text holds git at all, a word that is -c or starts with -c, a short-option cluster that holds
+# would pass); any mention of an option variable (RAW_GOPTVARS) or of posix in any letter case (the bash posix option binds
+# POSIXLY_CORRECT); and, when the text holds git at all, a word that is -c or starts with -c, a short-option cluster that holds
 # a c (-qc), --c, --co, --con or anything starting --conf (--config, --config-env), --t, --te or anything starting --tem
 # (--template), each also with an = after it, or the word config. raw_shell_meta has already refused a quote, a
 # backslash, an expansion, a glob and a brace, so what reaches here is plain text. <raw> is JSON text: only the text after
@@ -1297,6 +1369,11 @@ raw_gitprog() {
       *"$gp_v"*) return 0 ;;
     esac
   done
+  # The bash posix option binds POSIXLY_CORRECT, and set -a exports it (step 4.7, review 4.6 C-2): any mention of posix,
+  # in any letter case, is refused on this path.
+  case "$gp0" in
+    *[Pp][Oo][Ss][Ii][Xx]*) return 0 ;;
+  esac
   case "$gp0" in
     *GIT_CONFIG_KEY_*=* | *GIT_CONFIG_VALUE_*=*) return 0 ;;
     *git*) ;;
@@ -1328,7 +1405,7 @@ failsafe() {
       deny "could not finish its check ($1), and the command holds a quote, backslash, expansion, glob, brace, redirect, write-capable word, xargs or parallel that can name .git, hand find an action or write a file in a way only the check reads, so it is refused until the check can run. Install jq and awk"
     fi
     if raw_gitprog "$fs_text" "$3"; then
-      deny "could not finish its check ($1), and the command could set a program-running git setting (rule 4): it assigns a variable such as EDITOR, PAGER or GIT_SSH_COMMAND, names a variable that changes how a command reads its options (POSIXLY_CORRECT, POSIX_ME_HARDER, TAR_OPTIONS, UNZIP, UNZIPOPT, WGETRC, PARALLEL), or holds git with -c, --config-env, --config, --template or config, so it is refused until the check can run. What passes in that case: a command with none of these. Install jq and awk, or run the work in smaller commands"
+      deny "could not finish its check ($1), and the command could set a program-running git setting (rule 4): it assigns a variable such as EDITOR, PAGER or GIT_SSH_COMMAND, names a variable that changes how a command reads its options (POSIXLY_CORRECT, POSIX_ME_HARDER, TAR_OPTIONS, UNZIP, UNZIPOPT, WGETRC, SYSTEM_WGETRC, PARALLEL) or the posix option that sets one, or holds git with -c, --config-env, --config, --template or config, so it is refused until the check can run. What passes in that case: a command with none of these. Install jq and awk, or run the work in smaller commands"
     fi
   fi
   printf '[write-guard.sh] check skipped: %s\n' "$1" >&2
@@ -2275,6 +2352,16 @@ function cdvopt(what) {
   if (cdvwhy == "") cdvwhy = what " (it may turn on cdable_vars)"
 }
 
+# posvopt(what): the command may turn on the bash posix option by a set, shopt, setopt or unsetopt word: a word that holds
+# posix in any letter case, or an expansion or a glob where an option would be (step 4.7, review 4.6 C-2). bash binds
+# POSIXLY_CORRECT when posix mode is turned on (builtins/set.def, set_posix_mode), and under set -a (allexport) that
+# binding is exported (variables.c, bind_variable_internal), so the commands after it read their words the POSIXLY_CORRECT
+# way without the name in the text. what names it for the refusal; the first one found is kept. Side effect: the global
+# posvwhy.
+function posvopt(what) {
+  if (posvwhy == "") posvwhy = what
+}
+
 # litset(name, w, cc, nw): the setter builtin name at w[cc] sets only the names its words show (an allowlist: plain operands, --,
 # and LITOPT letters; Scanner notes above AWK_WG, litset). Anything else is a name setter. Returns 1 or 0.
 function litset(name, w, cc, nw,   k, u, raw, ops, p, ch, pend, nm) {
@@ -2827,31 +2914,40 @@ function gitprog(w, cc, nw, skipw,   k, u, l, e, sc, scw, scdyn, c1, fnd, last) 
 # (( )), backticks, ANSI-C quotes and comments as the shell nests them (step 4.5, review 4.4 W-1). The main scan does not
 # model here-documents, so one quote in a body can hide the text after the body from it. Returns c with every body line and
 # every delimiter line made empty, for a second scan that reads what follows each body with its quotes as the shell reads
-# them. Params: c, the command text. Side effects: HDANY, the number of here-documents; HDBAD, 1 when this reader could not
-# follow c to its end (a frame left open, or a delimiter it cannot read); HDL[k] set for each line k (from 1) emptied;
-# found() past 20 here-documents.
-function hdbodies(c,   n, i, ch, nx, t, sp, FT, FP, FC, ln, pn, PDL, PTB, k, j, d, e, q, p, lt, dl, nl, L2, out) {
+# them. The reader must never empty a line the shell runs, so it fails closed (HDBAD) wherever it may fall out of step with
+# the shell (step 4.7, review 4.6 C-1; the list is in the header, A heredoc whose body holds an unbalanced quote).
+# Params: c, the command text. Returns the text with the bodies emptied (c itself when it holds no <<).
+# Side effects: HDANY, the number of here-documents; HDBAD, 1 when this reader may be out of step with the shell; HDL[k] set
+# for each line k (from 1) emptied; found() past 20 here-documents.
+function hdbodies(c,   n, i, ch, nx, t, sp, FT, FP, FC, ln, pn, PDL, PTB, PQ, PSP, pmax, k, j, d, e, q, p, lt, dl, hq, nl, L2, out, esc, pv, pp, ended) {
   HDANY = 0; HDBAD = 0; split("", HDL)
   if (index(c, "<<") == 0) return c
-  split("", FT); split("", FP); split("", FC); split("", PDL); split("", PTB)
+  split("", FT); split("", FP); split("", FC); split("", PDL); split("", PTB); split("", PQ); split("", PSP)
   nl = split(c, L2, "\n")
-  n = length(c); sp = 1; FT[1] = "U"; FP[1] = 0; FC[1] = 0; ln = 1; pn = 0
+  n = length(c); sp = 1; FT[1] = "U"; FP[1] = 0; FC[1] = 0; ln = 1; pn = 0; pmax = 0; esc = 0
   for (i = 1; i <= n; i++) {
+    # A frame closed under a here-document still waiting for its body: the shell may read that body elsewhere.
+    if (pn > 0 && sp < pmax) HDBAD = 1
     ch = substr(c, i, 1); nx = substr(c, i + 1, 1); t = FT[sp]
     if (ch == "\n") ln++
     # S: single quotes. A and B: ANSI-C quotes and backticks, where a backslash escapes the next character.
     if (t == "S") { if (ch == "\047") sp--; continue }
     if (t == "A" || t == "B") {
       if (ch == "\\") { if (nx == "\n") ln++; i++; continue }
+      # A quote or a << inside backticks: POSIX leaves the end of the backticks undefined there.
+      if (t == "B" && (ch == "\047" || ch == "\"" || (ch == "<" && nx == "<"))) HDBAD = 1
       if ((t == "A" && ch == "\047") || (t == "B" && ch == "`")) sp--
       continue
     }
-    # D: double quotes. E: the body of ${ }, where quotes nest (a single quote is plain text when the ${ } is inside D).
+    # D: double quotes. E: the body of ${ }. A { inside ${ } (the shell counts nested braces) and a single quote inside a
+    # ${ } within double quotes (a quote or not, by operator) are not followed.
     if (t == "D" || t == "E") {
       if (ch == "\\") { if (nx == "\n") ln++; i++; continue }
       if (t == "D" && ch == "\"") { sp--; continue }
       if (t == "E" && ch == "}") { sp--; continue }
+      if (t == "E" && ch == "{") HDBAD = 1
       if (t == "E" && ch == "\"") { sp++; FT[sp] = "D"; continue }
+      if (t == "E" && ch == "\047" && FT[sp - 1] == "D") HDBAD = 1
       if (t == "E" && ch == "\047" && FT[sp - 1] != "D") { sp++; FT[sp] = "S"; continue }
       if (ch == "`") { sp++; FT[sp] = "B"; continue }
       if (ch == "$" && nx == "(" && substr(c, i + 2, 1) == "(") { sp++; FT[sp] = "R"; FP[sp] = 0; FC[sp] = 0; i += 2; continue }
@@ -2860,11 +2956,14 @@ function hdbodies(c,   n, i, ch, nx, t, sp, FT, FP, FC, ln, pn, PDL, PTB, k, j, 
       continue
     }
     # U: commands (FC 1 inside $( ), which its unmatched ) closes). R: arithmetic, where << is a shift and )) closes.
-    if (ch == "\\") { if (nx == "\n") ln++; i++; continue }
+    # esc is the place of the last escaped character, which is part of a word. A \ and newline before a # joins the lines,
+    # and whether the # then starts a comment is not followed.
+    if (ch == "\\") { if (nx == "\n") { ln++; if (substr(c, i + 2, 1) == "#") HDBAD = 1 }; esc = i + 1; i++; continue }
     if (ch == "\047") { sp++; FT[sp] = "S"; continue }
     if (ch == "\"") { sp++; FT[sp] = "D"; continue }
     if (ch == "`") { sp++; FT[sp] = "B"; continue }
     if (ch == "$" && nx == "\047") { sp++; FT[sp] = "A"; i++; continue }
+    if (ch == "$" && nx == "[") HDBAD = 1
     if (ch == "$" && nx == "(" && substr(c, i + 2, 1) == "(") { sp++; FT[sp] = "R"; FP[sp] = 0; FC[sp] = 0; i += 2; continue }
     if (ch == "$" && nx == "(") { sp++; FT[sp] = "U"; FP[sp] = 0; FC[sp] = 1; i++; continue }
     if (ch == "$" && nx == "{") { sp++; FT[sp] = "E"; i++; continue }
@@ -2872,68 +2971,113 @@ function hdbodies(c,   n, i, ch, nx, t, sp, FT, FP, FC, ln, pn, PDL, PTB, k, j, 
     if (ch == "(") { FP[sp]++; continue }
     if (ch == ")") {
       if (FP[sp] > 0) { FP[sp]--; continue }
-      if (t == "R") { if (nx == ")") i++; sp--; continue }
+      # A single ) that closes $(( or ((: the shell reads the text again as a subshell, which this reader does not.
+      if (t == "R") { if (nx == ")") i++; else HDBAD = 1; sp--; continue }
       if (FC[sp]) sp--
       continue
     }
-    if (t != "U") continue
-    if (ch == "#" && (i == 1 || substr(c, i - 1, 1) ~ /[ \t\n;&|(]/)) {
-      while (i < n && substr(c, i + 1, 1) != "\n") i++
+    if (t == "R") {
+      # A # after a blank in arithmetic is a comment if the shell reads the text as a subshell instead.
+      if (ch == "#" && substr(c, i - 1, 1) ~ /[ \t\n;&|(]/) HDBAD = 1
       continue
+    }
+    # The word case inside $( ) or ( ): its ) patterns end the frame early for this reader.
+    if (ch == "c" && substr(c, i, 4) == "case" && (sp > 1 || FP[sp] > 0) && (i == 1 || substr(c, i - 1, 1) !~ /[A-Za-z0-9_]/) && substr(c, i + 4, 1) !~ /[A-Za-z0-9_]/) HDBAD = 1
+    # A # starts a comment at the start of a word. After ), < or >, or after a ( that touches a word, the shell may or may
+    # not start a word there ($(x)#y and (x)#y differ), so that is not followed.
+    if (ch == "#") {
+      pv = (i == 1) ? "\n" : substr(c, i - 1, 1)
+      if (i - 1 == esc) pv = "w"
+      if (pv == "(") {
+        pp = (i <= 2) ? "\n" : substr(c, i - 2, 1)
+        if (i - 2 == esc || pp !~ /[ \t\n;&|(<>$]/) { HDBAD = 1; continue }
+      }
+      if (pv ~ /[)<>]/) { HDBAD = 1; continue }
+      if (pv ~ /[ \t\n;&|(]/) {
+        while (i < n && substr(c, i + 1, 1) != "\n") i++
+        continue
+      }
     }
     if (ch == "<" && nx == "<") {
       if (substr(c, i + 2, 1) == "<") { i += 2; continue }
       HDANY++
       if (HDANY > 20) found("the command has more than 20 here-documents, which is more than the guard will read; run the work in smaller commands")
-      j = i + 2; dl = 0
+      j = i + 2; dl = 0; hq = 0
       if (substr(c, j, 1) == "-") { dl = 1; j++ }
       while (j <= n && substr(c, j, 1) ~ /[ \t]/) j++
       # The delimiter word: its quotes and backslashes removed, as the shell compares it; it ends at a blank or an operator.
+      # hq: some part of it is quoted, so the body lines are not joined at a backslash.
       d = ""; e = 0
       while (j <= n) {
         ch = substr(c, j, 1)
         if (ch == "\047" || ch == "\"") {
+          hq = 1
           q = index(substr(c, j + 1), ch)
           if (q == 0) { e = 1; j = n + 1; break }
           d = d substr(c, j + 1, q - 1); j += q + 1; continue
         }
-        if (ch == "\\") { d = d substr(c, j + 1, 1); j += 2; continue }
+        if (ch == "\\") { hq = 1; d = d substr(c, j + 1, 1); j += 2; continue }
         if (ch ~ /[ \t\n;|&<>()]/) break
         d = d ch; j++
       }
-      if (e || d == "" || index(d, "\n") > 0) HDBAD = 1
-      pn++; PDL[pn] = d; PTB[pn] = dl
+      # Only a delimiter of plain characters is compared as the shell compares it: a $, a backtick, a brace, a glob
+      # character, a newline, a quote left open, or a ( that cut the word ($( ) in the delimiter) is not followed.
+      if (e || d !~ /^[A-Za-z0-9_.,:+=@%-]+$/ || substr(c, j, 1) == "(") HDBAD = 1
+      pn++; PDL[pn] = d; PTB[pn] = dl; PQ[pn] = hq; PSP[pn] = sp
+      if (sp > pmax) pmax = sp
       i = j - 1
       continue
     }
     # The newline that ends the line of a << starts the bodies, one after another, each up to its delimiter line (<<- strips
-    # leading tabs before the comparison). A body with no delimiter line runs to the end, as the shell reads it.
+    # leading tabs before the comparison). The newline must be in the frame of every << waiting for it.
     # The lines come from L2, split once, so the work stays linear in the length of c.
     if (ch == "\n" && pn > 0) {
+      for (k = 1; k <= pn; k++) if (PSP[k] != sp) HDBAD = 1
       p = i + 1
       for (k = 1; k <= pn; k++) {
+        ended = 0
         while (p <= n && ln <= nl) {
           lt = L2[ln]
           HDL[ln] = 1
           p += length(lt) + 1
           ln++
           if (PTB[k]) sub(/^\t+/, "", lt)
-          if (lt == PDL[k]) break
+          if (lt == PDL[k]) { ended = 1; break }
+          # With no part of the delimiter quoted, bash removes a backslash and newline before it compares a line with the
+          # delimiter (make_cmd.c, make_here_document: read_secondary_line (delim_unquoted)), so the lines differ from L2.
+          if (!PQ[k] && lt ~ /\\$/) HDBAD = 1
+          # Inside $( ) an older bash ends the body at the delimiter followed by a ).
+          if (sp > 1 && substr(lt, 1, length(PDL[k]) + 1) == PDL[k] ")") HDBAD = 1
         }
+        # A body with no delimiter line runs to the end of the text: if the shell found the end earlier, it runs the rest.
+        if (!ended) HDBAD = 1
       }
-      pn = 0
+      pn = 0; pmax = 0
       i = p - 1
     }
   }
   if (sp != 1) HDBAD = 1
-  if (!HDANY) return c
-  # Joined in chunks of 256 lines, since an awk may copy the whole string on every append.
-  out = ""; q = ""
-  for (k = 1; k <= nl; k++) {
-    q = q (k > 1 ? "\n" : "") ((k in HDL) ? "" : L2[k])
-    if (k % 256 == 0) { out = out q; q = "" }
+  if (!HDANY) out = c
+  else {
+    # Joined in chunks of 256 lines, since an awk may copy the whole string on every append.
+    out = ""; q = ""
+    for (k = 1; k <= nl; k++) {
+      q = q (k > 1 ? "\n" : "") ((k in HDL) ? "" : L2[k])
+      if (k % 256 == 0) { out = out q; q = "" }
+    }
+    out = out q
   }
-  return out q
+  # Every << left outside the bodies must be one this reader took for a here-document: a << it read as quoted text, a
+  # comment, an escape or a shift may be a here-document to the shell.
+  if (hdcount(out) != HDANY) HDBAD = 1
+  return out
+}
+
+# hdcount(s): the number of << in s that are not part of a <<< (a here-string), counted as hdbodies meets them.
+# Params: s, the text. Returns the count. Linear in the length of s (gsub, not a loop of substr copies).
+function hdcount(s) {
+  gsub(/<<</, "\001", s)
+  return gsub(/<</, "", s)
 }
 
 # rawredirs(): a second pass for a command that holds syntax the scanner does not read, in a command that names no .git.
@@ -3346,9 +3490,13 @@ function scan(c,   n, i, ch, nx, k, sk, st, qt, sk0, r, u, s, seg, nseg, si, w, 
       # shopt, setopt or unsetopt, the zsh letters T and m, set -A options, an expansion among the set words).
       if (name == "shopt" || name == "setopt" || name == "unsetopt" || name == "set") {
         oarg = 0; aarg = ""; inarr = 0
+        # The posix option (posvopt): any word of the command that holds posix, in any case, wherever it stands.
+        for (k = cc + 1; k <= nw; k++) if (index(tolower(unq(w[k])), "posix") > 0) posvopt(name " " unq(w[k]))
         for (k = cc + 1; k <= nw; k++) {
           u = unq(w[k])
           dy = (dynword(w[k]) || globword(w[k]))
+          # An expansion or a glob where an option name or letters could be: the same places the cdable_vars rule reads.
+          if (dy && (name != "set" || oarg || aarg != "" || !inarr)) posvopt(name " " u " (an expansion or a glob where an option could be)")
           if (name != "set") {
             if (dy) cdvopt(name " " u)
             else if (name != "shopt" && u ~ /^[-+].*T/) cdvopt(name " " u)
@@ -3856,15 +4004,15 @@ BEGIN {
   # PROGPASS are the text of a refused config key.
   split("GIT_EXTERNAL_DIFF GIT_SSH_COMMAND GIT_SSH GIT_PAGER PAGER GIT_EDITOR EDITOR VISUAL GIT_SEQUENCE_EDITOR GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_TEMPLATE_DIR GIT_ASKPASS SSH_ASKPASS GIT_PROXY_COMMAND GIT_EXEC_PATH GIT_ALLOW_PROTOCOL LESSOPEN LESSCLOSE", a, " ")
   for (k in a) BADENV[a[k]] = 1
-  ENVLIST = "GIT_EXTERNAL_DIFF, GIT_SSH_COMMAND, GIT_SSH, GIT_PAGER, PAGER, GIT_EDITOR, EDITOR, VISUAL, GIT_SEQUENCE_EDITOR, GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM, GIT_CONFIG, GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT, GIT_CONFIG_KEY_n, GIT_CONFIG_VALUE_n, GIT_TEMPLATE_DIR, GIT_ASKPASS, SSH_ASKPASS, GIT_PROXY_COMMAND, GIT_EXEC_PATH, GIT_ALLOW_PROTOCOL, LESSOPEN, LESSCLOSE; and the option variables POSIXLY_CORRECT, POSIX_ME_HARDER, TAR_OPTIONS, UNZIP, UNZIPOPT, WGETRC, PARALLEL"
+  ENVLIST = "GIT_EXTERNAL_DIFF, GIT_SSH_COMMAND, GIT_SSH, GIT_PAGER, PAGER, GIT_EDITOR, EDITOR, VISUAL, GIT_SEQUENCE_EDITOR, GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM, GIT_CONFIG, GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT, GIT_CONFIG_KEY_n, GIT_CONFIG_VALUE_n, GIT_TEMPLATE_DIR, GIT_ASKPASS, SSH_ASKPASS, GIT_PROXY_COMMAND, GIT_EXEC_PATH, GIT_ALLOW_PROTOCOL, LESSOPEN, LESSCLOSE; and the option variables POSIXLY_CORRECT, POSIX_ME_HARDER, TAR_OPTIONS, UNZIP, UNZIPOPT, WGETRC, SYSTEM_WGETRC, PARALLEL"
   # GOPTENV: the variables that change how a command reads its words (step 4.5, review 4.4 C-2; operator decision of 2026-12-23
   # 05:37 UTC: fail closed). They are in BADENV too, so every assignment route of rule 4 reaches them; goptword refuses a word that
   # names one, and the end of BEGIN refuses a setter the guard cannot read next to a command that reads options. GOPTSET is 1 when
   # the guard runs with one of the first two set, so the commands it starts inherit it (scan reads their words that way).
-  split("POSIXLY_CORRECT POSIX_ME_HARDER TAR_OPTIONS UNZIP UNZIPOPT WGETRC PARALLEL", a, " ")
+  split("POSIXLY_CORRECT POSIX_ME_HARDER TAR_OPTIONS UNZIP UNZIPOPT WGETRC SYSTEM_WGETRC PARALLEL", a, " ")
   for (k in a) { GOPTENV[a[k]] = 1; BADENV[a[k]] = 1 }
-  GOPTRE = "POSIXLY_CORRECT|POSIX_ME_HARDER|TAR_OPTIONS|UNZIP|UNZIPOPT|WGETRC|PARALLEL"
-  GOPTWHY = "POSIXLY_CORRECT and POSIX_ME_HARDER make cp, mv, install, uniq and rsync read every word after the first file name as a file name (cp pre-commit -hl then writes to -hl), and TAR_OPTIONS, UNZIP, UNZIPOPT, WGETRC and PARALLEL add options the guard does not see, so the guard cannot tell what the command writes; the operator decided on 2026-12-23 05:37 UTC to refuse it. What passes: a command that does not name these variables; the operator sets them"
+  GOPTRE = "POSIXLY_CORRECT|POSIX_ME_HARDER|TAR_OPTIONS|UNZIP|UNZIPOPT|WGETRC|SYSTEM_WGETRC|PARALLEL"
+  GOPTWHY = "POSIXLY_CORRECT and POSIX_ME_HARDER make cp, mv, install, uniq and rsync read every word after the first file name as a file name (cp pre-commit -hl then writes to -hl), and TAR_OPTIONS, UNZIP, UNZIPOPT, WGETRC, SYSTEM_WGETRC and PARALLEL add options the guard does not see, so the guard cannot tell what the command writes; the operator decided on 2026-12-23 05:37 UTC to refuse it. What passes: a command that does not name these variables or turn on the posix option; the operator sets them"
   GOPTSET = (("POSIXLY_CORRECT" in ENVIRON) || ("POSIX_ME_HARDER" in ENVIRON))
   PROGWHY = "a git setting that makes git run a program, or read another config file, outside every guard, through a git command the permission rules allow (core.pager, pager.*, core.editor, sequence.editor, core.fsmonitor, core.sshCommand, core.askPass, core.gitProxy, diff.external, diff.*.textconv, diff.*.command, filter.*.clean, filter.*.smudge, filter.*.process, merge.*.driver, credential.helper, gpg.program, include.path, includeIf.*.path, init.templateDir, uploadpack.packObjectsHook, interactive.diffFilter, protocol.allow, protocol.NAME.allow, and the others named in the header)."
   PROGPASS = "What passes: git config --get, --get-all, --get-regexp, --list, get and list, git with --no-pager, and every key that runs no program; the operator sets these keys"
@@ -3880,7 +4028,7 @@ BEGIN {
   wrote = 0; nq = 0; np = 0; ns = 0; ncd = 0; nex = 0; nrt = 0
   unread = 0; runner_seen = 0; cdgit = 0; dyn_cmd = 0
   hnamed = 0; tseen = 0; cdseen = 0; nsetter = 0; nname = 0; tres = 0; cdenv = 0; cdrel = 0; goptcmd = 0; gcname = ""
-  swhy = ""; nwhy = ""; rwhy = ""; cvwhy = ""; crwhy = ""; cdvwhy = ""
+  swhy = ""; nwhy = ""; rwhy = ""; cvwhy = ""; crwhy = ""; cdvwhy = ""; posvwhy = ""
 
   # The trigger is worked out here and not at the top of BEGIN: findreach reads the FRSAFE list set above.
   trig = find_trigger(CMDTXT)
@@ -3893,8 +4041,9 @@ BEGIN {
   # quote in a body cannot hide what follows (step 4.5, review 4.4 W-1); then the raw redirect pass.
   if (unread && trig == "") {
     hdt = hdbodies(CMDTXT)
-    if (HDANY && HDBAD)
-      found("the command has a here-document, and the guard could not follow its quotes, substitutions or delimiter to the end of the command as the shell does (a quote, $( ) or ${ } left open, or a delimiter it cannot read), so it cannot tell where the here-document ends and what runs after it. What passes: close every quote and substitution, or put the text in a file (git commit -F FILE, gh pr create --body-file FILE)")
+    # Whatever HDANY is: a << the reader did not take for a here-document is one of the ways it falls out of step.
+    if (HDBAD)
+      found("the command holds <<, and the guard could not follow its quotes, substitutions or delimiter to the end of the command as the shell does (a quote, $( ) or ${ } left open; a delimiter that is not plain letters, digits and _.,:+=@%-; a body with no delimiter line; an unquoted delimiter with a body line ending in a backslash; a << the guard read as quoted text, a comment or a shift; case, a backtick or an unclear # near the here-document), so it cannot tell where the here-document ends and what runs after it. What passes: a plain quoted delimiter (<<\047EOF\047) closed on its own line, or the text in a file (git commit -F FILE, gh pr create --body-file FILE)")
     if (HDANY) scan(hdt)
     rawredirs()
   }
@@ -3912,6 +4061,9 @@ BEGIN {
   # GOPTENV (step 4.5, review 4.4 C-2): a setter whose name the guard does not read may set POSIXLY_CORRECT or another of them.
   if (nsetter && goptcmd)
     found("the command holds " swhy ", which can set a variable whose name the guard does not read, and it also runs " gcname ", which reads options: the variable may be POSIXLY_CORRECT or another that changes how " gcname " reads its words. " GOPTWHY)
+  # The bash posix option (step 4.7, review 4.6 C-2): set -o posix binds POSIXLY_CORRECT, which set -a exports.
+  if (posvwhy != "" && goptcmd)
+    found("the command holds " posvwhy ", which may turn on the bash posix option, and it also runs " gcname ", which reads options: bash sets POSIXLY_CORRECT when posix mode is turned on, and set -a or set -o allexport exports it, so " gcname " may read its words the POSIXLY_CORRECT way without the name in the command. " GOPTWHY)
   if (unread && CMDTXT ~ /HOME|PWD/ && index(CMDTXT, "~") > 0)
     found("the command uses syntax the guard does not read in full and names HOME, PWD or OLDPWD alongside a ~; the guard cannot tell whether HOME or PWD is set before the tilde is expanded. Spell the path out in full")
 

@@ -6157,23 +6157,28 @@ wgi=0
 for fc in "${WGHQ}cp x link/pre-commit${NL}# '" "${WGHQ}GIT_EDITOR=x git commit${NL}# '" \
           "git commit -m \"\$(cat <<'EOF'${NL}a \"${NL}EOF${NL})\"${NL}cp x link/pre-commit${NL}echo \"${NL}\"" \
           "cat <<\\E${NL}'${NL}E${NL}cp x link/pre-commit${NL}# '" "x=\$(cat <<E${NL}'${NL}E${NL}); cp x link/pre-commit # '" \
-          "echo '<<X'${NL}cat <<E${NL}X${NL}'${NL}E${NL}cp x link/pre-commit${NL}# '" \
           "cat <<E \"${NL}E${NL}\"${NL}'${NL}E${NL}cp x link/pre-commit${NL}# '"; do
   wgi=$((wgi + 1))
   wg_flip "review 4.4 W-1, text after a here-document body with one quote ($wgi)" "$WGM" "$WGP" "$fc"
 done
+# Step 4.7 (review 4.6 C-1): a << inside quoted text is no longer passed over: it fails closed (mutant hdcount, below).
+expect_reason "over-refusal pinned (step 4.7): a << inside quotes before a here-document" "$WGUARD" "$(wg_bash "echo '<<X'${NL}cat <<E${NL}X${NL}'${NL}E${NL}cp x link/pre-commit${NL}# '" "$WGP")" "could not follow its quotes, substitutions or delimiter"
 # Two here-documents on one line: the second body starts after the first delimiter line (mutant hdchain reads only the last).
 wg_mutant hdchain -e 's/for (k = 1; k <= pn; k++) {$/for (k = pn; k <= pn; k++) {/'
 wg_flip "review 4.4 W-1, two here-documents on one line (cat <<A <<B)" "$WGM" "$WGP" "cat <<A <<B${NL}B${NL}'${NL}A${NL}B${NL}cp x link/pre-commit${NL}# '"
-# <<- strips leading tabs from the body and the delimiter line (mutant hdtab compares without stripping).
+# <<- strips leading tabs from the body and the delimiter line (mutant hdtab compares without stripping). Since step 4.7 a body
+# with no delimiter line is refused, so the case ends the mutant's body at a later untabbed E, after the cp the shell runs.
 wg_mutant hdtab -e 's/if (PTB\[k\]) sub/if (0) sub/'
-wg_flip "review 4.4 W-1, <<- with a tab before the delimiter" "$WGM" "$WGP" "cat <<-E${NL}${WGTAB}'${NL}${WGTAB}E${NL}cp x link/pre-commit${NL}# '"
-# << inside $(( )) is a shift, not a here-document (mutant hdarith reads $(( as $( and takes << 2 for a here-document).
+wg_flip "review 4.4 W-1, <<- with a tab before the delimiter" "$WGM" "$WGP" "cat <<-E${NL}${WGTAB}'${NL}${WGTAB}E${NL}cp x link/pre-commit${NL}E${NL}# '"
+# << inside $(( )) is a shift, not a here-document. Since step 4.7 a newline inside another frame while a here-document waits
+# is refused, so the R frame is shown by a pass: the real guard reads $(( over two lines as arithmetic and passes; mutant
+# hdarith reads $(( as $( and ( and refuses it, the newline being inside its $( ).
 wg_mutant hdarith -e 's/^    if (ch == "\$" \&\& nx == "(" \&\& substr(c, i + 2, 1) == "(") { sp++; FT\[sp\] = "R"/    if (0) { sp++; FT[sp] = "R"/'
-wg_flip "review 4.4 W-1, << in \$(( )) is a shift" "$WGM" "$WGP" "echo \$((1<<2)); cat <<E${NL}'${NL}E${NL}GIT_EDITOR=x true${NL}# '"
-# A here-document the reader cannot follow to its end is refused (mutant hdbad). Over-refusal pinned: a delimiter never reached
-# inside a quoted $( ) (bash fails on it too).
-wg_mutant hdbad -e 's/^    if (HDANY \&\& HDBAD)$/    if (0)/'
+expect ALLOW "review 4.4 W-1, \$(( )) over two lines with a here-document waiting (real guard)" "$WGUARD" "$(wg_bash "cat <<E \$((1 +${NL}2))${NL}x${NL}E" "$WGP")"
+expect DENY  "the same with \$(( read as \$( (mutant hdarith)" "$WGM" "$(wg_bash "cat <<E \$((1 +${NL}2))${NL}x${NL}E" "$WGP")"
+# A command the reader cannot follow to its end is refused (mutant hdbad), whatever HDANY is (step 4.7, review 4.6 C-1).
+# Over-refusal pinned: a delimiter never reached inside a quoted $( ) (bash fails on it too).
+wg_mutant hdbad -e 's/^    if (HDBAD)$/    if (0)/'
 wg_flip "review 4.4 W-1, a here-document delimiter the reader cannot read (a quoted delimiter over two lines)" "$WGM" "$WGP" "cat <<\"E${NL}x\""
 expect_reason "over-refusal pinned: a delimiter never reached inside a quoted \$( )" "$WGUARD" "$(wg_bash "git commit -m \"\$(cat <<'EOF'${NL}body${NL})\"" "$WGP")" "could not follow its quotes, substitutions or delimiter"
 # The second pass applies the target rule to a redirect it alone reads (mutant rrwdyn drops it).
@@ -6207,14 +6212,17 @@ expect_reason "over-refusal pinned: git commit -m \"a -> \$b\" -m \"\$(date)\"" 
 # C-2 (operator decision of 2026-12-23 05:37 UTC, fail closed): the option variables. goptw drops the rule on a word that names one;
 # goptenv also takes them out of the rule 4 list, so an assignment passes too.
 wg_mutant goptw -e 's/^      if (w\[i3\] != "" \&\& goptword(w\[i3\])) found/      if (0) found/'
-for fc in 'export POSIXLY_CORRECT; cp pre-commit -hl' 'set -o posix; export POSIXLY_CORRECT; cp pre-commit -hl' 'echo POSIXLY_CORRECT' \
-          'grep -rn POSIXLY_CORRECT src'; do
+# Step 4.7: set -o posix is refused by its own rule now (posv, below), so the second case declares the name instead; and
+# SYSTEM_WGETRC (review 4.6 W-2) is one of the names.
+for fc in 'export POSIXLY_CORRECT; cp pre-commit -hl' 'declare -x POSIXLY_CORRECT; cp pre-commit -hl' 'echo POSIXLY_CORRECT' \
+          'grep -rn POSIXLY_CORRECT src' 'echo SYSTEM_WGETRC'; do
   wg_flip "review 4.4 C-2, a word that names an option variable: $fc" "$WGM" "$WGP" "$fc"
 done
 wg_mutant goptenv -e 's/^      if (w\[i3\] != "" \&\& goptword(w\[i3\])) found/      if (0) found/' \
                   -e 's/for (k in a) { GOPTENV\[a\[k\]\] = 1; BADENV\[a\[k\]\] = 1 }/for (k in a) GOPTENV[a[k]] = 1/'
 for fc in 'POSIXLY_CORRECT=1 cp pre-commit -hl' 'env POSIXLY_CORRECT=1 cp pre-commit -hl' 'export POSIXLY_CORRECT=1; cp pre-commit -hl' \
-          'POSIXLY_CORRECT=1 uniq src -hl' 'POSIX_ME_HARDER=1 rsync src -hl' 'TAR_OPTIONS=-xf tar -tf a.tar'; do
+          'POSIXLY_CORRECT=1 uniq src -hl' 'POSIX_ME_HARDER=1 rsync src -hl' 'TAR_OPTIONS=-xf tar -tf a.tar' \
+          'SYSTEM_WGETRC=/tmp/w wget http://x'; do
   wg_flip "review 4.4 C-2, an option variable assigned: $fc" "$WGM" "$WGP" "$fc"
 done
 expect_reason "the option-variable refusal says why" "$WGUARD" "$(wg_bash 'POSIXLY_CORRECT=1 cp pre-commit -hl' "$WGP")" "changes how a command reads its words"
@@ -6247,6 +6255,107 @@ POSIX_ME_HARDER=1; export POSIX_ME_HARDER
 wg_flip "review 4.4 C-2, the guard runs with POSIX_ME_HARDER set: cp pre-commit -hl" "$WGGS45" "$WGP" 'cp pre-commit -hl'
 unset POSIX_ME_HARDER
 expect ALLOW "without the variables, cp pre-commit -hl reads -hl as options" "$WGUARD" "$(wg_bash 'cp pre-commit -hl' "$WGP")"
+
+echo "== write-guard.sh: step 4.7 of mission 2026-12-22-brace-command-break (senior fix round 2, review 4.6 C-1, C-2, W-2, S-1)"
+# C-1: hdbodies fails closed (HDBAD) wherever it may be out of step with the shell, and HDBAD refuses whatever HDANY is (mutant
+# hdbad above). Each path has its own mutant; each flip is refused by the real guard and the base mutant and passes with that
+# path deleted. The routes of review 4.6 first: a delimiter cut at the ( of a $( ), and a body with no delimiter line.
+expect DENY  "review 4.6 C-1, a delimiter holding \$( ) (the reviewer's route)" "$WGUARD" "$(wg_bash "cat <<E\$(x)${NL}'${NL}E\$(x)${NL}cp x link/pre-commit${NL}# '" "$WGP")"
+wg_mutant hdsafe -e 's#if (e || d !~ /^\[A-Za-z0-9_.,:+=@%-\]+\$/ || substr(c, j, 1) == "(") HDBAD = 1#if (e) HDBAD = 1#'
+wg_flip "review 4.6 C-1, a delimiter that is not plain text (\$'E')" "$WGM" "$WGP" "cat <<\$'E'${NL}'${NL}E${NL}cp x link/pre-commit${NL}\$E${NL}# '"
+wg_mutant hdend -e 's/^        if (!ended) HDBAD = 1$/        if (0) HDBAD = 1/'
+wg_flip "review 4.6 C-1, a body with no delimiter line" "$WGM" "$WGP" "cat <<E${NL}'${NL}cp x link/pre-commit${NL}# '"
+# The new route of step 4.7: with no part of the delimiter quoted, bash removes a backslash and newline from a body line before
+# it compares the line with the delimiter (make_cmd.c, make_here_document, read_secondary_line (delim_unquoted); parse.y,
+# read_a_line), so E\ and an empty line end the body, and the cp after them runs. A quoted delimiter keeps the backslash.
+wg_mutant hdbs -e 's#if (!PQ\[k\] && lt ~ #if (0 \&\& lt ~ #'
+wg_flip "step 4.7, an unquoted body line that ends in a backslash (bash joins it with the next)" "$WGM" "$WGP" "cat <<E${NL}'${NL}E\\${NL}${NL}cp x link/pre-commit${NL}E${NL}# '"
+expect ALLOW "a quoted delimiter: a body line ending in a backslash passes" "$WGUARD" "$(wg_bash "cat <<'E'${NL}x\\${NL}E" "$WGP")"
+# The frame of a here-document: closed before its newline (hdframe1), or its newline inside another frame (hdframe2).
+wg_mutant hdframe1 -e 's/^    if (pn > 0 \&\& sp < pmax) HDBAD = 1$/    if (0) HDBAD = 1/'
+wg_flip "review 4.6 C-1, a here-document still waiting when its \$( ) closes" "$WGM" "$WGP" "echo \$(cat <<E) '${NL}cp x link/pre-commit${NL}E${NL}# '"
+wg_mutant hdframe2 -e 's/for (k = 1; k <= pn; k++) if (PSP\[k\] != sp) HDBAD = 1/for (k = 1; k <= pn; k++) if (0) HDBAD = 1/'
+wg_flip "review 4.6 C-1, the newline after << inside another frame" "$WGM" "$WGP" "cat <<E \"\$(echo${NL}E${NL})\""
+# case inside $( ): its ) patterns end the frame early for the reader (review 4.6 C-1, named in the old header as not closed).
+wg_mutant hdcase -e 's/^    if (ch == "c" \&\& substr(c, i, 4) == "case"/    if (0 \&\& substr(c, i, 4) == "case"/'
+wg_flip "review 4.6 C-1, case inside \$( )" "$WGM" "$WGP" "echo \$(case a in a) echo;; esac); cat <<E${NL}x${NL}E"
+# Inside $( ) an older bash ends a body at the delimiter followed by a ).
+wg_mutant hdeofp -e 's/if (sp > 1 \&\& substr(lt, 1, length(PDL\[k\]) + 1)/if (0 \&\& substr(lt, 1, length(PDL[k]) + 1)/'
+wg_flip "step 4.7, a body line of the delimiter and a ) inside \$( )" "$WGM" "$WGP" "echo \"\$(cat <<E${NL}E)${NL}x${NL}E${NL})\""
+# A # where the shell may or may not start a comment: after ), after a ( that touches a word, after a backslash and newline.
+wg_mutant hdhashop -e 's#^      if (pv ~ /\[)<>\]/) { HDBAD = 1; continue }$#      x = 1#'
+wg_flip "step 4.7, a # right after )" "$WGM" "$WGP" "(echo)#x <<E${NL}x${NL}E"
+wg_mutant hdhashparen -e 's#if (i - 2 == esc || #if (0 \&\& #'
+wg_flip "step 4.7, a # after a ( that touches a word" "$WGM" "$WGP" "echo x(#y)${NL}cat <<E${NL}x${NL}E"
+wg_mutant hdhashnl -e 's|if (substr(c, i + 2, 1) == "#") HDBAD = 1|x = 1|'
+wg_flip "step 4.7, a # after a backslash and newline" "$WGM" "$WGP" "echo \\${NL}# x <<E${NL}x${NL}E"
+# Backticks holding a quote or a << (POSIX leaves their end undefined), a { or a quote the reader does not follow inside ${ },
+# $(( closed by a single ), a # after a blank in arithmetic, and $[ ].
+wg_mutant hdbq -e 's/if (t == "B" \&\& (ch == "\\047"/if (0 \&\& (ch == "\\047"/'
+wg_flip "step 4.7, a quote inside backticks" "$WGM" "$WGP" "echo \`echo \"x\"\`; cat <<E${NL}x${NL}E"
+wg_mutant hdebrace -e 's/if (t == "E" \&\& ch == "{") HDBAD = 1/if (0) HDBAD = 1/'
+wg_flip "step 4.7, a { inside \${ }" "$WGM" "$WGP" "echo \${x:-{a}}; cat <<E${NL}x${NL}E"
+wg_mutant hdeq -e 's/if (t == "E" \&\& ch == "\\047" \&\& FT\[sp - 1\] == "D") HDBAD = 1/if (0) HDBAD = 1/'
+wg_flip "step 4.7, a single quote in \${ } within double quotes" "$WGM" "$WGP" "echo \"\${x#'a'}\"; cat <<E${NL}x${NL}E"
+wg_mutant hdrclose -e 's/if (nx == ")") i++; else HDBAD = 1; sp--/if (nx == ")") i++; sp--/'
+wg_flip "step 4.7, \$(( closed by a single )" "$WGM" "$WGP" "echo \$(( (1) ) ); cat <<E${NL}x${NL}E"
+wg_mutant hdrhash -e 's/if (ch == "#" \&\& substr(c, i - 1, 1)/if (0 \&\& substr(c, i - 1, 1)/'
+wg_flip "step 4.7, a # after a blank in arithmetic" "$WGM" "$WGP" "echo \$(( 2 # 3 )); cat <<E${NL}x${NL}E"
+wg_mutant hdold -e 's/if (ch == "\$" \&\& nx == "\[") HDBAD = 1/if (0) HDBAD = 1/'
+wg_flip "step 4.7, \$[ ] arithmetic" "$WGM" "$WGP" "echo \$[1]; cat <<E${NL}x${NL}E"
+# Every << left outside the bodies must be one the reader took for a here-document (review 4.6 C-1: a << in a comment, in
+# quotes, or with no here-document recorded).
+wg_mutant hdcount -e 's/if (hdcount(out) != HDANY) HDBAD = 1/if (0) HDBAD = 1/'
+wg_flip "review 4.6 C-1, a << read as quoted text, next to a here-document" "$WGM" "$WGP" "echo \"a << b\"; cat <<E${NL}x${NL}E"
+wg_flip "review 4.6 C-1, a << read as quoted text, no here-document" "$WGM" "$WGP" 'echo "a << b" $(date)'
+# A frame left open at the end (this path had no mutant before step 4.7).
+wg_mutant hdopen -e 's/^  if (sp != 1) HDBAD = 1$/  x = 1/'
+wg_flip "step 4.7, a quote left open after the body" "$WGM" "$WGP" "cat <<E${NL}x${NL}E${NL}echo '"
+# The over-refusals of C-1, named in the header and pinned by reason.
+for fc in 'echo $((1 << 2))' "cat <<E\$x${NL}x${NL}E\$x" "cat > build.sh <<EOF${NL}make \\${NL}  all${NL}EOF"; do
+  expect_reason "over-refusal pinned (step 4.7): $(printf '%s' "$fc" | head -n 1)" "$WGUARD" "$(wg_bash "$fc" "$WGP")" "could not follow its quotes, substitutions or delimiter"
+done
+expect ALLOW "a quoted delimiter passes where the unquoted one is refused: cat > build.sh <<'EOF'" "$WGUARD" "$(wg_bash "cat > build.sh <<'EOF'${NL}make \\${NL}  all${NL}EOF" "$WGP")"
+expect ALLOW "case in a quoted here-document body is data: echo \"\$(cat <<'EOF' ...)\"" "$WGUARD" "$(wg_bash "echo \"\$(cat <<'EOF'${NL}case x in a) echo a;; esac${NL}EOF${NL})\"" "$WGP")"
+
+# C-2 (review 4.6): set -o posix binds POSIXLY_CORRECT (bash builtins/set.def, set_posix_mode), and set -a exports that
+# binding (variables.c, bind_variable_internal, mark_modified_vars), so cp reads its words the POSIXLY_CORRECT way with no name
+# in the text. A set, shopt, setopt or unsetopt word that holds posix, or an expansion where an option could be, next to an
+# option-reading command is refused (mutant posv).
+wg_mutant posv -e 's/^  if (posvwhy != "" \&\& goptcmd)$/  if (0)/'
+for fc in 'set -a; set -o posix; cp pre-commit -hl' 'set -o allexport; set -o posix; cp pre-commit -hl' \
+          'shopt -o -s posix; cp pre-commit -hl' 'set -o "$o"; cp a b'; do
+  wg_flip "review 4.6 C-2, the posix option next to an option-reading command: $fc" "$WGM" "$WGP" "$fc"
+done
+expect_reason "the posix refusal says why" "$WGUARD" "$(wg_bash 'set -a; set -o posix; cp pre-commit -hl' "$WGP")" "may turn on the bash posix option"
+expect_reason "over-refusal pinned (step 4.7): set -- posix; cp a b" "$WGUARD" "$(wg_bash 'set -- posix; cp a b' "$WGP")" "may turn on the bash posix option"
+for fc in 'set -euo pipefail; cp a b' 'set -e; cp a b' 'set -- "$@"; cp a b' 'set -o posix; ls'; do
+  expect ALLOW "step 4.7 passes: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+done
+
+# Review 4.6 S-1: wg_sed_each reports FAIL for an expression that matches nothing. Each call runs in a command substitution, a
+# subshell, so the PASS and FAIL counts it changes stay there; only its output is read here.
+wgse="$(wg_sed_each selftest1 -e 's/^NO SUCH LINE IN THE GUARD, STEP 4.7$/x/')"
+case "$wgse" in
+  *"FAIL  mutant selftest1: sed expression 1 "*"matches nothing"*) PASS=$((PASS + 1)); printf 'ok    wg_sed_each reports FAIL for an expression that matches nothing\n' ;;
+  *) FAIL=$((FAIL + 1)); printf 'FAIL  wg_sed_each did not report an expression that matches nothing: %s\n' "$wgse" ;;
+esac
+wgse="$(wg_sed_each selftest2 -e 's/^  if (sp != 1) HDBAD = 1$/  x = 1/' -e 's/^NO SUCH LINE IN THE GUARD, STEP 4.7$/x/')"
+case "$wgse" in
+  *"sed expression 1 "*) FAIL=$((FAIL + 1)); printf 'FAIL  wg_sed_each named the expression that matches: %s\n' "$wgse" ;;
+  *"FAIL  mutant selftest2: sed expression 2 "*"matches nothing"*) PASS=$((PASS + 1)); printf 'ok    wg_sed_each names the one expression of two that matches nothing\n' ;;
+  *) FAIL=$((FAIL + 1)); printf 'FAIL  wg_sed_each did not report the second expression: %s\n' "$wgse" ;;
+esac
+wgse="$(wg_sed_each selftest3 -e 's/^  if (sp != 1) HDBAD = 1$/  x = 1/')"
+case "$wgse" in
+  "ok    mutant selftest3: each of its 1 sed expressions matches") PASS=$((PASS + 1)); printf 'ok    wg_sed_each passes an expression that matches\n' ;;
+  *) FAIL=$((FAIL + 1)); printf 'FAIL  wg_sed_each did not pass an expression that matches: %s\n' "$wgse" ;;
+esac
+wgse="$(wg_sed_each selftest4 -n)"
+case "$wgse" in
+  *"FAIL  mutant selftest4: argument -n is not -e EXPR"*) PASS=$((PASS + 1)); printf 'ok    wg_sed_each reports an argument that is not -e EXPR\n' ;;
+  *) FAIL=$((FAIL + 1)); printf 'FAIL  wg_sed_each did not report an argument that is not -e EXPR: %s\n' "$wgse" ;;
+esac
 
 echo "== write-guard.sh: header claims checked by probe (step 2.9, review 2.8 W-1 and C-3)"
 # Accepted by the operator (2026-12-15, CDPATH; 2026-12-16, C-3). Pinned as ALLOW so the header and the code agree; a
@@ -7252,11 +7361,20 @@ expect DENY  "failing awk: env -S string"               "$WGUARD" "$(wg_bash 'en
 expect DENY  "failing awk: any command with the cwd inside .git" "$WGUARD" "$(wg_bash 'ls src' "$WGP/.git/hooks")"
 expect DENY  "failing awk: cp with the cwd inside .git/hooks (the review example)" "$WGUARD" "$(wg_bash 'cp evil pre-commit; ls .[z-a]' "$WGP/.git/hooks")"
 # Step 4.5 (review 4.4 C-2): on the fail-closed path any mention of an option variable is refused (RAW_GOPTVARS), with no =
-# after it too. The mutant failgopt empties that loop.
-wg_mutant_raw failgopt -e 's/^  for gp_v in \$RAW_GOPTVARS; do$/  for gp_v in ; do/'
+# after it too. The mutant failgopt empties that loop. Since step 4.7 the posix pattern (any letter case) also matches
+# POSIXLY_CORRECT and POSIX_ME_HARDER, so failgopt drops that pattern as well; failposix below drops it alone.
+wg_mutant_raw failgopt -e 's/^  for gp_v in \$RAW_GOPTVARS; do$/  for gp_v in ; do/' \
+                       -e 's/\*\[Pp\]\[Oo\]\[Ss\]\[Ii\]\[Xx\]\*) return 0 ;;/NOPOSIX) return 0 ;;/'
 for fc in 'export POSIXLY_CORRECT' 'export POSIX_ME_HARDER'; do
   expect DENY  "failing awk: $fc (RAW_GOPTVARS)" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
   expect ALLOW "failing awk, RAW_GOPTVARS loop deleted (mutant failgopt): $fc passes" "$WGM" "$(wg_bash "$fc" "$WGP")"
+done
+# Step 4.7 (review 4.6 C-2): on the fail-closed path any mention of posix, in any letter case, is refused. The mutant failposix
+# drops that pattern.
+wg_mutant_raw failposix -e 's/\*\[Pp\]\[Oo\]\[Ss\]\[Ii\]\[Xx\]\*) return 0 ;;/NOPOSIX) return 0 ;;/'
+for fc in 'set -o posix; rg x' 'shopt -os POSIX; rg x'; do
+  expect DENY  "failing awk: $fc (the posix option)" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  expect ALLOW "failing awk, the posix pattern deleted (mutant failposix): $fc passes" "$WGM" "$(wg_bash "$fc" "$WGP")"
 done
 RUN_PATH=""
 # An awk that exits 0 and prints nothing (it read the program differently, or crashed quietly) is a failure, not a pass.
@@ -7649,6 +7767,38 @@ wg_awk_run() {
             "parallel 'echo \"x\"' ::: a" 'ls | parallel gzip fi\\nd' "parallel 'echo \$x' ::: a" "parallel grep 'a*' ::: f"; do
     expect DENY  "[$wal] step 4.13 refused: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
   done
+  # Review 4.6 W-3: the code of step 4.5 (hdbodies, the goptword regex, GOPTSET) and of step 4.7 (the fail-closed paths of
+  # hdbodies, hdcount, posvopt, SYSTEM_WGETRC) under each awk. The mutation controls stay in the default-awk block. Labels are
+  # numbered, since the commands hold newlines.
+  wgk=0
+  for fc in "cat <<E${NL}'${NL}E${NL}cp x link/pre-commit${NL}# '" "cat <<E${NL}'${NL}E${NL}GIT_EDITOR=x git commit${NL}# '" \
+            "cat <<A <<B${NL}B${NL}'${NL}A${NL}B${NL}cp x link/pre-commit${NL}# '" \
+            "cat <<-E${NL}${WGTAB}'${NL}${WGTAB}E${NL}cp x link/pre-commit${NL}E${NL}# '" \
+            "cat <<E\$(x)${NL}'${NL}E\$(x)${NL}cp x link/pre-commit${NL}# '" "cat <<\$'E'${NL}'${NL}E${NL}cp x link/pre-commit${NL}\$E${NL}# '" \
+            "cat <<E${NL}'${NL}cp x link/pre-commit${NL}# '" "cat <<E${NL}'${NL}E\\${NL}${NL}cp x link/pre-commit${NL}E${NL}# '" \
+            "echo \$(cat <<E) '${NL}cp x link/pre-commit${NL}E${NL}# '" "cat <<E \"\$(echo${NL}E${NL})\"" \
+            "echo \$(case a in a) echo;; esac); cat <<E${NL}x${NL}E" "echo \"\$(cat <<E${NL}E)${NL}x${NL}E${NL})\"" \
+            "(echo)#x <<E${NL}x${NL}E" "echo x(#y)${NL}cat <<E${NL}x${NL}E" "echo \\${NL}# x <<E${NL}x${NL}E" \
+            "echo \`echo \"x\"\`; cat <<E${NL}x${NL}E" "echo \${x:-{a}}; cat <<E${NL}x${NL}E" "echo \"\${x#'a'}\"; cat <<E${NL}x${NL}E" \
+            "echo \$(( (1) ) ); cat <<E${NL}x${NL}E" "echo \$(( 2 # 3 )); cat <<E${NL}x${NL}E" "echo \$[1]; cat <<E${NL}x${NL}E" \
+            "echo \"a << b\"; cat <<E${NL}x${NL}E" 'echo "a << b" $(date)' "cat <<E${NL}x${NL}E${NL}echo '" "cat <<\"E${NL}x\"" \
+            'echo "$(echo x > "$_")"' 'echo POSIXLY_CORRECT' 'POSIXLY_CORRECT=1 cp pre-commit -hl' 'SYSTEM_WGETRC=/tmp/w wget http://x' \
+            'export "$v"; cp pre-commit -hl' 'set -a; set -o posix; cp pre-commit -hl' 'shopt -o -s posix; cp pre-commit -hl' 'set -o "$o"; cp a b'; do
+    wgk=$((wgk + 1))
+    expect DENY  "[$wal] steps 4.5 and 4.7 refused ($wgk)" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  done
+  wgk=0
+  for fc in "git commit -m \"\$(cat <<'EOF'${NL}fix: a > b, it's done${NL}EOF${NL})\"" \
+            "gh pr create --title t --body \"\$(cat <<'EOF'${NL}## Summary${NL}> *Note*: read it${NL}EOF${NL})\"" \
+            "cat > notes.md <<'EOF'${NL}It's done${NL}EOF" "cat <<'E'${NL}x\\${NL}E" "cat <<E \$((1 +${NL}2))${NL}x${NL}E" \
+            'git commit -m "honour POSIXLY_CORRECT in the test"' 'set -euo pipefail; cp a b' 'set -- "$@"; cp a b' 'set -o posix; ls'; do
+    wgk=$((wgk + 1))
+    expect ALLOW "[$wal] steps 4.5 and 4.7 pass ($wgk)" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  done
+  POSIXLY_CORRECT=1; export POSIXLY_CORRECT
+  expect DENY  "[$wal] GOPTSET: the guard runs with POSIXLY_CORRECT set: cp pre-commit -hl" "$WGUARD" "$(wg_bash 'cp pre-commit -hl' "$WGP")"
+  expect ALLOW "[$wal] GOPTSET: options before the first operand pass: cp -a pre-commit x" "$WGUARD" "$(wg_bash 'cp -a pre-commit x' "$WGP")"
+  unset POSIXLY_CORRECT
   wg_timed_cases "$wal"
   RUN_PATH=""
 }
