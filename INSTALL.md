@@ -67,6 +67,40 @@ Agents may push any branch that is not protected to `origin`, including a Copilo
 
 **The curl rules.** No settings file allows curl. The operator removed the read-only allow rules `Bash(curl -q -sI:*)` and `Bash(curl -q -I:*)` on 2026-12-19, so every curl call prompts the operator in an interactive session and is refused in a headless run. Curl must take `-q` (or `--disable`) as its first argument, because otherwise it reads `~/.curlrc`, which can set an output file. `.claude/hooks/write-guard.sh` refuses curl without it, so write `curl -q -sI <url>`, never `curl -sI <url>`. The QA reachability check is a curl call, so headless QA cannot clear it (see `.claude/agents/orchestrator.md`, Headless Mode). A curl allow rule would reopen, with no prompt, the curl routes the write-guard header names (`curl -q -sI -H x{} -Kcfg`, and `curl -q -sI -*` with a planted `-Kcfg` file). The operator removed the rules after review 4.14 found those routes, so a new allow rule needs a new operator decision.
 
+**The write guard: accepted limitations, closed routes, open items.** The header of `.claude/hooks/write-guard.sh` is the full record. This part gives the summary, with the date of each operator decision.
+
+Accepted by the operator. Each line names its control where one applies; a line that names none has no control beyond the guard's own refusals.
+
+- **2026-12-15, a path the shell builds where the guard reads no write target.** The example first accepted, `cp myconf .gi$(printf t)/config`, is refused now. What remains is a write made by code the guard does not read, or a word the guard does not read as a write target.
+- **2026-12-15, runner code given inline** (`sh -c '...'`, `eval '...'`, and the like). The text the runner gets is not read when the command names no trigger. No runner or wrapper is pre-allowed, so each such command prompts.
+- **2026-12-16, zsh builtins that set a variable named by an operand** (for example `zformat -f`, `zregexparse`, `getln`, `pcre_match -v`, `zselect -a`). They can set `HOME` or `PWD` unseen. Not refused.
+- **2026-12-16, a `~` redirect target found only by the second pass.** On 2026-12-23 at 06:10 UTC the operator decided that this acceptance covers only a `~` target. Other second-pass misses are refused since step 4.5.
+- **2026-12-23 13:14 UTC, environment assignments read from stdin through `xargs env`** (a `POSIXLY_CORRECT` set in a file that `xargs` reads). `xargs` is not pre-allowed.
+- **2026-12-23 13:14 UTC, the zsh glob-group form of `coproc`** (a glob group after `coproc cp`). `coproc` is not pre-allowed.
+- **2026-12-23 13:14 UTC, the over-refusals of step 4.5.** Accepted: any word that names one of the listed option variables, such as `grep -rn POSIXLY_CORRECT src`, `echo POSIXLY_CORRECT` and `unset POSIXLY_CORRECT`; an unread setter next to `cp`, `mv`, `rg` or `sort`, such as `n=$((n + 1)); cp a b`; and a `>` followed by an expansion in a partly read command, such as `git commit -m "a -> $b" -m "$(date)"`.
+- **Earlier missions.** Mission 2026-12-17-git-config-exec-routes-2 and the 2026-12-18 and 2026-12-21 decisions accepted further routes (an `include.path` file, `hash -p`, `alias`, a `PATH=` prefix, a program planted on `PATH`, `git rebase -x`, quoted `git submodule foreach` code). Each is named under Known limitations in the header.
+
+No operator decision is on record yet for the step 4.7 over-refusals: arithmetic with a shift (`echo $((1 << 2))`), a `<<` inside quotes, an unquoted heredoc whose body has a backslash line, `set -o posix` next to `cp`, and any mention of `SYSTEM_WGETRC` or `posix` on the fail-closed path. They are refused until the operator decides.
+
+Closed by mission 2026-12-22-brace-command-break, as refusals. Each step is named in the header.
+
+- **The brace command break** (step 1). An unquoted `{` or `}` that touches a word character no longer ends the command, so the words after it are judged. A lone brace is read both ways. The parenthesis break (step 4.1) and the `<(` and `>(` break are closed the same way.
+- **Options made by a glob or an expansion** (steps 3, 4.1 and 4.3). A word before the end of options that the shell can turn into an option, or into several words, is refused for `cp`, `mv`, `install`, `rsync`, `scp`, `ln`, `curl`, `wget`, `tar`, `unzip`, `cpio`, `patch`, `uniq`, `tree`, `sort`, `rg` and every git subcommand except `push`. `push` stays with `push-guard.sh`.
+- **Glob and expansion write targets, and redirects to an expansion** (steps 4.1, 4.3 and 4.5). A glob or expansion in any write-target position is refused, quoted or not. A redirect target with `$`, a backtick or a glob is refused the same way. `/dev` sinks, descriptor copies and input redirects still pass.
+- **Reading `cp`, `mv`, `install`, `uniq` and `tree` as their parsers do** (step 4.3). The target is the operand the parser gives, not the last word that does not start with `-`.
+- **Option variables** (step 4.5, and `SYSTEM_WGETRC` in step 4.7). `POSIXLY_CORRECT`, `POSIX_ME_HARDER`, `TAR_OPTIONS`, `UNZIP`, `UNZIPOPT`, `WGETRC`, `SYSTEM_WGETRC` and `PARALLEL` are refused by name, and an unread setter next to an option-reading command is refused.
+- **The awk program** is read from file descriptor 3 (`awk -f /dev/fd/3`, step 4.5), so the 131,072-byte argument limit no longer bounds it.
+- **Heredoc bodies** (steps 4.5 and 4.7). A command with an unbalanced quote in a heredoc body is read a second time with the bodies emptied. Eighteen named cases now fail closed (step 4.7). The reader is still not complete; see the first open item below.
+- **`set -o posix` and `POSIXLY_CORRECT`** (step 4.7, partly). A `set`, `shopt`, `setopt` or `unsetopt` word that holds `posix` next to an option-reading command is refused. See the second open item below.
+
+Open, not accepted. None of these is accepted. The operator decided on 2026-12-23 13:14 UTC that the eight routes in item 3 go to a follow-up mission, which is not yet opened. No decision on items 1 and 2 is on record. They are recorded here and in the header, and none of them is pre-allowed.
+
+1. **The heredoc reader (review 4.6 C-1, reopened by review 4.8).** The reader treats `<(` and `>(` as a plain `(`, so a waiting heredoc body can be read past the point where bash reads it. It does not follow `$[` inside double quotes or inside `${ }`. So it can fall out of step with the shell in both places. The header's heredoc entry says it fails closed wherever it may fall out of step; for these two cases that is not yet true (review 4.8 W-1).
+2. **The `set -o posix` closure (review 4.6 C-2).** Under `set -a` or `set -o allexport`, `set -o posix` binds `POSIXLY_CORRECT`. The fix refuses `set`, `shopt`, `setopt` and `unsetopt` words that hold `posix`. It is not confirmed for `builtin set` or for `trap` code strings (review 4.8 W-3).
+3. **Eight pre-existing routes (review 4.6 C-3).** They run `cp` or a redirect inside syntax the main scan does not read, and they predate this mission. None is accepted. Each needs a symlink into `.git/hooks` as the precondition. The eight are: backticks; `$( )` inside double quotes; `$( )` inside `${ }`; a double quote inside `${ }` within double quotes; a single quote inside `$( )` within double quotes; `$( )` inside `$(( ))` within double quotes; `coproc` with a plain command; and `$( )` in an unquoted heredoc body. Whether Claude Code prompts for `$( )` and for backticks is not verified. The header lists them at its Known limitations.
+
+Named in the header, not closed, with the permission prompt as the control: `wget` reads `~/.wgetrc`, which the guard does not read; `git archive -o`, `git checkout-index --prefix` and `git format-patch -o` take paths the target rule does not read (none is pre-allowed); and words that `xargs` adds from stdin, except the environment case accepted above.
+
 The gh guard, `.claude/hooks/gh-guard.sh`, judges every gh call by the caller's tier. The tiers and the Never list are in `.claude/hooks/lib/gh-rules.awk`, and the header of `gh-guard.sh` gives the reasons. In short:
 
 | Tier | Who | Forms |
