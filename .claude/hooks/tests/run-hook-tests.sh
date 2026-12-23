@@ -3051,6 +3051,8 @@ ln -s "$WGP/.git/hooks" "$WGP/link"
 ln -s ".git/hooks" "$WGP/rel"
 ln -s "$WGP/.git" "$WGP/link2"
 ln -s "$WGP/.git/hooks/pre-push" "$WGP/dang"
+# -hl -> .git/hooks: a name that starts with -, the target of cp -- pre-commit -hl (step 4.3, finding 6).
+ln -s "$WGP/.git/hooks" "$WGP/-hl"
 # Hard links, which name no .git and are not symlinks: hl-config is the same file as .git/config, and hl-hook the same file
 # as .git/hooks/pre-rebase (a hook that exists). A write through either changes the file in .git.
 printf '[core]\n' > "$WGP/.git/config"
@@ -3088,24 +3090,97 @@ wg_list() {
 
 # wg_mutant <name> <sed argument>...: WGM becomes a copy of write-guard.sh with the rule deleted by the sed edit. A
 # mutant that equals the original means the edit matched nothing, which fails the suite rather than pass it silently.
+#
+# Two rules of step 4.1 (fix round 1, review 4.2) overlap older ones: the write-target rule for a glob or an expansion (C-5)
+# and the option rule on every git subcommand (C-3). WGBASE is the guard with only those two rules deleted (review 4.2 W-1:
+# the old check compared a mutant with the original, and could not tell a mutant that deletes its own rule from one that only
+# deletes the two broad rules). A mutant made by wg_mutant deletes the two broad rules as well, so that a flip proves the one
+# older rule it names and not the broader rule behind it; it must differ from WGBASE, and wg_flip requires WGBASE to refuse
+# the flipped command, so each flip shows its own rule at work. wg_mutant_raw makes a mutant of the original alone, for the
+# two broad rules themselves (their flips compare with the original and need no base check).
+#
+# Review 4.4 W-2 (step 4.5): every sed expression is checked on its own. wg_sed_each applies each expression alone to the
+# original guard and fails the suite for any that changes nothing, so a mutant of several -e expressions, or the base mutant
+# of two, cannot pass because one of its expressions matched while another had silently stopped matching. Review 4.4 S-4:
+# the raw-or-not state is no longer a global (WGRAWM, reset by hand); a raw mutant file is named rawmutant-NAME.sh, and
+# wg_flip reads that from the file it is given.
+WGBASE_EXPR1='s/^  if (wdyn(raw))$/  if (0)/'
+WGBASE_EXPR2='s/if (gsn != "push") optscan(/if (0) optscan(/'
+# Step 4.5 (review 4.4 C-2): the option-variable setter rule (an unread setter next to an option-reading command) overlaps the
+# older setter rules of HOME, PWD and OLDPWD, so it is a third broad rule the base mutant deletes; its own flips are raw.
+WGBASE_EXPR3='s/^  if (nsetter \&\& goptcmd)$/  if (0)/'
+
+# wg_sed_each <label> <sed argument>...: apply each expression alone to write-guard.sh; one PASS when every expression changes
+# the file, one FAIL naming each that does not. Arguments are -e EXPR or -eEXPR; any other argument fails, since it would not
+# be checked. Params: label, the mutant name for the messages; then the sed arguments. Side effects: PASS, FAIL, a scratch file.
+wg_sed_each() {
+  wsl="$1"
+  shift
+  wsbad=0
+  wsn=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -e) wse="$2"; shift 2 ;;
+      -e?*) wse="${1#-e}"; shift ;;
+      *) FAIL=$((FAIL + 1)); printf 'FAIL  mutant %s: argument %s is not -e EXPR, so it is not checked\n' "$wsl" "$1"; wsbad=1; shift; continue ;;
+    esac
+    wsn=$((wsn + 1))
+    sed -e "$wse" "$HOOKS/write-guard.sh" > "$WGROOT/mutant-each.sh"
+    if cmp -s "$WGROOT/mutant-each.sh" "$HOOKS/write-guard.sh"; then
+      FAIL=$((FAIL + 1)); printf 'FAIL  mutant %s: sed expression %s (%s) matches nothing in write-guard.sh\n' "$wsl" "$wsn" "$wse"; wsbad=1
+    fi
+  done
+  if [ "$wsbad" -eq 0 ]; then
+    PASS=$((PASS + 1)); printf 'ok    mutant %s: each of its %s sed expressions matches\n' "$wsl" "$wsn"
+  fi
+}
+
 wg_mutant() {
   wgn="$1"
   shift
+  if [ ! -f "$WGROOT/mutant-base.sh" ]; then
+    wg_sed_each base -e "$WGBASE_EXPR1" -e "$WGBASE_EXPR2" -e "$WGBASE_EXPR3"
+    sed -e "$WGBASE_EXPR1" -e "$WGBASE_EXPR2" -e "$WGBASE_EXPR3" "$HOOKS/write-guard.sh" > "$WGROOT/mutant-base.sh"
+  fi
+  WGBASE="$WGROOT/mutant-base.sh"
   WGM="$WGROOT/mutant-$wgn.sh"
-  sed "$@" "$HOOKS/write-guard.sh" > "$WGM"
-  if cmp -s "$WGM" "$HOOKS/write-guard.sh"; then
+  wg_sed_each "$wgn" "$@"
+  sed "$@" -e "$WGBASE_EXPR1" -e "$WGBASE_EXPR2" -e "$WGBASE_EXPR3" "$HOOKS/write-guard.sh" > "$WGM"
+  if cmp -s "$WGM" "$WGBASE"; then
     FAIL=$((FAIL + 1))
     printf 'FAIL  mutant %s: the sed edit changed nothing, so the control proves nothing\n' "$wgn"
   else
     PASS=$((PASS + 1))
-    printf 'ok    mutant %s differs from write-guard.sh\n' "$wgn"
+    printf 'ok    mutant %s differs from the base mutant\n' "$wgn"
+  fi
+}
+
+# wg_mutant_raw <name> <sed argument>...: a mutant of the original alone (no broad rule deleted), compared with write-guard.sh.
+# The file is named rawmutant-NAME.sh, which tells wg_flip to skip the base check.
+wg_mutant_raw() {
+  wgn="$1"
+  shift
+  WGM="$WGROOT/rawmutant-$wgn.sh"
+  wg_sed_each "$wgn" "$@"
+  sed "$@" "$HOOKS/write-guard.sh" > "$WGM"
+  if cmp -s "$WGM" "$HOOKS/write-guard.sh"; then
+    FAIL=$((FAIL + 1))
+    printf 'FAIL  raw mutant %s: the sed edit changed nothing, so the control proves nothing\n' "$wgn"
+  else
+    PASS=$((PASS + 1))
+    printf 'ok    raw mutant %s differs from write-guard.sh\n' "$wgn"
   fi
 }
 
 # wg_flip <label> <mutant file> <cwd> <command>: the real guard refuses the command and the mutant (rule deleted)
-# allows it. This is the mutation control for one refusal.
+# allows it. This is the mutation control for one refusal. For a mutant made by wg_mutant the base mutant (the two broad rules
+# deleted) must refuse it too, so the flip proves the named rule; a raw mutant (rawmutant-*.sh) has no base check.
 wg_flip() {
   expect DENY  "real guard refuses: $1"            "$WGUARD" "$(wg_bash "$4" "$3")"
+  case "$2" in
+    */rawmutant-*) ;;
+    *) expect DENY  "base mutant (the broad rules deleted) still refuses: $1" "$WGROOT/mutant-base.sh" "$(wg_bash "$4" "$3")" ;;
+  esac
   expect ALLOW "rule deleted, the same call passes: $1" "$2" "$(wg_bash "$4" "$3")"
 }
 
@@ -3467,10 +3542,15 @@ ls .[b-a]
 ls .[a-f]*
 ls .[!g]*
 ls .gi[a-s]
-echo a > .[z-a]
 cp x .gitignore
 cp x .gitattributes
 WGA2
+# echo a > .[z-a] passed here before step 4.1 (the glob cannot match anything). A glob in a redirect target is refused now (review
+# 4.2 C-5, operator decision of 2026-12-22 16:46 UTC): the guard does not claim to know what a glob matches, so this is an
+# over-refusal, named in the header.
+wg_list DENY "$WGP" <<'WGD11B'
+echo a > .[z-a]
+WGD11B
 # A command over the environment's size limit. The command is passed to awk on stdin, so size does not make it fail. The
 # JSON is built from a file (jq --rawfile), since one argument over 128 KiB cannot be passed to jq either.
 WGBIGD="$(mktemp -d)"
@@ -3898,7 +3978,6 @@ git config unset core.pager
 git config remove-section pager
 git config --global --unset include.path
 git config user.name x
-git config user.name "$N"
 git config safe.directory /tmp/x
 git config core.abbrev 8
 git -c user.name=x log
@@ -3922,6 +4001,9 @@ echo core.pager
 echo git -c core.pager=x
 grep -r core.pager docs
 WGA40
+# git config user.name "$N" passed here before step 4.1; the option rule reads every git subcommand now (review 4.2 C-3), so a
+# quoted expansion before the end of options is an over-refusal, named in the header.
+expect_reason "over-refusal pinned: git config user.name \"\$N\"" "$WGUARD" "$(wg_bash 'git config user.name "$N"' "$WGP")" "before the end of its options"
 echo "== write-guard.sh: Bash, variables that make git run a program or read a config file (rule 4)"
 wg_list DENY "$WGP" <<'WGD42'
 EDITOR=vim git commit
@@ -4889,7 +4971,8 @@ expect ALLOW "cat ~/x passes"                                                "$W
 expect ALLOW "ls ~+/x passes"                                                "$WGUARD" "$(wg_bash 'ls ~+/x' "$TLC3")"
 expect ALLOW "cd ~ then a read passes (HOME is not set)"                     "$WGUARD" "$(wg_bash 'cd ~; cat x' "$TLC3")"
 expect ALLOW "echo \$HOME ~/x passes (HOME is read, not set)"                "$WGUARD" "$(wg_bash 'echo $HOME ~/x' "$TLC3")"
-expect ALLOW "cp x \"\$HOME/f\" passes (HOME is read, not set)"              "$WGUARD" "$(wg_bash 'cp x "$HOME/f"' "$TLC3")"
+# cp x "$HOME/f" passed here before step 4.1; a write target that holds an expansion is refused now (review 4.2 C-5).
+expect DENY  "cp x \"\$HOME/f\" is refused (a write target that is an expansion, step 4.1)" "$WGUARD" "$(wg_bash 'cp x "$HOME/f"' "$TLC3")"
 expect ALLOW "git commit -m 'HOME' passes"                                   "$WGUARD" "$(wg_bash "git commit -m 'HOME'" "$TLC3")"
 expect ALLOW "git commit -m 'PWD and OLDPWD' passes"                         "$WGUARD" "$(wg_bash "git commit -m 'PWD and OLDPWD'" "$TLC3")"
 # Review 2.4 W-2: this passes because the quoted message is one word that sets no name, and the command holds no tilde
@@ -4919,7 +5002,7 @@ wg_mutant evalq -e 's/if (index(w\[k\], "\\001") > 0) setany/if (0) setany/'
 WGEV="$WGM"
 wg_mutant optset -e's/if ((name in OPTSET) \&\& cc < nw)/if (0)/'
 WGOS="$WGM"
-wg_mutant dynset -e 's/{ dyn_cmd = 1; setany(.*); continue }/{ dyn_cmd = 1; continue }/' -e 's/))) { setany("an expansion or a glob after .*); continue }/))) { continue }/'
+wg_mutant dynset -e 's/{ dyn_cmd = 1; if (w\[j\] != "\$\\007") setany(.*); continue }/{ dyn_cmd = 1; continue }/' -e 's/))) { setany("an expansion or a glob after .*); continue }/))) { continue }/'
 WGDS="$WGM"
 wg_mutant cplxexp -e 's/if (nx == "\[") { setany/if (0) { setany/' -e 's/if (body ~ \/\[=!(\$`]\/) {/if (0) {/' -e 's/^  setany("arithmetic in \${" shown/  if (0) setany("arithmetic in ${" shown/'
 WGCX="$WGM"
@@ -4989,7 +5072,10 @@ expect ALLOW "printf -- -v (the -v is the format), then a ~ read, passes"    "$W
 expect ALLOW "printf -v with no ~ word and no cd passes"                     "$WGUARD" "$(wg_bash 'printf -v x %s y; cat y' "$TLC3")"
 expect ALLOW "export with no ~ word and no cd passes"                        "$WGUARD" "$(wg_bash 'export X=1; cp x y' "$TLC3")"
 expect ALLOW "a VAR=value prefix with another name and a ~ target passes"    "$WGUARD" "$(wg_bash 'FOO=1 cp x ~/f' "$TLC3")"
-expect ALLOW "a command substitution next to a ~ target passes"              "$WGUARD" "$(wg_bash 'cp x ~/backup-$(date +%F)' "$TLC3")"
+# cp -- x ~/backup-$(date +%F) passed here before step 4.1; the write-target rule refuses a target that holds an expansion.
+expect DENY  "a command substitution in a ~ target is refused (the write-target rule, step 4.1)" "$WGUARD" "$(wg_bash 'cp -- x ~/backup-$(date +%F)' "$TLC3")"
+# Step 3 of mission 2026-12-22-brace-command-break: the same command without -- is refused, the unquoted substitution may split.
+expect DENY  "cp x ~/backup-\$(date +%F) is refused (the unquoted substitution may split into an option)" "$WGUARD" "$(wg_bash 'cp x ~/backup-$(date +%F)' "$TLC3")"
 expect ALLOW "[[ -f ]] (no arithmetic) next to a ~ word passes"              "$WGUARD" "$(wg_bash '[[ -f ~/x ]] && cat ~/x' "$TLC3")"
 expect ALLOW "\$(( )) with no ~ word and no cd passes"                       "$WGUARD" "$(wg_bash 'echo $(( 1 + 2 ))' "$TLC3")"
 expect ALLOW "a quoted message holding '; HOME=' with a ~ target passes (it sets nothing)" "$WGUARD" "$(wg_bash "git commit -m 'a; HOME=/x' && cp y ~/f" "$TLC3")"
@@ -5061,10 +5147,12 @@ expect ALLOW "cd sub && export PATH=\$PATH:./bin passes (a value may hold an exp
 expect ALLOW "cd sub && read -r -p QUOTED ans passes"                 "$WGUARD" "$(wg_bash 'cd sub && read -r -p "name: " ans' "$TLC3")"
 expect ALLOW "cd sub && local x, declare -r X=1, unset X pass"        "$WGUARD" "$(wg_bash 'cd sub && local x && declare -r X=1 && unset X' "$TLC3")"
 expect ALLOW "cd sub && echo \"\${x:-default}\" passes"               "$WGUARD" "$(wg_bash 'cd sub && echo "${x:-default}"' "$TLC3")"
-expect ALLOW "a while read loop that copies to ~/backup passes"       "$WGUARD" "$(wg_bash 'while read -r l; do cp "$l" ~/backup/; done < list' "$TLC3")"
+expect ALLOW "a while read loop that copies to ~/backup passes"       "$WGUARD" "$(wg_bash 'while read -r l; do cp -- "$l" ~/backup/; done < list' "$TLC3")"
+expect DENY  "a while read loop that copies \"\$l\" to ~/backup without -- is refused (step 3)" "$WGUARD" "$(wg_bash 'while read -r l; do cp "$l" ~/backup/; done < list' "$TLC3")"
 expect ALLOW "cd ~/x && export X=1 passes"                            "$WGUARD" "$(wg_bash 'cd ~/x && export X=1' "$TLC3")"
 expect ALLOW "cd to an absolute directory next to read \"\$v\" passes" "$WGUARD" "$(wg_bash 'cd /tmp && read "$v" < f' "$TLC3")"
-expect ALLOW "cp x ~/f-\${x%.txt} passes"                             "$WGUARD" "$(wg_bash 'cp x ~/f-${x%.txt}' "$TLC3")"
+expect DENY  "cp -- x ~/f-\${x%.txt} is refused by the write-target rule (step 4.1)" "$WGUARD" "$(wg_bash 'cp -- x ~/f-${x%.txt}' "$TLC3")"
+expect DENY  "cp x ~/f-\${x%.txt} without -- is refused (step 3: the unquoted expansion may split)" "$WGUARD" "$(wg_bash 'cp x ~/f-${x%.txt}' "$TLC3")"
 # Mutation controls for the easings: each mutant restores one piece of the old reach, and the eased command is refused.
 # litset off: every read, export, local, declare and unset is a name setter again.
 wg_mutant litoff -e 's/^  if (!(name in LITOPT)) return 0$/  return 0/'
@@ -5091,9 +5179,12 @@ expect ALLOW "the same command passes on the real guard"                        
 # A ${...} that only reads is not a setter: with the two read-only forms deleted, it is read as arithmetic again.
 wg_mutant brread -e 's/^  if (body ~ \/^#?(\[A-Za-z_]\[A-Za-z0-9_]\*|\[0-9]+|\[@\*#?\$!-])\$\/) return$/  if (0) return/' -e 's/^  if (index(body, "\[") == 0 /  if (0 \&\& index(body, "[") == 0 /'
 WGBR="$WGM"
-expect DENY  "read-only \${...} deleted: cp x ~/f-\${x%.txt} is refused again"  "$WGBR" "$(wg_bash 'cp x ~/f-${x%.txt}' "$TLC3")"
-expect DENY  "read-only \${...} deleted: cp x ~/f\${#x} is refused again"       "$WGBR" "$(wg_bash 'cp x ~/f${#x}' "$TLC3")"
-expect ALLOW "cp x ~/f\${#x} passes on the real guard"                          "$WGUARD" "$(wg_bash 'cp x ~/f${#x}' "$TLC3")"
+# Step 3 of mission 2026-12-22-brace-command-break: these use cp -- so the options rule (an unquoted expansion before --)
+# does not hide what the mutant controls; the spellings without -- are refused by that rule and pinned after the mutant.
+expect DENY  "read-only \${...} deleted: cp -- x ~/f-\${x%.txt} is refused again"  "$WGBR" "$(wg_bash 'cp -- x ~/f-${x%.txt}' "$TLC3")"
+expect DENY  "read-only \${...} deleted: cp -- x ~/f\${#x} is refused again"       "$WGBR" "$(wg_bash 'cp -- x ~/f${#x}' "$TLC3")"
+expect DENY  "cp -- x ~/f\${#x} is refused by the write-target rule on the real guard (step 4.1)" "$WGUARD" "$(wg_bash 'cp -- x ~/f${#x}' "$TLC3")"
+expect DENY  "cp x ~/f\${#x} without -- is refused (step 3: an unquoted expansion before --)" "$WGUARD" "$(wg_bash 'cp x ~/f${#x}' "$TLC3")"
 # An absolute cd reads nothing: with every literal cd counted as relative, cd /tmp next to read "$v" is refused again.
 wg_mutant cdabs -e 's/else if (u !~ \/^\\\/\/) {/else {/'
 WGCA="$WGM"
@@ -5446,8 +5537,11 @@ expect_reason "over-refusal pinned: xargs -n \"\$n\" grep x" "$WGUARD" "$(wg_bas
 wg_list ALLOW "$WGP" <<'WGA64'
 ls | xargs grep "$pat"
 ls | xargs -0 -- grep "$pat"
-ls | xargs -I {} cp {} "$dst"
+ls | xargs -I {} grep {} "$dst"
 WGA64
+# Step 3 of mission 2026-12-22-brace-command-break: cp and mv have an option rule now (a quoted "$dst" can be an option), so
+# the spellings that used to pass with cp or mv here are refused, and the passing spelling above uses grep.
+expect DENY  "ls | xargs -I {} cp {} \"\$dst\" is refused (cp \"\$dst\" can be an option)" "$WGUARD" "$(wg_bash 'ls | xargs -I {} cp {} "$dst"' "$WGP")"
 # Step 4.11 (review 4.10 W-1): the search for the command word after xargs or parallel ends only at an XSAFE word, so
 # a wrapper operand (timeout 5), wrapper option values and an unlisted wrapper do not end it. Mutant xpexp above deletes
 # the whole rule.
@@ -5476,12 +5570,18 @@ expect DENY  "--null off the flag list (mutant), the same call is refused" "$WGX
 # reads every value letter as taking the next word, and each of these is refused again.
 wg_mutant xattach -e 's/if (index(vl, c) > 0) return (i == length(u))/if (index(vl, c) > 0) return 1/'
 WGXA="$WGM"
-# The replace string here is @, not {}: the guard reads an unquoted { or } as a command break (see the step 4.13 report),
-# so a {} case would not reach this rule.
-for fc in 'find . -name x | xargs -I@ cp @ "$dst"' 'ls | xargs -0 -I@ mv @ "$dir"' 'ls | xargs -0I@ mv @ "$dir"' \
+# The replace string here is @, not {}. Step 4.13 chose @ because the scanner then read an unquoted { or } as a command
+# break, so a {} case did not reach this rule. Mission 2026-12-22-brace-command-break, step 1, removed that break for a
+# brace inside a word, so a {} case reaches the rule now (see the brace tests below); @ stays as it was written.
+for fc in 'find . -name x | xargs -I@ grep @ "$dst"' 'ls | xargs -0 -I@ grep @ "$dir"' 'ls | xargs -0I@ grep @ "$dir"' \
           'ls | xargs -d, grep "$p"' 'ls | xargs -n1 grep "$p"' 'ls | xargs -P4 -n1 grep "$p"'; do
   expect ALLOW "an option with its value attached: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
   expect DENY  "attached value read as the next word (mutant), the same call is refused: $fc" "$WGXA" "$(wg_bash "$fc" "$WGP")"
+done
+# The cp and mv spellings of the first three passed before step 3 and are refused now by the options rule (a quoted
+# expansion that starts a word before --); the replace string is still read as @ (the xargs read is the same).
+for fc in 'find . -name x | xargs -I@ cp @ "$dst"' 'ls | xargs -0 -I@ mv @ "$dir"' 'ls | xargs -0I@ mv @ "$dir"'; do
+  expect DENY  "cp or mv with a quoted expansion through xargs is refused (step 3): $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
 done
 # A value option with nothing attached still takes the next word, and an unknown option takes it too (fail closed).
 for fc in 'ls | xargs -I cat $F .' 'ls | xargs -d cat $F .' 'ls | xargs -Q cat $F .' 'ls | xargs --frob cat $F .'; do
@@ -5534,7 +5634,9 @@ ls | xargs grep sort
 WGA69
 # rg and sort with an expansion or a leading glob before --, outside the value of an option that takes any word. The
 # mutant deletes the rule.
-wg_mutant rgsortexp -e 's/if (name == "rg" || name == "sort") {/if (0) {/'
+# Step 3 of mission 2026-12-22-brace-command-break added optscan, which refuses the same words for rg and sort, so this
+# mutant deletes the older rule and the optscan call, and the flips below stay a control for the pair.
+wg_mutant rgsortexp -e 's/if (name == "rg" || name == "sort") {/if (0) {/' -e 's/if (name in OPTCMD) optscan(name, name, w, cc + 1, nw)/if (0) optscan(name, name, w, cc + 1, nw)/'
 WGRS="$WGM"
 for fc in 'o=--pre=./x; rg "$o" pat' 'rg x *' 'rg x ?.md' 'rg x [a-z]*' 'sort "$f"' 'sort *.txt' 'rg -A "$n" x' \
           'o=--compress-program=sh; sort -S 1 "$o" big' 'rg -n x $files'; do
@@ -5553,8 +5655,9 @@ rg -f "$pf" src
 sort -- "$f"
 sort -k "$k" f
 sort -t "$sep" -k 2 f
-sort -o "$out" f
 WGA70
+# sort -o "$out" f passed here before step 4.1 and is refused now (the write-target rule, review 4.2 C-5).
+expect DENY "sort -o \"\$out\" f is refused (a write target that is an expansion)" "$WGUARD" "$(wg_bash 'sort -o "$out" f' "$WGP")"
 # W-D: each branch of the parallel whole-line check, with its reason.
 for fc in "parallel echo \"it's\" ::: x" "parallel 'echo {a,b}' ::: x" "parallel 'echo \`id\`' ::: x" \
           'parallel echo \" ::: x' "parallel 'echo \"x\"' ::: a" 'ls | parallel gzip fi\\nd' "parallel echo 'a~b' ::: x" \
@@ -5663,12 +5766,607 @@ fin? . -delete
 WGD60
 expect_reason "a runner next to a find action word names the runner rule" "$WGUARD" "$(wg_bash 'grep -n -- -ok f | sed -n 1p' "$WGP")" "because it has a find action"
 
+echo "== write-guard.sh: step 4.1 of mission 2026-12-22-brace-command-break (fix round 1, review 4.2 C-1 to C-5, W-1 to W-5)"
+# C-1: "$HOME" is no longer exempt from the option rule. HOME can be set to an option in the same command, and the
+# exemption left the word unread. The isolated form is a source word (the target is a plain word), so only the option rule
+# sees it. The mutant puts the exemption back.
+wg_mutant homeexempt -e 's/return (QD\[idx\] \&\& substr(t, 1, 1) ~ \/\[\$`\]\/) ? 1 : 0/return (QD[idx] \&\& substr(t, 1, 1) ~ \/[$`]\/ \&\& t != "$HOME") ? 1 : 0/'
+WGHE="$WGM"
+for fc in 'HOME=-thooklink; cp "$HOME" pre-commit' 'for HOME in -thooklink; do cp "$HOME" pre-commit; done' \
+          'export HOME=-thooklink; cp "$HOME" pre-commit' 'read HOME; cp "$HOME" pre-commit'; do
+  wg_flip "the \"\$HOME\" exemption of the option rule: $fc" "$WGHE" "$WGP" "$fc"
+done
+wg_list DENY "$WGP" <<'WGD41A'
+HOME=-thooklink; cp pre-commit "$HOME"
+for HOME in -thooklink; do cp pre-commit "$HOME"; done
+export HOME=-thooklink; cp pre-commit "$HOME"
+read HOME; cp pre-commit "$HOME"
+WGD41A
+# C-2: a -- after an option that may take it as its value is not the end of options. optmaybe says which options may.
+# The mutant says none may, as the rule read before. The isolated forms keep the glob a SOURCE (the last word is plain), so
+# the write-target rule does not see it; tar, ln, wget, unzip and patch judge every word as a target and are DENY either way.
+wg_mutant optmaybe -e 's/^function optmaybe(tab, u) {$/function optmaybe(tab, u) { return 0/'
+WGOM="$WGM"
+for fc in 'cp --su -- -* pre-commit' 'mv --su -- -* pre-commit' 'rsync -e -- -* x' \
+          'cp --suf -- -* pre-commit' 'cp --frob -- -* pre-commit'; do
+  wg_flip "a -- after an option that may take it as a value: $fc" "$WGOM" "$WGP" "$fc"
+done
+wg_list DENY "$WGP" <<'WGD41B'
+tree --charset -- -* x
+tar -f -- -* x
+ln -S -- -* x
+wget -O -- -* x
+unzip -d -- -* x
+patch -o -- -* x
+rg --hidden -- "$p"
+tar -c -- "$f"
+WGD41B
+wg_list ALLOW "$WGP" <<'WGA41B'
+cp --verbose -- "$f" d/
+cp -- "$f" d/
+git log --oneline -- "$f"
+WGA41B
+expect DENY "cp -t \"\$d\" -- x: the target is an expansion (the write-target rule)" "$WGUARD" "$(wg_bash 'cp -t "$d" -- x' "$WGP")"
+expect_reason "over-refusal pinned: rg --hidden -- \"\$p\" (a long option the tables do not name)" "$WGUARD" "$(wg_bash 'rg --hidden -- "$p"' "$WGP")" "before the end of its options"
+# C-3: the option rule runs on every git subcommand but push. The mutant leaves it off.
+wg_mutant_raw gitoptscan -e 's/if (gsn != "push") optscan(/if (0) optscan(/'
+WGGS="$WGM"
+for fc in 'git log -1 --o*' 'x=--output=hl; git log -1 $x' 'git diff $a $b' 'git show "$c"' 'git log "$rev"' 'git stash show $x' 'git add "$f"'; do
+  wg_flip "git option from a glob or an expansion: $fc" "$WGGS" "$WGP" "$fc"
+done
+wg_list ALLOW "$WGP" <<'WGA41C'
+git log --oneline -- "$f"
+git commit -m "$msg"
+git log HEAD^
+git -C "$dir" log
+git log -n 5
+WGA41C
+for fc in 'git add "$f"' 'git checkout "$b"' 'git log "$rev"' 'git diff $a $b' 'git show "$c"' 'git log ^main'; do
+  expect_reason "over-refusal pinned: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")" "before the end of its options"
+done
+# C-4: a glob group in parentheses keeps the words after it in the same command (parencut). The mutant leaves parencut out.
+wg_mutant parencut -e 's/^\( *\)s = parencut(s)$/\1s = s/'
+WGPC="$WGM"
+# cp pre-commit x(-thooklink) is refused by the write-target rule alone (the base mutant allows it), so it is no flip of parencut.
+for fc in 'cp pre-commit (-thooklink)'; do
+  wg_flip "a glob group in parentheses: $fc" "$WGPC" "$WGP" "$fc"
+done
+expect DENY "cp pre-commit x(-thooklink) is refused (by the write-target rule)" "$WGUARD" "$(wg_bash 'cp pre-commit x(-thooklink)' "$WGP")"
+# The extglob forms @( ), +( ) and !( ) carry a glob trigger of their own, so the mutant still refuses them; pinned as refused.
+wg_list DENY "$WGP" <<'WGD41D2'
+cp pre-commit !(a) hooklink/
+cp pre-commit ?(-thooklink)
+WGD41D2
+wg_list DENY "$WGP" <<'WGD41D'
+cp pre-commit (-thooklink)
+cp pre-commit @(-thooklink)
+cp pre-commit +(-thooklink)
+cp a (b) d/
+WGD41D
+wg_list ALLOW "$WGP" <<'WGA41D'
+(cd /tmp && ls)
+echo $(date)
+echo a (b) c
+case $x in a) echo a ;; b|c) echo b ;; esac
+f() { echo hi; }
+f () { echo hi; }
+cat <(echo hi)
+echo $((1+2))
+WGA41D
+# C-5: a glob or an expansion that is itself a write target is refused, on the operator decision of 2026-12-22 16:46 UTC.
+# The mutant leaves the rule out. The cases are those the option rule does not refuse on its own.
+wg_mutant_raw wtargetdyn -e 's/^  if (wdyn(raw))$/  if (0)/'
+WGWT="$WGM"
+# Step 4.3 (fix round 2, review 4.2 finding 1): the redirect forms are in the list, since the rule now covers them.
+for fc in 'cp -- pre-commit *' 'cp pre-commit ./h*' 'echo x > *' 'touch "$f"' 'mkdir -p "$d"' 'tee "$f"' 'sort -o "$o" f' \
+          'chmod 755 "$f"' 'cp -- x ~/backup-$(date +%F)' 'cp -- x ~/f-${x%.txt}' 'cp -- x ~/f${#x}' \
+          'echo x > "$f"' 'echo x > $f' 'echo x >> "$f"' 'echo x >| "$f"' 'echo x &> "$f"' 'echo x > "dir/$f"' 'echo x 2> "$err"' \
+          'echo hooklink/pre-commit; echo x > "$_"'; do
+  wg_flip "a write target that is a glob or an expansion: $fc" "$WGWT" "$WGP" "$fc"
+done
+# echo x > $(date).log is refused by the rule and by the command-substitution trigger of the second pass, so no flip isolates it.
+expect DENY "a redirect to a command substitution is refused: echo x > \$(date).log" "$WGUARD" "$(wg_bash 'echo x > $(date).log' "$WGP")"
+expect_reason "the write-target refusal says why" "$WGUARD" "$(wg_bash 'cp -- pre-commit *' "$WGP")" "has a target (*) that is an expansion or a glob"
+expect_reason "the redirect glob refusal says why" "$WGUARD" "$(wg_bash 'echo x > *' "$WGP")" "has a target (*) that is an expansion or a glob"
+expect_reason "the redirect expansion refusal says why" "$WGUARD" "$(wg_bash 'echo x > "$f"' "$WGP")" "that is an expansion or a glob"
+for fc in 'touch "$f"' 'mkdir -p "$d"' 'tee "$f"' 'sort -o "$out" f' 'uniq a "$o"' 'cp -t "$d" x' 'cp x "dir/$f"' 'cp x "$HOME/f"' \
+          'chmod 755 "$f"' 'tar -cf a.tar "$d"' 'ln -s x "$y"' 'wget "$u"' 'xargs -I@ mv @ "$dir"' 'cp x ~/backup-$(date +%F)' \
+          'cp x ~/f-${x%.txt}' 'cp x ~/f${#x}' 'mv "$f" "$d"' 'cp a b "$dir"/'; do
+  expect DENY "over-refusal pinned, a write target that is an expansion: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+done
+# Step 4.3 (review 4.2 finding 1; operator decision of 2026-12-22 18:02 UTC): an expansion in a redirect target is refused.
+# These were ALLOW in step 4.1 (the pin "deviation pinned: echo x > \"\$out\"") and are DENY now. The over-refusals are named.
+for fc in 'echo x > "$out"' 'cmd > "$out"' 'printf x > "$log"' 'echo x >> "$log"' 'echo x >| "$log"' 'echo x &> "$log"' 'echo x 2> "$err"' \
+          'exec 3> "$f"' 'echo x >&"$fd"' 'echo x > $(date).log' 'cmd > >(tee f)' '[[ $a > $b ]]'; do
+  expect DENY "over-refusal pinned, a redirect to an expansion: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+done
+# What passes: a literal /dev sink, a descriptor copy, an input redirect, a literal file name.
+wg_list ALLOW "$WGP" <<'WGA43R'
+echo x > /dev/null
+echo x > "/dev/null"
+echo x 2> /dev/stderr
+echo x > /dev/stdout
+echo x > /dev/tty
+echo hi > /dev/null 2>&1
+echo x >&2
+cat < "$f"
+echo x > out.txt
+(echo x > out.txt)
+WGA43R
+# W-3: xargs reads the LAST -I. The mutant keeps the first.
+wg_mutant xlastI -e 's/if (xr != "") xrepl = xr/if (xr != "" \&\& xrepl == "") xrepl = xr/'
+WGXI="$WGM"
+wg_flip "xargs with two -I: the last one is the replace string" "$WGXI" "$WGP" 'ls | xargs -I@ -I% rg % x --'
+# W-4: sftp options that move a write, and rename -s.
+wg_mutant sftpopt -e 's/if (index("bDFSoJ", ch2) > 0)/if (0)/'
+WGSF="$WGM"
+for fc in 'sftp -b cmds host' 'sftp -S prog host' 'sftp -D prog host' 'sftp -F cfg host' 'sftp -o ProxyCommand=x host' 'sftp -qb cmds host'; do
+  wg_flip "sftp option that runs a program or reads commands: $fc" "$WGSF" "$WGP" "$fc"
+done
+wg_mutant renames -e 's/cluster(u, "s", "")/cluster(u, "Z", "")/' -e 's/(longopt(u, "symlink") \&\& length(u) >= 4)/(0)/'
+WGRN="$WGM"
+for fc in 'rename -s a b c' 'rename --symlink a b c'; do
+  wg_flip "rename -s: $fc" "$WGRN" "$WGP" "$fc"
+done
+wg_list ALLOW "$WGP" <<'WGA41E'
+rename a b c
+sftp host
+WGA41E
+# W-5: a leading ^ is a zsh EXTENDED_GLOB pattern. The mutant makes caretword read nothing.
+wg_mutant caret -e 's/^function caretword(s) { return (s ~ \/^-?\\^\/) }$/function caretword(s) { return 0 }/'
+WGCW="$WGM"
+# A word that starts with ^ is also refused as starting with a glob character (xlead), so the isolated forms are -^x and a
+# ^ word that is the value of an option.
+for fc in 'cp -^x pre-commit' 'cp -t ^x pre-commit'; do
+  wg_flip "a leading ^ as a glob: $fc" "$WGCW" "$WGP" "$fc"
+done
+expect ALLOW "a ^ that is not first is no glob: git log HEAD^" "$WGUARD" "$(wg_bash 'git log HEAD^' "$WGP")"
+# Suggestion: the rgsortexp flip list lacks a form that only the older rule refuses.
+wg_mutant rgolder -e 's/if (name == "rg" || name == "sort") {/if (0) {/'
+WGRO="$WGM"
+wg_flip "rg \"a\$x\" f is refused only by the older rule" "$WGRO" "$WGP" 'rg "a$x" f'
+
+echo "== write-guard.sh: step 4.3 of mission 2026-12-22-brace-command-break (fix round 2, review 4.2 findings 1 to 7, W-1 to W-5)"
+# W-2 of review 4.2, replaced in step 4.5 (review 4.4 S-3): the awk program is no longer a command-line argument, which Linux
+# limits to 131072 bytes (MAX_ARG_STRLEN). The entry point feeds it on file descriptor 3 (awk -f /dev/fd/3). Three checks:
+# the entry point uses that form and no "$AWK_WG" argument is left; a copy of the guard whose program is padded past 131072
+# bytes still judges commands (a refusal and a pass); and a mutant of that padded copy that passes the program as an argument
+# again fails closed (awk cannot start), so the pass check flips.
+wgsz="$(sed -n "/^AWK_WG='/,/^'\$/p" "$HOOKS/write-guard.sh" | wc -c | tr -d ' ')"
+printf 'note  the awk program is %s bytes (read from fd 3; no argument limit applies)\n' "$wgsz"
+if grep -F -q 'awk -f /dev/fd/3 2>/dev/null 3<<WGPROG' "$HOOKS/write-guard.sh" && ! grep -F -q 'awk "$AWK_WG"' "$HOOKS/write-guard.sh"; then
+  PASS=$((PASS + 1)); printf 'ok    the entry point reads the awk program with -f /dev/fd/3, not as an argument\n'
+else
+  FAIL=$((FAIL + 1)); printf 'FAIL  the entry point does not read the awk program with -f /dev/fd/3, or still passes "$AWK_WG"\n'
+fi
+awk '{ print } $0 == "AWK_WG=\047" && !d { for (i = 0; i < 1800; i++) print "# padding of the step 4.5 size test, which carries the program past the 131072-byte argument limit"; d = 1 }' \
+  "$HOOKS/write-guard.sh" > "$WGROOT/padded.sh"
+wgpsz="$(sed -n "/^AWK_WG='/,/^'\$/p" "$WGROOT/padded.sh" | wc -c | tr -d ' ')"
+if [ "$wgpsz" -gt 131072 ]; then
+  PASS=$((PASS + 1)); printf 'ok    the padded program is %s bytes, over the 131072-byte argument limit\n' "$wgpsz"
+else
+  FAIL=$((FAIL + 1)); printf 'FAIL  the padded program is %s bytes, not over 131072, so the size test proves nothing\n' "$wgpsz"
+fi
+expect DENY  "padded program over 131072 bytes still refuses: cp x link/pre-commit" "$WGROOT/padded.sh" "$(wg_bash 'cp x link/pre-commit' "$WGP")"
+expect ALLOW "padded program over 131072 bytes still passes: echo \"hi\"" "$WGROOT/padded.sh" "$(wg_bash 'echo "hi"' "$WGP")"
+sed -e 's|awk -f /dev/fd/3 2>/dev/null 3<<WGPROG|awk "$AWK_WG" 2>/dev/null 3<<WGPROG|' "$WGROOT/padded.sh" > "$WGROOT/rawmutant-sizearg.sh"
+if cmp -s "$WGROOT/padded.sh" "$WGROOT/rawmutant-sizearg.sh"; then
+  FAIL=$((FAIL + 1)); printf 'FAIL  raw mutant sizearg: the sed edit changed nothing, so the control proves nothing\n'
+else
+  PASS=$((PASS + 1)); printf 'ok    raw mutant sizearg differs from the padded guard\n'
+fi
+expect_reason "padded program passed as an argument fails closed (mutant sizearg): echo \"hi\"" "$WGROOT/rawmutant-sizearg.sh" "$(wg_bash 'echo "hi"' "$WGP")" "could not finish its check (awk failed"
+# Finding 1 (redirect to an expansion): the flips are with the write-target rule above (wtargetdyn). Pinned here, the routes of
+# the review, and the literal /dev sinks that still pass.
+for fc in 'echo x > "$f"' 'echo hooklink/pre-commit; echo x > "$_"' 'echo x > `echo y`' 'echo x >| "$f"' 'echo x >&"$fd"'; do
+  expect DENY "step 4.3 finding 1, a redirect to an expansion: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+done
+# Finding 2 of review 4.2, rewritten in step 4.5 for review 4.4 C-1: the two-word window of step 4.3 is gone. After a word that
+# may take a value (optmaybe), every later word is judged as a non-value and no -- ends the options. The mutant optwin never sets
+# the ambiguous state (the rule read before step 4.3).
+wg_mutant optwin -e 's/if (!isv \&\& optmaybe(tab, u)) amb = 1/if (0) amb = 1/'
+for fc in 'cp --su -S "$_" pre-commit'; do
+  wg_flip "a word that may take a value makes every later word a non-value: $fc" "$WGM" "$WGP" "$fc"
+done
+wg_mutant xoptwin -e 's/if (!xsk \&\& optmaybe(base(u), xv)) xamb2 = 1/if (0) xamb2 = 1/'
+for fc in 'ls | xargs -I@ rg --su -- @ x' 'ls | xargs -I@ sort --su -- @ x'; do
+  wg_flip "through xargs, a word that may take a value: $fc" "$WGM" "$WGP" "$fc"
+done
+# Review 4.4 C-1: the window of step 4.3 was outrun when its last slot took a value. The mutants put back a finite window (the word
+# after the ambiguous one becomes a value and exact reading resumes), which is what the reviewer outran: each route flips.
+wg_mutant ambwin -e 's/^    if (amb) continue$/    if (amb) { amb = 0; isv = 1; continue }/'
+for fc in 'cp --su x -S -S "$_" pre-commit' 'cp --su -S x -S "$_" pre-commit'; do
+  wg_flip "review 4.4 C-1, a finite window outrun: $fc" "$WGM" "$WGP" "$fc"
+done
+wg_mutant_raw ambwingit -e 's/^    if (amb) continue$/    if (amb) { amb = 0; isv = 1; continue }/'
+for fc in 'echo --ou; git log --no-walk HEAD -S -S "$_"tput=hooklink/pre-commit' 'git log --no-walk HEAD -S -S "$x"'; do
+  wg_flip "review 4.4 C-1, the reviewer route through git log: $fc" "$WGM" "$WGP" "$fc"
+done
+wg_mutant xambwin -e 's/^              if (xamb2) continue$/              if (xamb2) { xamb2 = 0; xsk = 1; continue }/'
+for fc in 'ls | xargs -I@ rg --hidden A -e -e @ x --' 'ls | xargs -I@ sort --su A -o -o @ x --'; do
+  wg_flip "review 4.4 C-1, the xargs loop: $fc" "$WGM" "$WGP" "$fc"
+done
+# A -- after the ambiguous word is not the end of options: the mutant lets it end them.
+wg_mutant ambdd -e 's/if (!isv \&\& !amb \&\& u == "--") return/if (!isv \&\& u == "--") return/'
+for fc in 'cp --su -- -* x' 'cp --su -- "$f" x'; do
+  wg_flip "review 4.4 C-1, no -- ends the options after an ambiguous word: $fc" "$WGM" "$WGP" "$fc"
+done
+# Finding 3 (the git value letters, from the v2.43.0 sources): one test per corrected letter. -U is attached-only in log, show and
+# diff (diff.c, PARSE_OPT_OPTARG), -L is not an option of diff, and -I takes a value in log, show and diff. The mutants restore the
+# tables of step 4.1. They are raw mutants: the git option rule is one of the two broad rules the base mutant deletes.
+wg_mutant_raw gitUlog -e 's/SHORTVAL\["git-log"\] = "nSGOLlI"/SHORTVAL["git-log"] = "nSGOLUl"/'
+for fc in 'git log -1 -U "$x"' 'git show -U "$x"'; do
+  wg_flip "git log and show: -U takes no next word: $fc" "$WGM" "$WGP" "$fc"
+done
+wg_mutant_raw gitdiffUL -e 's/SHORTVAL\["git-diff"\] = "SGOlI"/SHORTVAL["git-diff"] = "SGOULl"/'
+for fc in 'git diff -L "$x"' 'git diff -U "$x"'; do
+  wg_flip "git diff: -L is not an option and -U takes no next word: $fc" "$WGM" "$WGP" "$fc"
+done
+wg_mutant_raw gitIlog -e 's/SHORTVAL\["git-log"\] = "nSGOLlI"/SHORTVAL["git-log"] = "nSGOLl"/'
+expect ALLOW "git log -I takes a value (the real guard)" "$WGUARD" "$(wg_bash 'git log -I "$x"' "$WGP")"
+expect DENY  "the table without I refuses git log -I \"\$x\" (mutant)" "$WGM" "$(wg_bash 'git log -I "$x"' "$WGP")"
+wg_list ALLOW "$WGP" <<'WGA43G'
+git show -I "$x"
+git diff -I "$x"
+git log -L "$x"
+git show -L "$x"
+git log -n "$x"
+git log -S "$x"
+git log -G "$x"
+git log -O "$x"
+git log -l "$x"
+git diff -S "$x"
+git diff -G "$x"
+git diff -O "$x"
+git diff -l "$x"
+git grep -e "$x"
+git grep -A "$x" y
+git commit -m "$x"
+git commit -F "$x"
+git commit -C "$x"
+WGA43G
+wg_list DENY "$WGP" <<'WGD43G'
+git diff -M "$x"
+git diff -C "$x"
+git diff -B "$x"
+git log -M "$x"
+WGD43G
+# Finding 4 (process substitution): <( and >( are read as $( is, one unread word in the outer command and a command of their own
+# inside. The mutant puts the old break back, which left the words after the ) as a command of their own.
+wg_mutant psub -e 's/(nx == "<" || nx == ">") \&\& substr(sk/(0) \&\& substr(sk/'
+for fc in 'cp pre-commit <(:) link/' 'cp pre-commit >(:) link/'; do
+  wg_flip "a process substitution among the words of cp: $fc" "$WGM" "$WGP" "$fc"
+done
+wg_list DENY "$WGP" <<'WGD43P'
+tee >(cat) link/pre-commit
+cp x <(echo ")") link/
+cp <(x) d/
+sort <(x)
+WGD43P
+wg_list ALLOW "$WGP" <<'WGA43P'
+cat <(echo hi)
+diff <(sort a) <(sort b)
+echo <(echo "(") > out.txt
+WGA43P
+# Finding 5 (a paren group that touches a redirect target is part of it, a glob). The mutant removes the extension and the
+# second-pass check together, since each one refuses the same routes alone.
+wg_mutant tgext -e 's#ln = tgext(s, st + ln) - st#ln = ln#' -e 's/if (substr(s, 1, 1) == "(")$/if (0)/'
+for fc in 'echo x > hooklin(k)/pre-commit' 'echo x > hooklin@(k)/pre-commit' 'echo x >> hooklin(k)/pre-commit' 'echo x > a(b|c)d'; do
+  wg_flip "a paren group in a redirect target: $fc" "$WGM" "$WGP" "$fc"
+done
+# The second-pass check alone: a command that holds a here-document with a quote, which the main scan does not read through.
+wg_mutant rrparen -e 's/if (substr(s, 1, 1) == "(")$/if (0)/'
+wg_flip "a paren group after a redirect target, read by the second pass" "$WGM" "$WGP" "cat <<E${NL}'${NL}E${NL}echo x > hooklin(k)/pre-commit${NL}# '"
+wg_list ALLOW "$WGP" <<'WGA43Q'
+(echo x > f)
+(echo x > f; echo y)
+echo x > "hooklin(k)/pre-commit"
+WGA43Q
+# Finding 6 (cp, mv, install and uniq read as getopt reads them). The mutants: the short value skip, the ambiguous long option
+# (AR_AMB), and the end of options.
+wg_mutant argshort -e 's/if (index(vl, c) == 0) continue/if (1) continue/'
+for fc in 'cp pre-commit link/ -S x' 'install pre-commit link/ -m 755'; do
+  wg_flip "a value option after the operands: $fc" "$WGM" "$WGP" "$fc"
+done
+wg_mutant argamb -e 's/else AR_AMB = 1/else AR_AMB = 0/'
+wg_flip "an abbreviated long option after the operands: cp pre-commit link/ --spa always" "$WGM" "$WGP" 'cp pre-commit link/ --spa always'
+wg_mutant argdd -e 's/{ ops = 0; continue }/{ ops = 1; continue }/'
+for fc in 'cp -- pre-commit -hl' 'mv -- pre-commit -hl' 'uniq -- src -hl' 'install -m 755 -- pre-commit -hl'; do
+  wg_flip "the words after -- are operands: $fc" "$WGM" "$WGP" "$fc"
+done
+wg_list DENY "$WGP" <<'WGD43U'
+cp pre-commit link/ --suffix x
+cp pre-commit link/ --sparse always
+uniq src link/pre-commit -c
+uniq -f 1 src link/pre-commit
+uniq -c src link/pre-commit
+uniq --zz src link/pre-commit
+WGD43U
+wg_list ALLOW "$WGP" <<'WGA43U'
+cp pre-commit src/ -S x
+cp pre-commit src/ --sparse always
+cp -t src pre-commit
+cp -- pre-commit src/
+mv a b
+install -m 755 a b
+install -d dir
+uniq a
+uniq -c a out.txt
+uniq -f 1 a out.txt
+WGA43U
+# Finding 7 (tree reads its words as tree.c does: each value letter takes the next word, in order). The mutants: a letter table
+# that lacks P, the digits after L, and the ambiguous long option.
+wg_mutant treeP -e 's/index("LPIHTo", ch) == 0/index("o", ch) == 0/'
+for fc in 'tree -Po x link/pre-commit' 'tree -IPo a b link/pre-commit'; do
+  wg_flip "tree: a value letter before o takes a word: $fc" "$WGM" "$WGP" "$fc"
+done
+wg_mutant treeL -e 's/ch == "L" \&\& substr(u, i + 1, 1) ~ \/\[0-9\]\/) {/ch == "L" \&\& 0) {/'
+wg_flip "tree: L with its digits attached takes no word: tree -L2o link/pre-commit" "$WGM" "$WGP" 'tree -L2o link/pre-commit'
+wg_mutant treeamb -e 's/else if (index(NOVAL\["tree"\], " " substr(u, 3) " ") == 0) amb = 1/else if (0) amb = 1/'
+wg_flip "tree: a long option the tables lack makes every word a target: tree --frob link/pre-commit" "$WGM" "$WGP" 'tree --frob link/pre-commit'
+wg_list DENY "$WGP" <<'WGD43T'
+tree -oP link/pre-commit x
+tree -Lo 2 link/pre-commit
+tree -I x -o link/pre-commit
+tree -L 2 -o link/pre-commit
+tree --charset x -o link/pre-commit
+WGD43T
+wg_list ALLOW "$WGP" <<'WGA43T'
+tree -L 2 src
+tree -L2 src
+tree -o out.txt src
+tree -P '*.js' src
+tree --noreport src
+tree --charset utf8 src
+tree -a -I node_modules src
+WGA43T
+# W-3: coproc NAME ( ) and time -p ( ) keep their subshell, so the cd in it is read.
+wg_mutant coproc -e 's/else if (p == 1 \&\& pcop \&\& pnwd == 1) brk = 1/else if (0) brk = 1/'
+wg_flip "coproc NAME (cd link; ...)" "$WGM" "$WGP" 'coproc X (cd link; cp /p/e pre-commit)'
+wg_mutant ptime -e 's/ || (ptime \&\& x ~ \/^-\/)) return/) return/'
+wg_flip "time -p (cd link; ...)" "$WGM" "$WGP" 'time -p (cd link; cp /p/e pre-commit)'
+wg_list DENY "$WGP" <<'WGD43C'
+time (cd link; cp /p/e pre-commit)
+coproc (cd link; cp /p/e pre-commit)
+WGD43C
+wg_list ALLOW "$WGP" <<'WGA43C'
+time cp a b
+time -p ls
+coproc X (ls)
+WGA43C
+# W-5: rename -e, -E, --eval and --expr run Perl code. The git subcommands that write a path (archive -o, checkout-index --prefix,
+# format-patch -o) stay as they are, through addpath, and are named in the header.
+wg_mutant renameperl -e 's#^\( *\)found("rename " u " runs Perl code#\1if (0) found("rename " u " runs Perl code#'
+for fc in "rename -e 's/a/b/' x" "rename -E 's/a/b/' x" "rename --eval 's/a/b/' x" "rename -ne 's/a/b/' x" "rename --expr 's/a/b/' x"; do
+  wg_flip "rename with Perl code: $fc" "$WGM" "$WGP" "$fc"
+done
+expect ALLOW "rename -n x y z passes" "$WGUARD" "$(wg_bash 'rename -n x y z' "$WGP")"
+for fc in 'git archive -o "$f" HEAD' 'git checkout-index --prefix="$p" -a' 'git format-patch -o "$d" HEAD'; do
+  expect DENY "step 4.3 W-5, an expansion in a git path option is refused by the option rule: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+done
+
+echo "== write-guard.sh: step 4.5 of mission 2026-12-22-brace-command-break (senior fix round 1, review 4.4 C-1, C-2, W-1 to W-4)"
+# C-1 is tested with the finding 2 mutants of step 4.3 above (optwin, xoptwin, ambwin, ambwingit, xambwin, ambdd).
+# W-1: a quote in a here-document body hid the text after the body from the main scan. The second scan reads the command with
+# every body emptied (hdbodies). Each case runs cp or a rule 4 assignment after such a body; the mutant hdscan drops the
+# second scan. Labels are numbered, since the commands hold newlines.
+WGTAB="$(printf '\t')"
+WGHQ="cat <<E${NL}'${NL}E${NL}"
+wg_mutant hdscan -e 's/^    if (HDANY) scan(hdt)$/    if (0) scan(hdt)/'
+wgi=0
+for fc in "${WGHQ}cp x link/pre-commit${NL}# '" "${WGHQ}GIT_EDITOR=x git commit${NL}# '" \
+          "git commit -m \"\$(cat <<'EOF'${NL}a \"${NL}EOF${NL})\"${NL}cp x link/pre-commit${NL}echo \"${NL}\"" \
+          "cat <<\\E${NL}'${NL}E${NL}cp x link/pre-commit${NL}# '" "x=\$(cat <<E${NL}'${NL}E${NL}); cp x link/pre-commit # '" \
+          "cat <<E \"${NL}E${NL}\"${NL}'${NL}E${NL}cp x link/pre-commit${NL}# '"; do
+  wgi=$((wgi + 1))
+  wg_flip "review 4.4 W-1, text after a here-document body with one quote ($wgi)" "$WGM" "$WGP" "$fc"
+done
+# Step 4.7 (review 4.6 C-1): a << inside quoted text is no longer passed over: it fails closed (mutant hdcount, below).
+expect_reason "over-refusal pinned (step 4.7): a << inside quotes before a here-document" "$WGUARD" "$(wg_bash "echo '<<X'${NL}cat <<E${NL}X${NL}'${NL}E${NL}cp x link/pre-commit${NL}# '" "$WGP")" "could not follow its quotes, substitutions or delimiter"
+# Two here-documents on one line: the second body starts after the first delimiter line (mutant hdchain reads only the last).
+wg_mutant hdchain -e 's/for (k = 1; k <= pn; k++) {$/for (k = pn; k <= pn; k++) {/'
+wg_flip "review 4.4 W-1, two here-documents on one line (cat <<A <<B)" "$WGM" "$WGP" "cat <<A <<B${NL}B${NL}'${NL}A${NL}B${NL}cp x link/pre-commit${NL}# '"
+# <<- strips leading tabs from the body and the delimiter line (mutant hdtab compares without stripping). Since step 4.7 a body
+# with no delimiter line is refused, so the case ends the mutant's body at a later untabbed E, after the cp the shell runs.
+wg_mutant hdtab -e 's/if (PTB\[k\]) sub/if (0) sub/'
+wg_flip "review 4.4 W-1, <<- with a tab before the delimiter" "$WGM" "$WGP" "cat <<-E${NL}${WGTAB}'${NL}${WGTAB}E${NL}cp x link/pre-commit${NL}E${NL}# '"
+# << inside $(( )) is a shift, not a here-document. Since step 4.7 a newline inside another frame while a here-document waits
+# is refused, so the R frame is shown by a pass: the real guard reads $(( over two lines as arithmetic and passes; mutant
+# hdarith reads $(( as $( and ( and refuses it, the newline being inside its $( ).
+wg_mutant hdarith -e 's/^    if (ch == "\$" \&\& nx == "(" \&\& substr(c, i + 2, 1) == "(") { sp++; FT\[sp\] = "R"/    if (0) { sp++; FT[sp] = "R"/'
+expect ALLOW "review 4.4 W-1, \$(( )) over two lines with a here-document waiting (real guard)" "$WGUARD" "$(wg_bash "cat <<E \$((1 +${NL}2))${NL}x${NL}E" "$WGP")"
+expect DENY  "the same with \$(( read as \$( (mutant hdarith)" "$WGM" "$(wg_bash "cat <<E \$((1 +${NL}2))${NL}x${NL}E" "$WGP")"
+# A command the reader cannot follow to its end is refused (mutant hdbad), whatever HDANY is (step 4.7, review 4.6 C-1).
+# Over-refusal pinned: a delimiter never reached inside a quoted $( ) (bash fails on it too).
+wg_mutant hdbad -e 's/^    if (HDBAD)$/    if (0)/'
+wg_flip "review 4.4 W-1, a here-document delimiter the reader cannot read (a quoted delimiter over two lines)" "$WGM" "$WGP" "cat <<\"E${NL}x\""
+expect_reason "over-refusal pinned: a delimiter never reached inside a quoted \$( )" "$WGUARD" "$(wg_bash "git commit -m \"\$(cat <<'EOF'${NL}body${NL})\"" "$WGP")" "could not follow its quotes, substitutions or delimiter"
+# The second pass applies the target rule to a redirect it alone reads (mutant rrwdyn drops it).
+wg_mutant rrwdyn -e 's/if (m != "" \&\& !devsink(m) \&\& !inb \&\& substr(m, 1, 1) != "~" \&\& wdyn(m))/if (0)/'
+for fc in 'echo "$(echo x > "$_")"' 'echo "$(echo x > link*/pre-commit)"' 'echo hooklink/pre-commit; echo "$(echo x >> "$_")"'; do
+  wg_flip "review 4.4 W-1, the second pass refuses a redirect to an expansion or a glob: $fc" "$WGM" "$WGP" "$fc"
+done
+# Its two exceptions: a here-document body line (mutant rrinb drops it, and a commit or pull request body is refused), and a
+# ~ target (mutant rrtilde drops it).
+wg_mutant rrinb -e 's/ \&\& !inb \&\& / \&\& /'
+for fc in "git commit -m \"\$(cat <<'EOF'${NL}fix: the > \$out case${NL}EOF${NL})\"" \
+          "gh pr create --title t --body \"\$(cat <<'EOF'${NL}## Summary${NL}> *Note*: read it${NL}EOF${NL})\""; do
+  expect ALLOW "a here-document body line is data for the second pass (real guard)" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  expect DENY  "the same body line is a redirect without the body exception (mutant rrinb)" "$WGM" "$(wg_bash "$fc" "$WGP")"
+done
+wg_mutant rrtilde -e 's/ \&\& substr(m, 1, 1) != "~" \&\& wdyn(m))/ \&\& wdyn(m))/'
+expect ALLOW "accepted (2026-12-16, confirmed 2026-12-23 06:10 UTC): a ~ target only the second pass reads" "$WGUARD" "$(wg_bash 'echo "$(echo x > ~/$f)"' "$WGP")"
+expect DENY  "without the ~ exception the same target is refused (mutant rrtilde)" "$WGM" "$(wg_bash 'echo "$(echo x > ~/$f)"' "$WGP")"
+expect_reason "the second-pass refusal says why" "$WGUARD" "$(wg_bash 'echo "$(echo x > "$_")"' "$WGP")" "only the second pass reads"
+# What W-1 leaves alone: the usual commit and pull request forms, a body with quotes, and a file body. Each is one command
+# with newlines, so each is its own expect (wg_list reads one command per line).
+for fc in "git commit -m \"\$(cat <<'EOF'${NL}fix(write-guard): close the route${NL}${NL}Body text with a > b and cp a b and [x](y) and it's.${NL}${NL}Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>${NL}EOF${NL})\"" \
+          "gh pr create --title \"x\" --body \"\$(cat <<'EOF'${NL}## Summary${NL}- one: \`cp a b\`, it's [link](https://example.com/a)${NL}EOF${NL})\"" \
+          'git commit -F /tmp/msg.txt' 'gh pr create --title "x" --body-file /tmp/body.md' \
+          "cat > notes.md <<'EOF'${NL}It's done${NL}EOF" 'echo "it'"'"'s $(pwd)"'; do
+  expect ALLOW "review 4.4 W-1 leaves the usual forms alone: $(printf '%s' "$fc" | head -n 1)" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+done
+# Over-refusal pinned (header, THE SECOND PASS): a > and an expansion inside quoted text of a command read only in part.
+expect_reason "over-refusal pinned: git commit -m \"a -> \$b\" -m \"\$(date)\"" "$WGUARD" "$(wg_bash 'git commit -m "a -> $b" -m "$(date)"' "$WGP")" "only the second pass reads"
+
+# C-2 (operator decision of 2026-12-23 05:37 UTC, fail closed): the option variables. goptw drops the rule on a word that names one;
+# goptenv also takes them out of the rule 4 list, so an assignment passes too.
+wg_mutant goptw -e 's/^      if (w\[i3\] != "" \&\& goptword(w\[i3\])) found/      if (0) found/'
+# Step 4.7: set -o posix is refused by its own rule now (posv, below), so the second case declares the name instead; and
+# SYSTEM_WGETRC (review 4.6 W-2) is one of the names.
+for fc in 'export POSIXLY_CORRECT; cp pre-commit -hl' 'declare -x POSIXLY_CORRECT; cp pre-commit -hl' 'echo POSIXLY_CORRECT' \
+          'grep -rn POSIXLY_CORRECT src' 'echo SYSTEM_WGETRC'; do
+  wg_flip "review 4.4 C-2, a word that names an option variable: $fc" "$WGM" "$WGP" "$fc"
+done
+wg_mutant goptenv -e 's/^      if (w\[i3\] != "" \&\& goptword(w\[i3\])) found/      if (0) found/' \
+                  -e 's/for (k in a) { GOPTENV\[a\[k\]\] = 1; BADENV\[a\[k\]\] = 1 }/for (k in a) GOPTENV[a[k]] = 1/'
+for fc in 'POSIXLY_CORRECT=1 cp pre-commit -hl' 'env POSIXLY_CORRECT=1 cp pre-commit -hl' 'export POSIXLY_CORRECT=1; cp pre-commit -hl' \
+          'POSIXLY_CORRECT=1 uniq src -hl' 'POSIX_ME_HARDER=1 rsync src -hl' 'TAR_OPTIONS=-xf tar -tf a.tar' \
+          'SYSTEM_WGETRC=/tmp/w wget http://x'; do
+  wg_flip "review 4.4 C-2, an option variable assigned: $fc" "$WGM" "$WGP" "$fc"
+done
+expect_reason "the option-variable refusal says why" "$WGUARD" "$(wg_bash 'POSIXLY_CORRECT=1 cp pre-commit -hl' "$WGP")" "changes how a command reads its words"
+expect ALLOW "a quoted message that mentions the name among other words passes" "$WGUARD" "$(wg_bash 'git commit -m "honour POSIXLY_CORRECT in the test"' "$WGP")"
+# A setter whose name the guard does not read, next to a command that reads options (mutant gsetter). The arithmetic forms are
+# the named over-refusals.
+wg_mutant_raw gsetter -e 's/^  if (nsetter \&\& goptcmd)$/  if (0)/'
+for fc in 'export "$v"; cp pre-commit -hl' 'n=$((n + 1)); cp a b' '[[ $n -gt 0 ]] && cp a b' 'cp a b; echo $(( 2 + 2 ))' 'eval "$x"; cp a b'; do
+  wg_flip "review 4.4 C-2, an unread setter next to an option-reading command: $fc" "$WGM" "$WGP" "$fc"
+done
+expect ALLOW "an unread setter with no option-reading command passes: echo \$(( 2 + 2 ))" "$WGUARD" "$(wg_bash 'echo $(( 2 + 2 ))' "$WGP")"
+# A process substitution standing as a command word is a /dev/fd path, not a builtin, so it is no setter (mutant psubset counts
+# it again, and diff <(sort a) <(sort b), which runs sort, is refused).
+wg_mutant_raw psubset -e 's/if (w\[j\] != "\$\\007") setany(/setany(/'
+for fc in 'diff <(sort a) <(sort b)' 'comm -12 <(sort a) <(sort b)'; do
+  expect ALLOW "a process substitution is no setter (real guard): $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  expect DENY  "counted as a setter (mutant psubset), the same call is refused: $fc" "$WGM" "$(wg_bash "$fc" "$WGP")"
+done
+expect DENY "a command substitution as a command word is still a setter next to cp: \$(printf export) x; cp a b" "$WGUARD" "$(wg_bash '$(printf export) x; cp a b' "$WGP")"
+# The guard itself runs with POSIXLY_CORRECT or POSIX_ME_HARDER set (mutant goptset ignores it).
+wg_mutant goptset -e 's/GOPTSET = (("POSIXLY_CORRECT" in ENVIRON) || ("POSIX_ME_HARDER" in ENVIRON))/GOPTSET = 0/'
+WGGS45="$WGM"
+POSIXLY_CORRECT=1; export POSIXLY_CORRECT
+for fc in 'cp pre-commit -hl' 'uniq src -hl' 'mv a -hl'; do
+  wg_flip "review 4.4 C-2, the guard runs with POSIXLY_CORRECT set: $fc" "$WGGS45" "$WGP" "$fc"
+done
+expect ALLOW "with POSIXLY_CORRECT set, options before the first operand pass: cp -a pre-commit x" "$WGUARD" "$(wg_bash 'cp -a pre-commit x' "$WGP")"
+unset POSIXLY_CORRECT
+POSIX_ME_HARDER=1; export POSIX_ME_HARDER
+wg_flip "review 4.4 C-2, the guard runs with POSIX_ME_HARDER set: cp pre-commit -hl" "$WGGS45" "$WGP" 'cp pre-commit -hl'
+unset POSIX_ME_HARDER
+expect ALLOW "without the variables, cp pre-commit -hl reads -hl as options" "$WGUARD" "$(wg_bash 'cp pre-commit -hl' "$WGP")"
+
+echo "== write-guard.sh: step 4.7 of mission 2026-12-22-brace-command-break (senior fix round 2, review 4.6 C-1, C-2, W-2, S-1)"
+# C-1: hdbodies fails closed (HDBAD) wherever it may be out of step with the shell, and HDBAD refuses whatever HDANY is (mutant
+# hdbad above). Each path has its own mutant; each flip is refused by the real guard and the base mutant and passes with that
+# path deleted. The routes of review 4.6 first: a delimiter cut at the ( of a $( ), and a body with no delimiter line.
+expect DENY  "review 4.6 C-1, a delimiter holding \$( ) (the reviewer's route)" "$WGUARD" "$(wg_bash "cat <<E\$(x)${NL}'${NL}E\$(x)${NL}cp x link/pre-commit${NL}# '" "$WGP")"
+wg_mutant hdsafe -e 's#if (e || d !~ /^\[A-Za-z0-9_.,:+=@%-\]+\$/ || substr(c, j, 1) == "(") HDBAD = 1#if (e) HDBAD = 1#'
+wg_flip "review 4.6 C-1, a delimiter that is not plain text (\$'E')" "$WGM" "$WGP" "cat <<\$'E'${NL}'${NL}E${NL}cp x link/pre-commit${NL}\$E${NL}# '"
+wg_mutant hdend -e 's/^        if (!ended) HDBAD = 1$/        if (0) HDBAD = 1/'
+wg_flip "review 4.6 C-1, a body with no delimiter line" "$WGM" "$WGP" "cat <<E${NL}'${NL}cp x link/pre-commit${NL}# '"
+# The new route of step 4.7: with no part of the delimiter quoted, bash removes a backslash and newline from a body line before
+# it compares the line with the delimiter (make_cmd.c, make_here_document, read_secondary_line (delim_unquoted); parse.y,
+# read_a_line), so E\ and an empty line end the body, and the cp after them runs. A quoted delimiter keeps the backslash.
+wg_mutant hdbs -e 's#if (!PQ\[k\] && lt ~ #if (0 \&\& lt ~ #'
+wg_flip "step 4.7, an unquoted body line that ends in a backslash (bash joins it with the next)" "$WGM" "$WGP" "cat <<E${NL}'${NL}E\\${NL}${NL}cp x link/pre-commit${NL}E${NL}# '"
+expect ALLOW "a quoted delimiter: a body line ending in a backslash passes" "$WGUARD" "$(wg_bash "cat <<'E'${NL}x\\${NL}E" "$WGP")"
+# The frame of a here-document: closed before its newline (hdframe1), or its newline inside another frame (hdframe2).
+wg_mutant hdframe1 -e 's/^    if (pn > 0 \&\& sp < pmax) HDBAD = 1$/    if (0) HDBAD = 1/'
+wg_flip "review 4.6 C-1, a here-document still waiting when its \$( ) closes" "$WGM" "$WGP" "echo \$(cat <<E) '${NL}cp x link/pre-commit${NL}E${NL}# '"
+wg_mutant hdframe2 -e 's/for (k = 1; k <= pn; k++) if (PSP\[k\] != sp) HDBAD = 1/for (k = 1; k <= pn; k++) if (0) HDBAD = 1/'
+wg_flip "review 4.6 C-1, the newline after << inside another frame" "$WGM" "$WGP" "cat <<E \"\$(echo${NL}E${NL})\""
+# case inside $( ): its ) patterns end the frame early for the reader (review 4.6 C-1, named in the old header as not closed).
+wg_mutant hdcase -e 's/^    if (ch == "c" \&\& substr(c, i, 4) == "case"/    if (0 \&\& substr(c, i, 4) == "case"/'
+wg_flip "review 4.6 C-1, case inside \$( )" "$WGM" "$WGP" "echo \$(case a in a) echo;; esac); cat <<E${NL}x${NL}E"
+# Inside $( ) an older bash ends a body at the delimiter followed by a ).
+wg_mutant hdeofp -e 's/if (sp > 1 \&\& substr(lt, 1, length(PDL\[k\]) + 1)/if (0 \&\& substr(lt, 1, length(PDL[k]) + 1)/'
+wg_flip "step 4.7, a body line of the delimiter and a ) inside \$( )" "$WGM" "$WGP" "echo \"\$(cat <<E${NL}E)${NL}x${NL}E${NL})\""
+# A # where the shell may or may not start a comment: after ), after a ( that touches a word, after a backslash and newline.
+wg_mutant hdhashop -e 's#^      if (pv ~ /\[)<>\]/) { HDBAD = 1; continue }$#      x = 1#'
+wg_flip "step 4.7, a # right after )" "$WGM" "$WGP" "(echo)#x <<E${NL}x${NL}E"
+wg_mutant hdhashparen -e 's#if (i - 2 == esc || #if (0 \&\& #'
+wg_flip "step 4.7, a # after a ( that touches a word" "$WGM" "$WGP" "echo x(#y)${NL}cat <<E${NL}x${NL}E"
+wg_mutant hdhashnl -e 's|if (substr(c, i + 2, 1) == "#") HDBAD = 1|x = 1|'
+wg_flip "step 4.7, a # after a backslash and newline" "$WGM" "$WGP" "echo \\${NL}# x <<E${NL}x${NL}E"
+# Backticks holding a quote or a << (POSIX leaves their end undefined), a { or a quote the reader does not follow inside ${ },
+# $(( closed by a single ), a # after a blank in arithmetic, and $[ ].
+wg_mutant hdbq -e 's/if (t == "B" \&\& (ch == "\\047"/if (0 \&\& (ch == "\\047"/'
+wg_flip "step 4.7, a quote inside backticks" "$WGM" "$WGP" "echo \`echo \"x\"\`; cat <<E${NL}x${NL}E"
+wg_mutant hdebrace -e 's/if (t == "E" \&\& ch == "{") HDBAD = 1/if (0) HDBAD = 1/'
+wg_flip "step 4.7, a { inside \${ }" "$WGM" "$WGP" "echo \${x:-{a}}; cat <<E${NL}x${NL}E"
+wg_mutant hdeq -e 's/if (t == "E" \&\& ch == "\\047" \&\& FT\[sp - 1\] == "D") HDBAD = 1/if (0) HDBAD = 1/'
+wg_flip "step 4.7, a single quote in \${ } within double quotes" "$WGM" "$WGP" "echo \"\${x#'a'}\"; cat <<E${NL}x${NL}E"
+wg_mutant hdrclose -e 's/if (nx == ")") i++; else HDBAD = 1; sp--/if (nx == ")") i++; sp--/'
+wg_flip "step 4.7, \$(( closed by a single )" "$WGM" "$WGP" "echo \$(( (1) ) ); cat <<E${NL}x${NL}E"
+wg_mutant hdrhash -e 's/if (ch == "#" \&\& substr(c, i - 1, 1)/if (0 \&\& substr(c, i - 1, 1)/'
+wg_flip "step 4.7, a # after a blank in arithmetic" "$WGM" "$WGP" "echo \$(( 2 # 3 )); cat <<E${NL}x${NL}E"
+wg_mutant hdold -e 's/if (ch == "\$" \&\& nx == "\[") HDBAD = 1/if (0) HDBAD = 1/'
+wg_flip "step 4.7, \$[ ] arithmetic" "$WGM" "$WGP" "echo \$[1]; cat <<E${NL}x${NL}E"
+# Every << left outside the bodies must be one the reader took for a here-document (review 4.6 C-1: a << in a comment, in
+# quotes, or with no here-document recorded).
+wg_mutant hdcount -e 's/if (hdcount(out) != HDANY) HDBAD = 1/if (0) HDBAD = 1/'
+wg_flip "review 4.6 C-1, a << read as quoted text, next to a here-document" "$WGM" "$WGP" "echo \"a << b\"; cat <<E${NL}x${NL}E"
+wg_flip "review 4.6 C-1, a << read as quoted text, no here-document" "$WGM" "$WGP" 'echo "a << b" $(date)'
+# A frame left open at the end (this path had no mutant before step 4.7).
+wg_mutant hdopen -e 's/^  if (sp != 1) HDBAD = 1$/  x = 1/'
+wg_flip "step 4.7, a quote left open after the body" "$WGM" "$WGP" "cat <<E${NL}x${NL}E${NL}echo '"
+# The over-refusals of C-1, named in the header and pinned by reason.
+for fc in 'echo $((1 << 2))' "cat <<E\$x${NL}x${NL}E\$x" "cat > build.sh <<EOF${NL}make \\${NL}  all${NL}EOF"; do
+  expect_reason "over-refusal pinned (step 4.7): $(printf '%s' "$fc" | head -n 1)" "$WGUARD" "$(wg_bash "$fc" "$WGP")" "could not follow its quotes, substitutions or delimiter"
+done
+expect ALLOW "a quoted delimiter passes where the unquoted one is refused: cat > build.sh <<'EOF'" "$WGUARD" "$(wg_bash "cat > build.sh <<'EOF'${NL}make \\${NL}  all${NL}EOF" "$WGP")"
+expect ALLOW "case in a quoted here-document body is data: echo \"\$(cat <<'EOF' ...)\"" "$WGUARD" "$(wg_bash "echo \"\$(cat <<'EOF'${NL}case x in a) echo a;; esac${NL}EOF${NL})\"" "$WGP")"
+
+# C-2 (review 4.6): set -o posix binds POSIXLY_CORRECT (bash builtins/set.def, set_posix_mode), and set -a exports that
+# binding (variables.c, bind_variable_internal, mark_modified_vars), so cp reads its words the POSIXLY_CORRECT way with no name
+# in the text. A set, shopt, setopt or unsetopt word that holds posix, or an expansion where an option could be, next to an
+# option-reading command is refused (mutant posv).
+wg_mutant posv -e 's/^  if (posvwhy != "" \&\& goptcmd)$/  if (0)/'
+for fc in 'set -a; set -o posix; cp pre-commit -hl' 'set -o allexport; set -o posix; cp pre-commit -hl' \
+          'shopt -o -s posix; cp pre-commit -hl' 'set -o "$o"; cp a b'; do
+  wg_flip "review 4.6 C-2, the posix option next to an option-reading command: $fc" "$WGM" "$WGP" "$fc"
+done
+expect_reason "the posix refusal says why" "$WGUARD" "$(wg_bash 'set -a; set -o posix; cp pre-commit -hl' "$WGP")" "may turn on the bash posix option"
+expect_reason "over-refusal pinned (step 4.7): set -- posix; cp a b" "$WGUARD" "$(wg_bash 'set -- posix; cp a b' "$WGP")" "may turn on the bash posix option"
+for fc in 'set -euo pipefail; cp a b' 'set -e; cp a b' 'set -- "$@"; cp a b' 'set -o posix; ls'; do
+  expect ALLOW "step 4.7 passes: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+done
+
+# Review 4.6 S-1: wg_sed_each reports FAIL for an expression that matches nothing. Each call runs in a command substitution, a
+# subshell, so the PASS and FAIL counts it changes stay there; only its output is read here.
+wgse="$(wg_sed_each selftest1 -e 's/^NO SUCH LINE IN THE GUARD, STEP 4.7$/x/')"
+case "$wgse" in
+  *"FAIL  mutant selftest1: sed expression 1 "*"matches nothing"*) PASS=$((PASS + 1)); printf 'ok    wg_sed_each reports FAIL for an expression that matches nothing\n' ;;
+  *) FAIL=$((FAIL + 1)); printf 'FAIL  wg_sed_each did not report an expression that matches nothing: %s\n' "$wgse" ;;
+esac
+wgse="$(wg_sed_each selftest2 -e 's/^  if (sp != 1) HDBAD = 1$/  x = 1/' -e 's/^NO SUCH LINE IN THE GUARD, STEP 4.7$/x/')"
+case "$wgse" in
+  *"sed expression 1 "*) FAIL=$((FAIL + 1)); printf 'FAIL  wg_sed_each named the expression that matches: %s\n' "$wgse" ;;
+  *"FAIL  mutant selftest2: sed expression 2 "*"matches nothing"*) PASS=$((PASS + 1)); printf 'ok    wg_sed_each names the one expression of two that matches nothing\n' ;;
+  *) FAIL=$((FAIL + 1)); printf 'FAIL  wg_sed_each did not report the second expression: %s\n' "$wgse" ;;
+esac
+wgse="$(wg_sed_each selftest3 -e 's/^  if (sp != 1) HDBAD = 1$/  x = 1/')"
+case "$wgse" in
+  "ok    mutant selftest3: each of its 1 sed expressions matches") PASS=$((PASS + 1)); printf 'ok    wg_sed_each passes an expression that matches\n' ;;
+  *) FAIL=$((FAIL + 1)); printf 'FAIL  wg_sed_each did not pass an expression that matches: %s\n' "$wgse" ;;
+esac
+wgse="$(wg_sed_each selftest4 -n)"
+case "$wgse" in
+  *"FAIL  mutant selftest4: argument -n is not -e EXPR"*) PASS=$((PASS + 1)); printf 'ok    wg_sed_each reports an argument that is not -e EXPR\n' ;;
+  *) FAIL=$((FAIL + 1)); printf 'FAIL  wg_sed_each did not report an argument that is not -e EXPR: %s\n' "$wgse" ;;
+esac
+
 echo "== write-guard.sh: header claims checked by probe (step 2.9, review 2.8 W-1 and C-3)"
 # Accepted by the operator (2026-12-15, CDPATH; 2026-12-16, C-3). Pinned as ALLOW so the header and the code agree; a
 # change that closes either route makes these fail, and the header is updated with it.
 expect ALLOW "accepted: CDPATH=/p/.git cd hooks is not refused"  "$WGUARD" "$(wg_bash 'CDPATH=/p/.git cd hooks' "$TLC3")"
 expect_reason "a name setter next to a relative cd is refused, CDPATH included" "$WGUARD" "$(wg_bash 'v=CDPATH; read "$v" < f; cd hooks' "$TLC3")" "a relative cd (cd hooks)"
-expect ALLOW "accepted: a ~ redirect found only by the second pass, next to a name setter" "$WGUARD" "$(wg_bash "read \"\$v\" < f; cat <<E${NL}'${NL}E${NL}echo x > ~/pre-commit${NL}# '" "$TLC3")"
+# Step 4.5 (review 4.4 W-1): a ~ redirect after a here-document body is read by the second scan and recorded as a resolved ~
+# word, so next to a name setter it is refused now. The accepted part (confirmed by the operator on 2026-12-23 06:10 UTC to
+# cover only the ~ target) is a ~ target found only by the raw redirect pass, as inside a $( ) within double quotes.
+expect DENY  "step 4.5: a ~ redirect after a here-document body, next to a name setter, is read and refused" "$WGUARD" "$(wg_bash "read \"\$v\" < f; cat <<E${NL}'${NL}E${NL}echo x > ~/pre-commit${NL}# '" "$TLC3")"
+expect ALLOW "accepted: a ~ redirect found only by the raw redirect pass, next to a name setter" "$WGUARD" "$(wg_bash 'read "$v" < f; echo "$(echo x > ~/pre-commit)"' "$TLC3")"
 expect DENY  "control: the same redirect read by the main scan is refused" "$WGUARD" "$(wg_bash 'read "$v" < f; echo x > ~/pre-commit' "$TLC3")"
 
 echo "== orchestrator-guard.sh and write-guard.sh on the same curl command (N2): the QA reachability check passes both"
@@ -5793,7 +6491,9 @@ wg_flip "a heredoc in a command naming .git"  "$WGM" "$WGP" 'cat <<EOF > .git/ho
 wg_mutant xargs -e 's/if (name0 == "xargs"/if (0 \&\& name0 == "xargs"/'
 wg_flip "xargs touch fed .git paths"          "$WGM" "$WGP" 'echo .git/hooks/pre-push | xargs touch'
 wg_mutant dynword -e 's/if (trig != "" && (dynword(raw) || globword(raw)))/if (0)/'
-wg_flip "cp to an expansion in a command naming .git" "$WGM" "$WGP" 'cat .git/HEAD; cp x $D'
+# cp -- ...: step 3 refuses an unquoted expansion before -- for cp as well, so the control puts -- before the words and
+# keeps the rule under test (the expansion in a command that names .git) as the only refusal.
+wg_flip "cp to an expansion in a command naming .git" "$WGM" "$WGP" 'cat .git/HEAD; cp -- x $D'
 wg_mutant globtrig -e 's/if (glob_names_git(txt)) return/if (0) return/'
 wg_flip "cp into a glob that matches .git"    "$WGM" "$WGP" 'cp x .g*/hooks/pre-commit'
 wg_flip "cp into a character-set glob for .git" "$WGM" "$WGP" 'cp x .[g]it/hooks/pre-commit'
@@ -5826,16 +6526,17 @@ wg_mutant runnercwd -e 's/if (inside && runner_seen)/if (0)/' -e 's/if (trig != 
 wg_flip "sh with the cwd in .git/hooks"       "$WGM" "$WGP/.git/hooks" 'sh x'
 wg_flip "python3 with the cwd in .git"        "$WGM" "$WGP/.git" 'python3 x.py'
 # -t and --target-directory: the target directory named by an option.
-wg_mutant topt -e 's#cluster(u, "t", TOTH\[name\])#CA_FOUND = 0#'
+# Step 4.3: the -t letter is read in argread (a SHORTVAL letter that names the target for cp, mv and install). The mutant reads it
+# as any other value letter, so its value is skipped and judged by no rule.
+wg_mutant topt -e 's#if (c == "t" \&\& (name in TOPT)) {#if (0) {#'
 wg_flip "cp -t .git/hooks"                    "$WGM" "$WGP" 'cp -t .git/hooks x'
 wg_flip "cp -t.git/hooks (attached)"          "$WGM" "$WGP" 'cp -t.git/hooks x'
 wg_flip "cp -rt.git/hooks (in a cluster)"     "$WGM" "$WGP" 'cp -rt.git/hooks x'
-# mv is refused by a second rule as well: with -t unread, .git/hooks is read as an mv source, and an mv source in .git is
-# refused (senior fix round 1). So the mutant still refuses it, and the mv source rule has its own controls below.
-expect DENY  "real guard refuses: mv -t .git/hooks"                                    "$WGUARD" "$(wg_bash 'mv -t .git/hooks x' "$WGP")"
-expect DENY  "-t rule deleted, mv -t .git/hooks is still refused (the mv source rule)" "$WGM" "$(wg_bash 'mv -t .git/hooks x' "$WGP")"
+# mv was refused by a second rule before step 4.3: with -t unread, .git/hooks was read as an mv source. argread removes the -t
+# value from the operands now, so the mutant lets mv -t .git/hooks x pass, and the flip is a plain flip.
+wg_flip "mv -t .git/hooks"                    "$WGM" "$WGP" 'mv -t .git/hooks x'
 wg_flip "install -t .git/hooks"               "$WGM" "$WGP" 'install -t .git/hooks x'
-wg_mutant longt -e 's#if (longopt(u, "target-directory") && length(u) >= 3) {#if (0) {#'
+wg_mutant longt -e 's#if ((name in TOPT) \&\& longopt(u, "target-directory") \&\& length(u) >= 3) {#if (0) {#'
 wg_flip "cp --target-directory=.git/hooks"    "$WGM" "$WGP" 'cp --target-directory=.git/hooks x'
 wg_flip "cp --target-directory .git/hooks"    "$WGM" "$WGP" 'cp --target-directory .git/hooks x'
 wg_flip "cp --target-dir=.git/hooks (abbreviation)" "$WGM" "$WGP" 'cp --target-dir=.git/hooks x'
@@ -5848,11 +6549,12 @@ wg_mutant newline -e 's/found("a write target holds a newline/x = ("a write targ
 expect DENY  "real guard refuses: a write target that holds a newline" "$WGUARD" "$(wg_bash "$(printf 'cp x "a\nb"')" "$WGP")"
 expect ALLOW "rule deleted, the same call passes: a write target that holds a newline" "$WGM" "$(wg_bash "$(printf 'cp x "a\nb"')" "$WGP")"
 # sort, tree and uniq, the pre-allowed commands that write only through an option.
-wg_mutant sorttree -e 's#if (name == "sort" || name == "tree") {#if (0) {#'
+wg_mutant sortout -e 's#if (longopt(u, "output") \&\& length(u) >= 3) {#if (0) {#' -e 's#cluster(u, "o", "ktST")#CA_FOUND = 0#'
 wg_flip "sort -o .git/config"                 "$WGM" "$WGP" 'sort -o .git/config x'
 wg_flip "sort -o.git/config (attached)"       "$WGM" "$WGP" 'sort -o.git/config x'
 wg_flip "sort --output=.git/config"           "$WGM" "$WGP" 'sort --output=.git/config x'
 wg_flip "sort -o through a symlink"           "$WGM" "$WGP" 'sort -o link/pre-commit x'
+wg_mutant treeout -e 's#if (name == "tree") treeout(w, cc + 1, nw)#if (0) treeout(w, cc + 1, nw)#'
 wg_flip "tree -o .git/hooks/pre-commit"       "$WGM" "$WGP" 'tree -o .git/hooks/pre-commit'
 wg_mutant uniq -e 's#if (name == "uniq") {#if (0) {#'
 wg_flip "uniq IN .git/config"                 "$WGM" "$WGP" 'uniq a .git/config'
@@ -5880,9 +6582,10 @@ wg_flip "env -iS into .git"                   "$WGM" "$WGP" "env -iS 'cp x .git/
 wg_flip "env -S through a symlink"            "$WGM" "$WGP" "env -S 'cp x link/pre-commit'"
 # A request for a git directory triggers the scanner.
 wg_mutant gitpath -e 's#if (tl ~ /--(absolute-)?git-(dir|path|common-dir)|git_dir|git_common_dir/) return#if (0) return#'
-wg_flip "cp into rev-parse --git-path"        "$WGM" "$WGP" 'cp x $(git rev-parse --git-path hooks)/pre-commit'
-wg_flip "cp into rev-parse --git-dir"         "$WGM" "$WGP" 'cp x $(git rev-parse --git-dir)/hooks/y'
-wg_flip "cp into \$GIT_DIR"                   "$WGM" "$WGP" 'cp x $GIT_DIR/hooks/y'
+# cp -- (step 3): see the dynword control above; the options rule would refuse these three too without --.
+wg_flip "cp into rev-parse --git-path"        "$WGM" "$WGP" 'cp -- x $(git rev-parse --git-path hooks)/pre-commit'
+wg_flip "cp into rev-parse --git-dir"         "$WGM" "$WGP" 'cp -- x $(git rev-parse --git-dir)/hooks/y'
+wg_flip "cp into \$GIT_DIR"                   "$WGM" "$WGP" 'cp -- x $GIT_DIR/hooks/y'
 wg_flip "redirect into \$GIT_DIR"             "$WGM" "$WGP" 'echo x > $GIT_DIR/config'
 # Aliases and GIT_CONFIG_ variables.
 wg_mutant alias -e 's#if (v ~ /^(-c|--config-env=)?alias\\./)#if (0)#'
@@ -6102,7 +6805,9 @@ wg_flip "subshell after cd into a symlink"    "$WGM" "$WGP" 'cd link && (cp x pr
 wg_mutant trailblank -e 's#sub(/\[ \\t\]+\$/, "", seg\[si\])#x = 1#'
 wg_flip "cp to a symlink with a trailing 2>/dev/null" "$WGM" "$WGP" 'cp x link/pre-commit 2>/dev/null'
 wg_flip "cp to a symlink with a trailing comment"     "$WGM" "$WGP" 'cp x link/pre-commit # note'
-wg_mutant rawredir -e 's#if (unread && trig == "") rawredirs()#x = 1#'
+# Since step 4.5 (review 4.4 W-1) the second scan reads the text after a here-document body as well, so the mutant deletes both
+# the second scan and the raw redirect pass.
+wg_mutant rawredir -e 's#^    rawredirs()$#    x = 1#' -e 's/^    if (HDANY) scan(hdt)$/    if (0) scan(hdt)/'
 # A heredoc body with an apostrophe makes the main scan read a quote that the shell does not, which swallows the redirect.
 wg_flip "an apostrophe in a heredoc body hides a redirect from the main scan" "$WGM" "$WGP" "$(printf "cat <<EOF\nit's\nEOF\necho x > link/pre-commit\necho 'a'")"
 
@@ -6121,10 +6826,12 @@ expect ALLOW "a benign 200 KB command passes through the size gate"             
 expect DENY  "gate deleted, the scanner cap refuses the same benign 200 KB command" "$WGM" "$(wg_bigjson "$WGBIGD/c2.txt" "$WGP")"
 # CR2: abbreviations of options the guard reads, down to three characters.
 wg_mutant abbr -e 's#longopt(u, "target-directory") && length(u) >= 3#longopt(u, "target-directory") \&\& length(u) >= 4#' -e 's#longopt(u, "output") && length(u) >= 3#longopt(u, "output") \&\& length(u) >= 4#'
-wg_flip "cp --t .git config"                  "$WGM" "$WGP" 'cp --t .git config'
-# As for mv -t above: with --t unread, .git is an mv source, which the mv source rule refuses.
+# Step 4.3: with --t unread as an abbreviation, argread reads it as a long option in neither list, so every word is judged as a
+# target (AR_AMB) and .git is refused all the same. The abbreviation rule cannot be isolated: both reasons refuse, so both are pinned.
+expect DENY  "real guard refuses: cp --t .git config"                                      "$WGUARD" "$(wg_bash 'cp --t .git config' "$WGP")"
+expect DENY  "abbreviation rule deleted, cp --t .git config is still refused (an unlisted long option judges every word)" "$WGM" "$(wg_bash 'cp --t .git config' "$WGP")"
 expect DENY  "real guard refuses: mv --t .git config"                                      "$WGUARD" "$(wg_bash 'mv --t .git config' "$WGP")"
-expect DENY  "abbreviation rule deleted, mv --t .git config is still refused (the mv source rule)" "$WGM" "$(wg_bash 'mv --t .git config' "$WGP")"
+expect DENY  "abbreviation rule deleted, mv --t .git config is still refused (an unlisted long option judges every word)" "$WGM" "$(wg_bash 'mv --t .git config' "$WGP")"
 wg_flip "sort --o .git/config x"              "$WGM" "$WGP" 'sort --o .git/config x'
 wg_mutant abbrenv -e 's#longopt(u, "split-string") && length(u) >= 3#longopt(u, "split-string") \&\& length(u) >= 5#'
 wg_flip "env --sp 'cp into .git'"             "$WGM" "$WGP" "env --sp 'cp x .git/hooks/y'"
@@ -6142,7 +6849,8 @@ wg_flip "cp into .g!(x)t"                     "$WGM" "$WGP" 'cp x .g!(x)t/hooks/
 # CR5: programs and config files an allowed command can be handed.
 wg_mutant rgpre -e 's#found("rg "#x = ("rg "#'
 wg_flip "rg --pre"                            "$WGM" "$WGP" 'rg --pre sh x'
-wg_flip "rg --pre-glob"                       "$WGM" "$WGP" 'rg --pre-glob=*.x x'
+# The glob is quoted (step 3: an unquoted --pre-glob=*.x is refused by the options rule as well, so it cannot isolate this rule).
+wg_flip "rg --pre-glob"                       "$WGM" "$WGP" "rg --pre-glob='*.x' x"
 wg_mutant rgenv -e 's#found("RIPGREP_CONFIG_PATH#x = ("RIPGREP_CONFIG_PATH#'
 wg_flip "RIPGREP_CONFIG_PATH"                 "$WGM" "$WGP" 'RIPGREP_CONFIG_PATH=cfg rg x'
 wg_mutant sortprog -e 's#found("sort " u " runs#x = ("sort " u " runs#'
@@ -6171,18 +6879,282 @@ wg_flip "git checkout-index --prefix= through a symlink" "$WGM" "$WGP" 'git chec
 wg_flip "git archive -o through a symlink"    "$WGM" "$WGP" 'git archive -o link/pre-commit HEAD'
 wg_flip "git format-patch -o through a symlink" "$WGM" "$WGP" 'git format-patch -o link HEAD'
 # W-B: the # in ${#x} is not a comment.
-wg_mutant lenparam -e 's#k = brace_len(c, i) }#k = 1 }#'
-wg_flip "\${#x} hides a write through a symlink" "$WGM" "$WGP" 'echo ${#x}; cp x link/pre-commit'
+# Mission 2026-12-22-brace-command-break, step 1: a brace is no longer a command break, so the # after the { of ${#x} is
+# not at the start of a word and cannot start a comment even without brace_len. The old lenparam mutant (it made brace_len
+# read 1) no longer flips this call (it was a control for the old break), so the call is kept as a plain DENY with no mutant.
+wg_both DENY "$WGP" 'echo ${#x}; cp x link/pre-commit'
+# Mission 2026-12-22-brace-command-break, step 1 (review 4.14 C-1): an unquoted { or } inside a word is a character of
+# that word, so the words after it are words of the same command. The bracebreak mutant puts the old reading back (a
+# brace in a word cuts the command), and each call below passes again.
+wg_mutant bracebreak -e 's#gsub(/\\003/, "{", x)#gsub(/\\003/, "\\n", x)#'
+wg_flip "cp pre-commit {} link/ (a brace word, then a symlink target)" "$WGM" "$WGP" 'cp pre-commit {} link/'
+wg_flip "mv pre-commit {} link/"              "$WGM" "$WGP" 'mv pre-commit {} link/'
+wg_flip "cp pre-commit {} -tlink x (an option after a brace)" "$WGM" "$WGP" 'cp pre-commit {} -tlink x'
+wg_flip "uniq x{} link/pre-commit"            "$WGM" "$WGP" 'uniq x{} link/pre-commit'
+wg_flip "tree -P x{} -o link/pre-commit"      "$WGM" "$WGP" 'tree -P x{} -o link/pre-commit'
+wg_flip "rg x ./evil.sh ./{} --pre=sh"        "$WGM" "$WGP" 'rg x ./evil.sh ./{} --pre=sh'
+wg_flip "curl -q -sI -H x{} -Kcfg"            "$WGM" "$WGP" 'curl -q -sI -H x{} -Kcfg'
+wg_flip "git fetch origin {} --upload-pack=x" "$WGM" "$WGP" 'git fetch origin {} --upload-pack=x'
+wg_flip "xargs -I{} with an expansion as the command" "$WGM" "$WGP" 'F=find; ls | xargs -I{} $F {} .'
+wg_flip "xargs fakeroot {} \$F ."             "$WGM" "$WGP" 'xargs fakeroot {} $F .'
+wg_flip "parallel echo {} \"\$f\" ::: a"      "$WGM" "$WGP" 'parallel echo {} "$f" ::: a'
+# Review 2 S-3 of step 1: a # right after a brace in a word is not a comment (the old break read it as one).
+wg_flip "cp pre-commit x{# link/ (a # after a brace in a word)" "$WGM" "$WGP" 'cp pre-commit x{# link/'
+# A lone { or } among the arguments (cp a { b) is a plain word in bash and syntax in zsh, so it is read both ways
+# and refused when either reading is. The braceamb mutant reads it only as a plain word (the bash reading).
+wg_mutant braceamb -e 's/if (cp || cutall) {/if (cp) {/'
+wg_flip "if grep x f { cp x link/pre-commit } (zsh short form)" "$WGM" "$WGP" 'if grep x f { cp x link/pre-commit }'
+wg_flip "repeat 3 { cp x link/pre-commit } (zsh short form)" "$WGM" "$WGP" 'repeat 3 { cp x link/pre-commit }'
+# A lone brace read as a plain word still leaves the words after it in the same command, and they are judged.
+wg_list DENY "$WGP" <<'WGB3'
+cp pre-commit { link/
+cp pre-commit } link/
+cp x { -tlink y
+WGB3
+wg_flip "{ cp x link/pre-commit } (zsh closes a group with no ;)" "$WGM" "$WGP" '{ cp x link/pre-commit }'
+# Review 2 W-3 of step 1: this mutant cuts the command at every lone brace (both readings become the cut reading), so the
+# literal reading of the three WGB3 calls, which the real guard also judges, is lost and each passes.
+wg_mutant bracecutall -e 's/if (cp || cutall) {/if (1) {/'
+wg_flip "cp pre-commit { link/ (a lone brace read as a plain word)" "$WGM" "$WGP" 'cp pre-commit { link/'
+wg_flip "cp pre-commit } link/ (a lone brace read as a plain word)" "$WGM" "$WGP" 'cp pre-commit } link/'
+wg_flip "cp x { -tlink y (an option after a lone brace)"            "$WGM" "$WGP" 'cp x { -tlink y'
+# The group keyword still separates commands, so what follows it is judged as a command of its own. No mutant detects
+# losing the command-position branch of bracecut1 (cp in "if (cp || cutall)"), and none can: the second reading (cutall 1)
+# cuts at every brace, so a keyword brace that the first reading read as a character is cut by the second, and the verdict
+# of the pair is the same. The branch only keeps a group keyword from being read twice (it sets no BRAMB), which no verdict
+# shows. These lists pin the verdicts the pair gives, and the cutall mutant above pins the second reading.
+wg_list DENY "$WGP" <<'WGB1'
+{ cp x link/pre-commit; }
+cd link && { cp x pre-commit; }
+{ ls; } ; cp x link/pre-commit
+if true; then { cp x link/pre-commit; }; fi
+! { cp x link/pre-commit; }
+time { cp x link/pre-commit; }
+coproc { cp x link/pre-commit; }
+function f { cp x link/pre-commit; }
+f() { cp x link/pre-commit; }
+{ { cp x link/pre-commit; }; }
+echo a | { cp x link/pre-commit; }
+for f in a; do { cp x link/pre-commit; }; done
+echo }; cp x link/pre-commit
+WGB1
+# Calls that stay allowed: a brace word with nothing the guard reads after it, and a group that writes a safe file.
+wg_list ALLOW "$WGP" <<'WGB2'
+ls {}
+echo {}
+echo { x
+echo x }
+cp a { b
+cp a } b
+cp a b
+cp -- a b
+find . -name '{}'
+{ ls; }
+cd src && { cp x y; }
+cp pre-commit -t{} x
+cp pre-commit {}link/
+ls | xargs -I {} grep {} "$dst"
+parallel gzip {} ::: a
+parallel 'gzip {}' ::: a
+WGB2
+# git commit -m {x} passed under step 3 (git had no option rule for commit); the option rule reads every git subcommand now
+# (step 4.1, review 4.2 C-3), and a brace group at the start of a word is refused even as an option value. An over-refusal.
+expect_reason "over-refusal pinned: git commit -m {x} (a brace group, even as a value)" "$WGUARD" "$(wg_bash 'git commit -m {x}' "$WGP")" "holds a brace group"
+# Brace expansion fails closed (operator decision, 2026-12-22 14:28 UTC): any unquoted brace expansion is refused
+# wherever targets or options are read. cp file{,.bak}, mkdir -p src/{a,b} and echo {a,b} are over-refusals, named in
+# the header (Known limitations, Options made by a glob or an expansion) and pinned here so a change to the rule is seen.
+wg_mutant bracetrig2 -e 's/if (brace_expands(s)) return/if (0) return/'
+for bc in 'cp {-t,link} pre-commit' 'cp pre-commit hook{link/,}' 'cp file{,.bak}' 'echo {a,b}' 'mkdir -p src/{a,b}' 'cp pre-commit {1..2}'; do
+  expect_reason "brace expansion is refused: $bc" "$WGUARD" "$(wg_bash "$bc" "$WGP")" "it has a brace expansion, which can build .git"
+done
+# cp -- (step 3): without -- the options rule refuses {-t,link} as well, so -- keeps the brace trigger as the only refusal.
+wg_flip "cp -- {-t,link} pre-commit (a brace expansion)" "$WGM" "$WGP" 'cp -- {-t,link} pre-commit'
+wg_flip "cp pre-commit link{/,} (a target built by a brace expansion)" "$WGM" "$WGP" 'cp pre-commit link{/,}'
 # W-C: braces in quoted text do not trigger a full read. The mutant reads them again, and refuses the runner.
 wg_mutant quotedbrace -e 's#^  s = unquoted(s)$#  s = s#'
 expect ALLOW "an awk program with braces and a comma passes"                     "$WGUARD" "$(wg_bash "awk '{ print \$1,\$2 }' notes.txt" "$WGP")"
 expect DENY  "brace text no longer masked, the same awk program is refused"      "$WGM" "$(wg_bash "awk '{ print \$1,\$2 }' notes.txt" "$WGP")"
 
+echo "== write-guard.sh: options made by a glob or an expansion are refused before -- (step 3 of mission 2026-12-22-brace-command-break, review 4.14 C-2, review 4.16 CR-2)"
+# Operator decision of 2026-12-22 14:28 UTC: fail closed. For cp mv install rsync scp ln curl wget tar unzip cpio patch uniq
+# tree sort rg (OPTCMD) and git grep, a word before -- that the shell can turn into an option or into several words is
+# refused. One mutant per branch of optword, with the calls that need it, and the calls that must stay allowed.
+wg_mutant optsplit -e 's/if (raw ~ \/\[\$`\]\/) return/if (0) return/'
+# A word that starts with an expansion is also refused by the lead rule (optlead below), so only an expansion that does not
+# start the word, or a - word that holds one, isolates this branch.
+wg_flip "cp pre-commit a\$x (an unquoted expansion splits)"          "$WGM" "$WGP" 'cp pre-commit a$x'
+wg_flip "cp x dir/\$f (an unquoted expansion inside a word)"         "$WGM" "$WGP" 'cp x dir/$f'
+wg_flip "cp pre-commit -\$x (a - word with an expansion)"            "$WGM" "$WGP" 'cp pre-commit -$x'
+wg_flip "cp pre-commit a\`echo -t\`link x (a backtick)"              "$WGM" "$WGP" 'cp pre-commit a`echo -t`link x'
+# The glob branch alone: a glob after a leading - (a glob that starts the word is also refused by the lead rule, see the
+# combined mutant after this block).
+wg_mutant optglob -e 's/if ((globword(raw) \&\& (xlead(raw) || c1 == "-")) || caretword(raw)) return/if (0) return/'
+wg_flip "cp pre-commit -* x (a glob after a leading -)"             "$WGM" "$WGP" 'cp pre-commit -* x'
+wg_flip "cp pre-commit -t* x"                                        "$WGM" "$WGP" 'cp pre-commit -t* x'
+wg_flip "rg x --p* (a glob after --p)"                               "$WGM" "$WGP" 'rg x --p*'
+wg_flip "sort -S 1 --comp* big"                                      "$WGM" "$WGP" 'sort -S 1 --comp* big'
+wg_flip "curl -q -sI -* (a glob after a leading -)"                  "$WGM" "$WGP" 'curl -q -sI -*'
+wg_mutant optbrace -e 's/if ((c1 == "-" || c1 == "{") \&\& xbrace(raw)) return/if (0) return/'
+wg_flip "cp pre-commit -{t}link x (zsh BRACE_CCL reads {t} as t)"    "$WGM" "$WGP" 'cp pre-commit -{t}link x'
+wg_flip "cp pre-commit {-t}link x (zsh BRACE_CCL)"                   "$WGM" "$WGP" 'cp pre-commit {-t}link x'
+wg_mutant optlead -e 's/^  if (xlead(raw)) return "starts with an expansion/  if (0) return "starts with an expansion/'
+wg_flip "cp \"\$f\" dir/ (a quoted expansion at the start)"          "$WGM" "$WGP" 'cp "$f" dir/'
+wg_flip "mv \"\$f\" \"\$d\""                                         "$WGM" "$WGP" 'mv "$f" "$d"'
+wg_flip "cp pre-commit \"\$dst\""                                    "$WGM" "$WGP" 'cp pre-commit "$dst"'
+wg_flip "install -m 755 \"\$f\" d/"                                  "$WGM" "$WGP" 'install -m 755 "$f" d/'
+wg_flip "cp pre-commit \"\$@\""                                      "$WGM" "$WGP" 'cp pre-commit "$@"'
+# A glob that starts the word is refused by two branches (the glob branch and the lead branch), so the mutant deletes both.
+wg_mutant optleadglob -e 's/if ((globword(raw) \&\& (xlead(raw) || c1 == "-")) || caretword(raw)) return/if (0) return/' -e 's/^  if (xlead(raw)) return "starts with an expansion/  if (0) return "starts with an expansion/'
+wg_flip "cp pre-commit * x (a glob that starts the word)"            "$WGM" "$WGP" 'cp pre-commit * x'
+wg_flip "mv *.log old/"                                              "$WGM" "$WGP" 'mv *.log old/'
+wg_flip "cp *.md dir/"                                               "$WGM" "$WGP" 'cp *.md dir/'
+wg_mutant optqexp -e 's/if (c1 == "-" \&\& xqexp(raw)) return/if (0) return/'
+wg_flip "cp pre-commit -\"\$x\" (a - word with a quoted expansion)" "$WGM" "$WGP" 'cp pre-commit -"$x"'
+wg_flip "cp pre-commit \"-\$x\""                                     "$WGM" "$WGP" 'cp pre-commit "-$x"'
+# The value of an option that takes one is not an option, and a literal -- ends the words read.
+wg_mutant optval -e 's/isv = optvalnext(tab, u)$/isv = 0/'
+# cp -t "$d" x, cp --target-directory "$d" x and sort -o "$out" f passed here before step 4.1: the value of an option is not an
+# option, but a write target that is an expansion is refused by its own rule now (review 4.2 C-5).
+for fc in 'cp -t "$d" x' 'cp -t "$d" ./a ./b' 'cp --target-directory "$d" x' 'sort -o "$out" f'; do
+  expect DENY "a write target that is an expansion is refused, even as the value of an option: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+done
+expect ALLOW "the value of an option that takes one passes: git grep -e \"\$p\" x" "$WGUARD" "$(wg_bash 'git grep -e "$p" x' "$WGP")"
+for fc in 'sort -k "$k" f' 'rg -e "$pat" f' \
+          'rg -g "$g" x'; do
+  expect ALLOW "the value of an option that takes one passes: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  expect DENY  "values not skipped (mutant), the same call is refused: $fc" "$WGM" "$(wg_bash "$fc" "$WGP")"
+done
+expect DENY "a value that splits is still refused: cp -t \$d x" "$WGUARD" "$(wg_bash 'cp -t $d x' "$WGP")"
+wg_mutant optdd -e 's/if (!isv \&\& !amb \&\& u == "--") return/if (0) return/'
+# cp -- pre-commit * passed here before step 4.1 and is refused now by the write-target rule (review 4.2 C-5). rsync -a -- "$s" d/
+# passed too: rsync has no SHORTVAL table, so the -- after -a may be its value (review 4.2 C-2), an over-refusal named in the header.
+expect DENY "a write target glob after -- is refused: cp -- pre-commit *" "$WGUARD" "$(wg_bash 'cp -- pre-commit *' "$WGP")"
+expect_reason "over-refusal pinned: rsync -a -- \"\$s\" d/ (a short option of a command with no table may take the --)" "$WGUARD" "$(wg_bash 'rsync -a -- "$s" d/' "$WGP")" "before the end of its options"
+for fc in 'cp -- *.md dir/' 'cp -- "$f" dir/' 'cp -- $f dir/' 'rsync -- "$s" d/'; do
+  expect ALLOW "after -- every word passes: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  expect DENY  "-- not read as the end (mutant), the same call is refused: $fc" "$WGM" "$(wg_bash "$fc" "$WGP")"
+done
+# The call that runs the rule, and the git rule.
+wg_mutant optcall -e 's/if (name in OPTCMD) optscan(name, name, w, cc + 1, nw)/if (0) optscan(name, name, w, cc + 1, nw)/'
+for fc in 'cp pre-commit -* x' 'cp *.md dir/' 'curl -q -sI -*' 'uniq x $f' 'rsync -a "$s" d/' 'mv "$f" "$d"' 'tar -cf a.tar "$d"' \
+          'ln -s x "$y"' 'wget "$u"' 'install -m 755 "$f" d/' 'tree -P x $o'; do
+  wg_flip "optscan not called for OPTCMD: $fc" "$WGM" "$WGP" "$fc"
+done
+# A raw mutant (compared with the guard, no base check): the git option rule is one of the two rules the base mutant deletes.
+wg_mutant_raw optgit -e 's/if (gsn != "push") optscan("git"/if (0) optscan("git"/'
+for fc in 'git grep $p' 'git grep -e x $p' 'git grep x *' 'git my-alias "$a"'; do
+  wg_flip "optscan not called for git grep: $fc" "$WGM" "$WGP" "$fc"
+done
+# What stays allowed: a word that starts with ./ or / or a letter and holds a glob, a quoted expansion inside a word,
+# the braces of a literal name, a quoted - word, and the commands with no option rule.
+wg_list ALLOW "$WGP" <<'WGO1'
+cp ./*.md dir/
+cp src/*.md dir/
+cp -r src/* dst/
+cp a b
+cp pre-commit -t{} x
+cp pre-commit {}link/
+cp -t d -- "$f"
+rg x ./*.md
+rg -n x src/*.md
+sort -- "$f"
+git grep -e "$p" -- $f
+git grep -e "$p" x
+echo "$f" *.md
+WGO1
+# These passed here before step 4.1 and are refused now by the write-target rule (review 4.2 C-5; operator decision of 2026-12-22
+# 16:46 UTC): a write target that holds an expansion. Over-refusals, named in the header and pinned.
+wg_list DENY "$WGP" <<'WGO1B'
+cp x "dir/$f"
+cp x "$HOME/f"
+cp x "${HOME}/f"
+cp -- x ~/f-${x%.txt}
+mv -- "$f" "$d"
+sort -o "$out" f
+curl -q -sI -H "$h" http://localhost:8080/
+tree -P x -o "$f"
+touch "$f"
+mkdir -p "$d"
+chmod 644 "$f"
+WGO1B
+# Over-refusals, named in the header (Known limitations, Options made by a glob or an expansion) and pinned with their
+# reason, so a change to the rule is seen. The operator accepted rg "$pat" f and sort "$f" on 2026-12-22 14:28 UTC.
+wg_list DENY "$WGP" <<'WGO2'
+cp *.md dir/
+cp $f dir/
+cp "$f" dir/
+mv "$f" "$d"
+cp x dir/$f
+rsync -a "$s" d/
+install -m 755 "$f" d/
+uniq x $f
+git grep $p
+rg "$pat" f
+sort "$f"
+WGO2
+expect_reason "cp \"\$f\" dir/ names the rule and the way out" "$WGUARD" "$(wg_bash 'cp "$f" dir/' "$WGP")" "the operator decided on 2026-12-22 14:28 UTC to refuse it. What passes: put -- before the words"
+expect_reason "cp *.md dir/ names the glob"                    "$WGUARD" "$(wg_bash 'cp *.md dir/' "$WGP")" "is, or starts with, a glob that can match a name that starts with -"
+expect_reason "cp \$f dir/ names the split"                    "$WGUARD" "$(wg_bash 'cp $f dir/' "$WGP")" "holds an unquoted expansion, which the shell splits into several words"
+expect_reason "cp pre-commit -{t}link x names BRACE_CCL"       "$WGUARD" "$(wg_bash 'cp pre-commit -{t}link x' "$WGP")" "holds a brace group that zsh with BRACE_CCL on turns into an option"
+# rg "$pat" f and sort "$f" keep the older refusal and its reason (review 4.14 W-4, accepted by the operator).
+expect_reason "kept over-refusal: rg \"\$pat\" f" "$WGUARD" "$(wg_bash 'rg "$pat" f' "$WGP")" "rg with an expansion or a glob (\$pat) before --"
+expect_reason "kept over-refusal: sort \"\$f\""  "$WGUARD" "$(wg_bash 'sort "$f"' "$WGP")" "sort with an expansion or a glob"
+# Review 4.14 W-1: parallel -e, -i and -l with no value written with the letter. parallel may read the next word as the
+# value, and then it has no command word and runs its input lines as shell commands. Read from the manual and the code,
+# not tested against parallel.
+wg_mutant pambig -e 's/if (xamb != "")/if (0)/'
+WGPA1="$WGM"
+wg_mutant pambig2 -e 's/return (cmd == "parallel" \&\& i == length(u)) ? 2 : 0/return 0/'
+WGPA2="$WGM"
+for fc in 'cat cmds | parallel -e x' 'cat cmds | parallel -i echo {} ::: a' 'cat cmds | parallel -l echo ::: a' 'cat cmds | parallel -kl gzip ::: a'; do
+  expect DENY  "parallel bare -e, -i or -l before a word: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  expect ALLOW "word check deleted (mutant pambig), the same call passes: $fc" "$WGPA1" "$(wg_bash "$fc" "$WGP")"
+  expect ALLOW "letter test deleted (mutant pambig2), the same call passes: $fc" "$WGPA2" "$(wg_bash "$fc" "$WGP")"
+done
+expect_reason "the parallel -e refusal says why" "$WGUARD" "$(wg_bash 'cat cmds | parallel -e x' "$WGP")" "has no value written with it, so parallel may read the next word (x) as its value"
+wg_list ALLOW "$WGP" <<'WGP1'
+parallel -eEOF gzip ::: a
+parallel -i{} echo {} ::: a
+parallel -l1 gzip ::: a
+parallel -j 4 gzip ::: a b
+parallel -e -- gzip ::: a
+ls | parallel wc -l
+ls | xargs -e grep x
+ls | xargs -i grep x
+ls | xargs -l grep x
+WGP1
+# Review 4.14 W-2: with a replace string the input line takes the place of a word, so a -- after it protects nothing.
+wg_mutant xreplw -e 's/(xrepl != "" \&\& index(xv, xrepl) > 0/(0 \&\& index(xv, xrepl) > 0/'
+for fc in 'ls | xargs -I@ rg @ x --' 'ls | xargs -I {} rg {} x --' 'ls | xargs -i rg {} x --' 'ls | xargs -I@ rg -n @x --' \
+          'ls | xargs -I@ sort @ --' 'ls | xargs -I@ rg -n -@ x --' 'ls | parallel -I @ rg @ x --'; do
+  wg_flip "the replace string before --: $fc" "$WGM" "$WGP" "$fc"
+done
+wg_mutant xreplp -e 's/|| (name == "parallel" \&\& xv ~/|| (0 \&\& xv ~/'
+wg_flip "the parallel {} before --: ls | parallel rg {} x --" "$WGM" "$WGP" 'ls | parallel rg {} x --'
+expect_reason "the replace string refusal says why" "$WGUARD" "$(wg_bash 'ls | xargs -I@ rg @ x --' "$WGP")" "holds the replace string before --, so each input line takes its place"
+wg_list ALLOW "$WGP" <<'WGX1'
+ls | xargs rg -n x --
+ls | xargs -I@ rg -- @ x
+ls | xargs -I@ rg -e @ x --
+ls | xargs -I@ rg -n x@ --
+ls | xargs -0 rg -n x --
+ls | parallel rg -n x -- ::: a
+ls | xargs -I@ grep @ "$dst"
+WGX1
+# Review 2 W-2 of step 1: brace_len has a mutation control again. ${x:- #} is an expansion the tolerant scan does not read;
+# brace_len skips all of it, so the # inside is not a comment. With brace_len taking one character, the # starts a comment
+# and the text after it, with the symlink target, is not read. tee judges every word as a target, so no option rule is
+# in the way (cp pre-commit ${x:- #} link/ is refused by the expansion rule above, with or without brace_len).
+wg_mutant lenparam -e 's/^function brace_len(c, i,   q) {/& return 1/'
+wg_flip "tee \${x:- #} link/pre-commit (a # inside an expansion is not a comment)" "$WGM" "$WGP" 'tee ${x:- #} link/pre-commit'
+wg_flip "echo \${x:- #} | tee link/pre-commit"                                     "$WGM" "$WGP" 'echo ${x:- #} | tee link/pre-commit'
+
 # Senior fix round 1 mutation controls. Each deletes one rule from a copy of the guard; the call must then pass.
 # N1: the sources of a link or a move are judged (lexically in the scanner, then physically by the shell).
 wg_mutant linksrc -e 's/if (lnk) for (k = 1; k <= nsrc; k++) linksrc(/if (0) for (k = 1; k <= nsrc; k++) linksrc(/'
 wg_flip "cp -rl .git gl (hard links into .git)"        "$WGM" "$WGP" 'cp -rl .git gl'
-wg_flip "cp -s \$PWD/.git/config cfg (a symlink)"      "$WGM" "$WGP" 'cp -s "$PWD"/.git/config cfg'
+# cp -s -- (step 3): without -- the options rule refuses "$PWD"/... too, so -- keeps the link-source rule as the only refusal.
+wg_flip "cp -s \$PWD/.git/config cfg (a symlink)"      "$WGM" "$WGP" 'cp -s -- "$PWD"/.git/config cfg'
 wg_flip "mv .git/config x"                             "$WGM" "$WGP" 'mv .git/config x'
 wg_flip "mv -t out .git/config"                        "$WGM" "$WGP" 'mv -t out .git/config'
 wg_flip "cp -l through a symlink to .git"              "$WGM" "$WGP" 'cp -l link2/config x'
@@ -6350,10 +7322,14 @@ expect DENY  "failing awk: LESSOPEN=x git log (rule 4)"                "$WGUARD"
 expect_reason "over-refusal pinned: failing awk, PAGER=cat git log (review 2.2 WR-1)" "$WGUARD" "$(wg_bash 'PAGER=cat git log' "$WGP")" "could set a program-running git setting (rule 4)"
 # Review 2.2 WR-2: the variable list of the fail-closed path (RAW_GITVARS) and the scanner list (BADENV) must hold the same
 # names, and every name is refused on the fail-closed path. The names are read from the hook file itself.
+# Step 4.5 (review 4.4 C-2): BADENV is filled from two split lines, the rule 4 names and the option variables (GOPTENV, which
+# are put in BADENV too), and RAW_GITVARS holds both sets, so both lines are read. RAW_GOPTVARS must equal the second line.
 wg_envlists_same() {
   wgr="$(sed -n 's/^RAW_GITVARS="\(.*\)"$/\1/p' "$1" | tr ' ' '\n' | sort)"
-  wgb="$(sed -n 's/^  split("\(GIT_EXTERNAL_DIFF [^"]*\)", a, " ")$/\1/p' "$1" | tr ' ' '\n' | sort)"
-  [ -n "$wgr" ] && [ "$wgr" = "$wgb" ]
+  wgb="$(sed -n -e 's/^  split("\(GIT_EXTERNAL_DIFF [^"]*\)", a, " ")$/\1/p' -e 's/^  split("\(POSIXLY_CORRECT [^"]*\)", a, " ")$/\1/p' "$1" | tr ' ' '\n' | sort)"
+  wgo="$(sed -n 's/^RAW_GOPTVARS="\(.*\)"$/\1/p' "$1" | tr ' ' '\n' | sort)"
+  wgg="$(sed -n 's/^  split("\(POSIXLY_CORRECT [^"]*\)", a, " ")$/\1/p' "$1" | tr ' ' '\n' | sort)"
+  [ -n "$wgr" ] && [ "$wgr" = "$wgb" ] && [ -n "$wgo" ] && [ "$wgo" = "$wgg" ]
 }
 if wg_envlists_same "$WGUARD"; then
   PASS=$((PASS + 1))
@@ -6384,6 +7360,22 @@ expect DENY  "failing awk: sort -o through a symlink"   "$WGUARD" "$(wg_bash 'so
 expect DENY  "failing awk: env -S string"               "$WGUARD" "$(wg_bash 'env -S "cp x link/pre-commit"' "$WGP")"
 expect DENY  "failing awk: any command with the cwd inside .git" "$WGUARD" "$(wg_bash 'ls src' "$WGP/.git/hooks")"
 expect DENY  "failing awk: cp with the cwd inside .git/hooks (the review example)" "$WGUARD" "$(wg_bash 'cp evil pre-commit; ls .[z-a]' "$WGP/.git/hooks")"
+# Step 4.5 (review 4.4 C-2): on the fail-closed path any mention of an option variable is refused (RAW_GOPTVARS), with no =
+# after it too. The mutant failgopt empties that loop. Since step 4.7 the posix pattern (any letter case) also matches
+# POSIXLY_CORRECT and POSIX_ME_HARDER, so failgopt drops that pattern as well; failposix below drops it alone.
+wg_mutant_raw failgopt -e 's/^  for gp_v in \$RAW_GOPTVARS; do$/  for gp_v in ; do/' \
+                       -e 's/\*\[Pp\]\[Oo\]\[Ss\]\[Ii\]\[Xx\]\*) return 0 ;;/NOPOSIX) return 0 ;;/'
+for fc in 'export POSIXLY_CORRECT' 'export POSIX_ME_HARDER'; do
+  expect DENY  "failing awk: $fc (RAW_GOPTVARS)" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  expect ALLOW "failing awk, RAW_GOPTVARS loop deleted (mutant failgopt): $fc passes" "$WGM" "$(wg_bash "$fc" "$WGP")"
+done
+# Step 4.7 (review 4.6 C-2): on the fail-closed path any mention of posix, in any letter case, is refused. The mutant failposix
+# drops that pattern.
+wg_mutant_raw failposix -e 's/\*\[Pp\]\[Oo\]\[Ss\]\[Ii\]\[Xx\]\*) return 0 ;;/NOPOSIX) return 0 ;;/'
+for fc in 'set -o posix; rg x' 'shopt -os POSIX; rg x'; do
+  expect DENY  "failing awk: $fc (the posix option)" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  expect ALLOW "failing awk, the posix pattern deleted (mutant failposix): $fc passes" "$WGM" "$(wg_bash "$fc" "$WGP")"
+done
 RUN_PATH=""
 # An awk that exits 0 and prints nothing (it read the program differently, or crashed quietly) is a failure, not a pass.
 WGEMPTYAWK="$(mktemp -d)"
@@ -6412,7 +7404,7 @@ expect ALLOW "rule 4 word test deleted, failing awk: EDITOR=vim git commit passe
 expect ALLOW "rule 4 word test deleted, failing awk: export PAGER=less passes"          "$MUT_GP" "$(wg_bash 'export PAGER=less' "$WGP")"
 # Review 2.2 WR-2: a name dropped from RAW_GITVARS alone lets that variable through on the fail-closed path, and the list
 # check sees the two lists differ.
-wg_mutant rawvar -e '/^RAW_GITVARS=/ s/ LESSCLOSE"$/"/'
+wg_mutant rawvar -e '/^RAW_GITVARS=/ s/ LESSCLOSE / /'
 expect ALLOW "RAW_GITVARS without LESSCLOSE, failing awk: LESSCLOSE=x git log passes" "$WGM" "$(wg_bash 'LESSCLOSE=x git log' "$WGP")"
 if wg_envlists_same "$WGM"; then
   FAIL=$((FAIL + 1))
@@ -6460,6 +7452,19 @@ wg_awk_run() {
   expect DENY  "[$wal] cp into ~/.gitconfig"                    "$WGUARD" "$(wg_bash 'cp x ~/.gitconfig' "$WGP")"
   expect DENY  "[$wal] git archive -o through a symlink"        "$WGUARD" "$(wg_bash 'git archive -o link/pre-commit HEAD' "$WGP")"
   expect DENY  "[$wal] \${#x} then a write through a symlink"   "$WGUARD" "$(wg_bash 'echo ${#x}; cp x link/pre-commit' "$WGP")"
+  # Mission 2026-12-22-brace-command-break, step 1: a brace inside a word does not end the command.
+  expect DENY  "[$wal] cp pre-commit {} link/"                  "$WGUARD" "$(wg_bash 'cp pre-commit {} link/' "$WGP")"
+  expect DENY  "[$wal] uniq x{} link/pre-commit"                "$WGUARD" "$(wg_bash 'uniq x{} link/pre-commit' "$WGP")"
+  expect DENY  "[$wal] tree -P x{} -o link/pre-commit"          "$WGUARD" "$(wg_bash 'tree -P x{} -o link/pre-commit' "$WGP")"
+  expect DENY  "[$wal] rg x ./evil.sh ./{} --pre=sh"            "$WGUARD" "$(wg_bash 'rg x ./evil.sh ./{} --pre=sh' "$WGP")"
+  expect DENY  "[$wal] curl -q -sI -H x{} -Kcfg"                "$WGUARD" "$(wg_bash 'curl -q -sI -H x{} -Kcfg' "$WGP")"
+  expect DENY  "[$wal] git fetch origin {} --upload-pack=x"     "$WGUARD" "$(wg_bash 'git fetch origin {} --upload-pack=x' "$WGP")"
+  expect DENY  "[$wal] xargs -I{} with an expansion command"    "$WGUARD" "$(wg_bash 'F=find; ls | xargs -I{} $F {} .' "$WGP")"
+  expect DENY  "[$wal] cp pre-commit { link/ (lone brace)"      "$WGUARD" "$(wg_bash 'cp pre-commit { link/' "$WGP")"
+  expect DENY  "[$wal] group keyword still separates"           "$WGUARD" "$(wg_bash 'cd link && { cp x pre-commit; }' "$WGP")"
+  expect DENY  "[$wal] brace expansion cp file{,.bak}"          "$WGUARD" "$(wg_bash 'cp file{,.bak}' "$WGP")"
+  expect ALLOW "[$wal] ls {}"                                   "$WGUARD" "$(wg_bash 'ls {}' "$WGP")"
+  expect ALLOW "[$wal] a group that writes a safe file"         "$WGUARD" "$(wg_bash 'cd src && { cp x y; }' "$WGP")"
   expect ALLOW "[$wal] curl -q -sI"                             "$WGUARD" "$(wg_bash 'curl -q -sI http://localhost' "$WGP")"
   expect ALLOW "[$wal] an awk program with braces and a comma"  "$WGUARD" "$(wg_bash "awk '{ print \$1,\$2 }' notes.txt" "$WGP")"
   expect DENY  "[$wal] cp -rt attached to .git/hooks"           "$WGUARD" "$(wg_bash 'cp -rt.git/hooks x' "$WGP")"
@@ -6671,9 +7676,10 @@ wg_awk_run() {
   for fc in 'git add --u' 'git add --up' 'git commit --e' 'git branch --u' 'git status --u' 'git checkout --rec main' \
             'git grep --rec x' 'git -C sub add --u' 'git --no-pager log --e' 'git push -u origin task/x' 'git add -u' \
             'git stash -u' 'git fetch -u origin' 'git clone -b u-x ./repo d' 'git clone -o upstream ./repo d' 'git ls-files -u' \
-            'git -cuser.name=u my-alias x' 'ls | xargs grep "$pat"' 'ls | xargs -0 -- grep "$pat"' 'ls | xargs -I {} cp {} "$dst"'; do
+            'git -cuser.name=u my-alias x' 'ls | xargs grep "$pat"' 'ls | xargs -0 -- grep "$pat"' 'ls | xargs -I {} grep {} "$dst"'; do
     expect ALLOW "[$wal] step 4.9 passes: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
   done
+  expect DENY  "[$wal] step 3 refuses what step 4.9 passed: ls | xargs -I {} cp {} \"\$dst\"" "$WGUARD" "$(wg_bash 'ls | xargs -I {} cp {} "$dst"' "$WGP")"
   for fc in 'git add --exec x' 'git commit --upload-pack=x' 'git my-alias --ex x' 'git -Cdir add --u' 'git $sub --ex x' \
             "git clone -u 'cp x .git/hooks/pre-commit;' ./repo d" 'git clone -ucat ./repo d' 'git clone -qu cat ./repo d' \
             'git clone -quCAT ./repo d' 'git ls-remote -u cat origin' 'git my-alias -u cat ./repo d' 'git -cuser.name=u my-alias -u cat' \
@@ -6683,6 +7689,47 @@ wg_awk_run() {
   done
   expect_reason "[$wal] over-refusal pinned: git clone --rec" "$WGUARD" "$(wg_bash 'git clone --rec u d' "$WGP")" "git --rec names a program that git runs"
   expect_reason "[$wal] over-refusal pinned: -u on an alias" "$WGUARD" "$(wg_bash 'git my-alias -u x' "$WGP")" "git my-alias -u may name the upload-pack program"
+  # Step 3 of mission 2026-12-22-brace-command-break under each awk: options made by a glob or an expansion, parallel -e,
+  # -i and -l, and the replace string before --. The mutation controls stay in the default-awk block.
+  for fc in 'cp pre-commit -* x' 'cp pre-commit * x' 'cp pre-commit -{t}link x' 'cp "$f" dir/' 'cp $f dir/' 'cp *.md dir/' \
+            'mv "$f" "$d"' 'cp pre-commit a$x' 'rg x --p*' 'sort -S 1 --comp* big' 'curl -q -sI -*' 'rg -e $p .' 'uniq x $f' \
+            'rsync -a "$s" d/' 'git grep $p' 'cat cmds | parallel -e x' 'cat cmds | parallel -kl gzip ::: a' \
+            'ls | xargs -I@ rg @ x --' 'ls | parallel rg {} x --' 'ls | xargs -I {} cp {} "$dst"'; do
+    expect DENY  "[$wal] step 3 refused: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  done
+  for fc in 'cp ./*.md dir/' 'cp src/*.md dir/' 'cp -- *.md dir/' 'cp -- "$f" dir/' 'rg -e "$pat" f' \
+            'sort -k "$k" f' 'git grep -e "$p" x' 'parallel -eEOF gzip ::: a' 'parallel -l1 gzip ::: a' 'ls | xargs -e grep x' \
+            'ls | xargs -I@ rg -- @ x' 'ls | xargs rg -n x --' 'ls | xargs -I@ grep @ "$dst"'; do
+    expect ALLOW "[$wal] step 3 passes: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  done
+  # Step 4.1 (fix round 1, review 4.2) under each awk: the five CRITICAL routes and the write-target rule. cp -t "$d" x and
+  # cp x "$HOME/f" passed under step 3 and are refused now (C-5). The mutation controls stay in the default-awk block.
+  for fc in 'HOME=-thooklink; cp pre-commit "$HOME"' 'HOME=-thooklink; cp "$HOME" pre-commit' 'for HOME in -thooklink; do cp "$HOME" pre-commit; done' \
+            'cp --su -- -* pre-commit' 'mv --su -- -* pre-commit' 'tar -f -- -* x' 'ln -S -- -* x' 'wget -O -- -* x' 'rsync -e -- -* x' \
+            'unzip -d -- -* x' 'patch -o -- -* x' 'tree --charset -- -* x' 'git log -1 --o*' 'x=--output=hl; git log -1 $x' \
+            'git diff $a $b' 'git show "$c"' 'git log "$rev"' 'cp pre-commit (-thooklink)' 'cp pre-commit @(-thooklink)' \
+            'cp -- pre-commit *' 'cp pre-commit ./h*' 'echo x > *' 'touch "$f"' 'mkdir -p "$d"' 'tee "$f"' 'sort -o "$o" f' \
+            'cp -t "$d" x' 'cp x "$HOME/f"' 'cp x ~/backup-$(date +%F)' 'ls | xargs -I@ -I% rg % x --' 'sftp -b cmds host' \
+            'rename -s a b c' 'cp ^x pre-commit'; do
+    expect DENY  "[$wal] step 4.1 refused: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  done
+  for fc in 'cp --verbose -- "$f" d/' 'git log --oneline -- "$f"' 'git commit -m "$msg"' 'git log HEAD^' \
+            'case $x in a) echo a ;; b|c) echo b ;; esac' 'f () { echo hi; }' '(cd /tmp && ls)' 'echo a (b) c'; do
+    expect ALLOW "[$wal] step 4.1 passes: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  done
+  # Step 4.3 (fix round 2, review 4.2) under each awk: the seven CRITICAL routes and what still passes. echo x > "$out" passed
+  # under step 4.1 and is refused now (finding 1). The mutation controls stay in the default-awk block.
+  for fc in 'echo x > "$out"' 'echo hooklink/pre-commit; echo x > "$_"' 'cp --su -S "$_" pre-commit' 'ls | xargs -I@ rg --su -- @ x' \
+            'git log -1 -U "$x"' 'git diff -L "$x"' 'cp pre-commit <(:) link/' 'echo x > hooklin(k)/pre-commit' \
+            'echo x > hooklin@(k)/pre-commit' 'cp pre-commit link/ -S x' 'cp pre-commit link/ --spa always' 'cp -- pre-commit -hl' \
+            'uniq -- src -hl' 'install pre-commit link/ -m 755' 'tree -oP link/pre-commit x' 'tree -Po x link/pre-commit' \
+            'coproc X (cd link; cp /p/e pre-commit)' 'time -p (cd link; cp /p/e pre-commit)' "rename -e 's/a/b/' x"; do
+    expect DENY  "[$wal] step 4.3 refused: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  done
+  for fc in 'echo x > /dev/null' 'echo x 2> /dev/stderr' '(echo x > f)' 'cat <(echo hi)' 'git log -I "$x"' 'git log -L "$x"' \
+            'cp pre-commit src/ -S x' 'cp -t src pre-commit' 'uniq -f 1 a out.txt' 'tree -L2 src' 'tree -o out.txt src' 'time -p ls'; do
+    expect ALLOW "[$wal] step 4.3 passes: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  done
   # Step 4.11 (review 4.10 W-1, W-2, W-3, S-1, S-2) under each awk. The mutation controls stay in the default-awk block.
   for fc in 'ls | xargs -0 grep "$pat"' 'ls | xargs -0r grep "$pat"' 'ls | xargs --null grep "$pat"' 'ls | xargs -t grep "$pat"' \
             'ls | parallel -j 4 gzip ::: a b' 'parallel gzip {} ::: a' "parallel 'gzip {}' ::: a" 'git grep -o x' 'git grep -n x' \
@@ -6701,7 +7748,7 @@ wg_awk_run() {
     expect DENY  "[$wal] step 4.11 refused: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
   done
   # Step 4.13 (review 4.12 W-A, W-B, W-C, W-D, S-E) under each awk. The mutation controls stay in the default-awk block.
-  for fc in 'find . -name x | xargs -I@ cp @ "$dst"' 'ls | xargs -0 -I@ mv @ "$dir"' 'ls | xargs -0I@ mv @ "$dir"' \
+  for fc in 'find . -name x | xargs -I@ grep @ "$dst"' 'ls | xargs -0 -I@ grep @ "$dir"' 'ls | xargs -0I@ grep @ "$dir"' \
             'ls | xargs -d, grep "$p"' 'ls | xargs -P4 -n1 grep "$p"' 'ls | xargs --null grep "$pat"' 'ls | parallel -k gzip ::: a' \
             'ls | xargs nice cat "$x"' 'ls | xargs nice -n 5 grep "$p"' 'ls | xargs env A=b grep "$p"' 'ls | xargs -- grep "$p"' \
             'ls | xargs rg -n x --' 'ls | xargs sort --' 'ls | xargs -I@ rg x -- @' 'parallel rg x -- ::: a' 'ls | xargs grep sort' \
@@ -6720,6 +7767,38 @@ wg_awk_run() {
             "parallel 'echo \"x\"' ::: a" 'ls | parallel gzip fi\\nd' "parallel 'echo \$x' ::: a" "parallel grep 'a*' ::: f"; do
     expect DENY  "[$wal] step 4.13 refused: $fc" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
   done
+  # Review 4.6 W-3: the code of step 4.5 (hdbodies, the goptword regex, GOPTSET) and of step 4.7 (the fail-closed paths of
+  # hdbodies, hdcount, posvopt, SYSTEM_WGETRC) under each awk. The mutation controls stay in the default-awk block. Labels are
+  # numbered, since the commands hold newlines.
+  wgk=0
+  for fc in "cat <<E${NL}'${NL}E${NL}cp x link/pre-commit${NL}# '" "cat <<E${NL}'${NL}E${NL}GIT_EDITOR=x git commit${NL}# '" \
+            "cat <<A <<B${NL}B${NL}'${NL}A${NL}B${NL}cp x link/pre-commit${NL}# '" \
+            "cat <<-E${NL}${WGTAB}'${NL}${WGTAB}E${NL}cp x link/pre-commit${NL}E${NL}# '" \
+            "cat <<E\$(x)${NL}'${NL}E\$(x)${NL}cp x link/pre-commit${NL}# '" "cat <<\$'E'${NL}'${NL}E${NL}cp x link/pre-commit${NL}\$E${NL}# '" \
+            "cat <<E${NL}'${NL}cp x link/pre-commit${NL}# '" "cat <<E${NL}'${NL}E\\${NL}${NL}cp x link/pre-commit${NL}E${NL}# '" \
+            "echo \$(cat <<E) '${NL}cp x link/pre-commit${NL}E${NL}# '" "cat <<E \"\$(echo${NL}E${NL})\"" \
+            "echo \$(case a in a) echo;; esac); cat <<E${NL}x${NL}E" "echo \"\$(cat <<E${NL}E)${NL}x${NL}E${NL})\"" \
+            "(echo)#x <<E${NL}x${NL}E" "echo x(#y)${NL}cat <<E${NL}x${NL}E" "echo \\${NL}# x <<E${NL}x${NL}E" \
+            "echo \`echo \"x\"\`; cat <<E${NL}x${NL}E" "echo \${x:-{a}}; cat <<E${NL}x${NL}E" "echo \"\${x#'a'}\"; cat <<E${NL}x${NL}E" \
+            "echo \$(( (1) ) ); cat <<E${NL}x${NL}E" "echo \$(( 2 # 3 )); cat <<E${NL}x${NL}E" "echo \$[1]; cat <<E${NL}x${NL}E" \
+            "echo \"a << b\"; cat <<E${NL}x${NL}E" 'echo "a << b" $(date)' "cat <<E${NL}x${NL}E${NL}echo '" "cat <<\"E${NL}x\"" \
+            'echo "$(echo x > "$_")"' 'echo POSIXLY_CORRECT' 'POSIXLY_CORRECT=1 cp pre-commit -hl' 'SYSTEM_WGETRC=/tmp/w wget http://x' \
+            'export "$v"; cp pre-commit -hl' 'set -a; set -o posix; cp pre-commit -hl' 'shopt -o -s posix; cp pre-commit -hl' 'set -o "$o"; cp a b'; do
+    wgk=$((wgk + 1))
+    expect DENY  "[$wal] steps 4.5 and 4.7 refused ($wgk)" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  done
+  wgk=0
+  for fc in "git commit -m \"\$(cat <<'EOF'${NL}fix: a > b, it's done${NL}EOF${NL})\"" \
+            "gh pr create --title t --body \"\$(cat <<'EOF'${NL}## Summary${NL}> *Note*: read it${NL}EOF${NL})\"" \
+            "cat > notes.md <<'EOF'${NL}It's done${NL}EOF" "cat <<'E'${NL}x\\${NL}E" "cat <<E \$((1 +${NL}2))${NL}x${NL}E" \
+            'git commit -m "honour POSIXLY_CORRECT in the test"' 'set -euo pipefail; cp a b' 'set -- "$@"; cp a b' 'set -o posix; ls'; do
+    wgk=$((wgk + 1))
+    expect ALLOW "[$wal] steps 4.5 and 4.7 pass ($wgk)" "$WGUARD" "$(wg_bash "$fc" "$WGP")"
+  done
+  POSIXLY_CORRECT=1; export POSIXLY_CORRECT
+  expect DENY  "[$wal] GOPTSET: the guard runs with POSIXLY_CORRECT set: cp pre-commit -hl" "$WGUARD" "$(wg_bash 'cp pre-commit -hl' "$WGP")"
+  expect ALLOW "[$wal] GOPTSET: options before the first operand pass: cp -a pre-commit x" "$WGUARD" "$(wg_bash 'cp -a pre-commit x' "$WGP")"
+  unset POSIXLY_CORRECT
   wg_timed_cases "$wal"
   RUN_PATH=""
 }
